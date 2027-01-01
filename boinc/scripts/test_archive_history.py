@@ -4776,10 +4776,23 @@ class LockWaitTests(unittest.TestCase):
         self.assertEqual(set(waits), {self.locks[0]})
 
     def lock_waiters(self, path):
-        """How many opens of `path` the kernel has queued for its lock."""
+        """How many opens of `path` the kernel has queued for its lock.
+
+        The kernel hands out /proc/locks a part at a time, so a lock that another process takes or
+        lets go during a read can hide lines or repeat them. But it writes a lock and those queued
+        for it together, under one number: count within a number, and read again if none is there."""
         inode = f":{path.stat().st_ino}"
-        with open("/proc/locks") as locks:
-            return sum(1 for line in locks if " -> " in line and line.split()[6].endswith(inode))
+        for _ in range(20):
+            queued = {}
+            with open("/proc/locks") as locks:
+                for line in locks:
+                    number, *fields = line.split()
+                    waits = fields[0] == "->"
+                    if fields[5 if waits else 4].endswith(inode):
+                        queued[number] = queued.get(number, 0) + waits
+            if queued:
+                return max(queued.values())
+        return 0  # nobody holds it
 
     @unittest.skipUnless(os.path.exists("/proc/locks"), "needs /proc/locks")
     def test_steps_that_queue_one_after_another_do_not_keep_it_waiting(self):
@@ -4806,9 +4819,9 @@ class LockWaitTests(unittest.TestCase):
             # queues from a process of its own, which a busy machine can take seconds to start, so
             # this limit only ends a wait that would never succeed.
             until = time.monotonic() + 60
-            while time.monotonic() < until and self.lock_waiters(self.locks[0]) < 3:
+            while (waiting := self.lock_waiters(self.locks[0])) < 3 and time.monotonic() < until:
                 time.sleep(0.01)
-            queued.append(self.lock_waiters(self.locks[0]))
+            queued.append(waiting)
             held.close()
 
         queued = []

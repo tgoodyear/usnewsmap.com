@@ -301,7 +301,8 @@ class HeldArchive(unittest.TestCase):
         clock = self.root / "clock"
         clock.write_text(f"{start}\n")
         (self.root / "bin/sleep").write_text(
-            f'#!/bin/sh\nread -r now < "{clock}"\necho $((now + $1)) > "{clock}.$$"\n'
+            # One at a time: the run sleeps beside a tick that sleeps, and both must count.
+            f'#!/bin/sh\nexec 9> "{clock}.lock"\nflock 9\nread -r now < "{clock}"\necho $((now + $1)) > "{clock}.$$"\n'
             f'mv "{clock}.$$" "{clock}"\n')
         (self.root / "bin/sleep").chmod(0o755)
         # Unset, SECONDS becomes a plain variable. The trap reads the clock before every command, in
@@ -329,6 +330,12 @@ class HeldArchive(unittest.TestCase):
 
     def summary(self, done):
         return json.loads([line for line in done.stdout.splitlines() if '"boinc_held_archive"' in line][-1])
+
+    def test_the_controlled_clock_counts_sleeps_that_overlap(self):
+        self.controlled_clock(0)
+        sleeps = [subprocess.Popen([str(self.root / "bin/sleep"), "1"]) for _ in range(100)]
+        self.assertEqual([sleep.wait() for sleep in sleeps], [0] * 100)
+        self.assertEqual((self.root / "clock").read_text(), "100\n")
 
     def test_pauses_dispatches_and_bridges_each_batch_then_resumes(self):
         done = self.run_archive()
