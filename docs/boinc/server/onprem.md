@@ -338,6 +338,17 @@ The same code runs as `usnm-boinc controller-retry` (named flags: `--job`, `--no
 `--journal-dir`, `--dry-run`, and the store URLs, with `--cosmos` for Cosmos). It prints the
 child's job id.
 
+**A list.** Reading the ledger is nearly all of a retry's time, so several pages that failed the
+same way go in one step: `RETRY_JOBS=<id>[,<id>...]` (`--jobs`, up to 100) in place of `RETRY_JOB`,
+with one nonce, reason, review text, deadline and host list for all of them, and one `wu-terminal`
+step that named all their workunits. Each job is checked and retried on its own, and a refusal stops
+none of the others. The step prints `checked`, `retried` or `refused` with each id (and the child's
+id), then a count line, and fails if any was refused. The proof's age is checked for each job, so if
+the list takes longer than the hour the rest are refused. The list holds the hand-off lock until it
+ends or `--wait-mins` stops it, so give a long list more than the 15 minutes above. After a refusal
+or a stopped step, run `wu-terminal` again under a new nonce and repeat the whole list with the same
+settings: a job already retried returns the child it has, and one that was only reserved is finished.
+
 **The parent's journal** is the live hand-off's `dispatch/jobs/<id>/record.json`, or, with
 `RETRY_JOURNAL_DIR` (`--journal-dir`), an archive or evidence copy: a directory holding
 `jobs/<id>/`, `dispatch/jobs/<id>/`, `<id>/` or `record.json` itself, with the page beside the
@@ -432,8 +443,8 @@ Children already stranded that way are taken out of the live hand-off with
 ([batch-scheduler.md](batch-scheduler.md#a-page-two-plans-claim-1685)), dry run first.
 
 **Reason and deadline.** `RETRY_REASON` is `slow-class` or `segfault-once`. A slow-class retry needs
-`RETRY_TIMEOUT_SECS` (`--timeout-secs`, up to 3600), longer than the parent's, since the same deadline
-runs out again. A segfault-once retry keeps the parent's settings, takes no deadline, and is for a
+`RETRY_TIMEOUT_SECS` (`--timeout-secs`, up to 3600), longer than the parent's (than every parent's,
+for a list), since the same deadline runs out again. A segfault-once retry keeps the parent's settings, takes no deadline, and is for a
 first attempt only. An `exact-identity` retry (#2600) is described below. The child uses the image and app version given (the current released worker's
 digest and its `usnm_ocr` version, as for `usnm-boinc retry`) and goes through normal validation: no
 trust shortcut, and the usual gold, spot-check and import checks apply to its result.
