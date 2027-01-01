@@ -24,6 +24,15 @@
 # later steps wait for that or for `submitted`. It takes about two minutes per 200 pages (#529).
 # $CONF/stage-image may name another image for it, as sha256:<image id>, like handoff-image.
 #
+# qwen-models is another: it reads and checksums the several GiB of a native Qwen or Xiaomi
+# target's shared model files and needs no database, so it too takes a lock of its own. A
+# qwen-submit for such a target (QWEN_TARGET=native-..., by --var or in bridge.env) runs it first,
+# within its own --wait-mins, and only then waits for the step lock; the submission then reads no
+# model file that has not changed since. If the check fails, or another one holds its lock for
+# longer than the lock wait, nothing is submitted: the files are not read under the step lock
+# instead. Only with a server image that has no such step does qwen-submit check them itself under
+# the lock, as it did before.
+#
 # The hand-off steps are the other exception: they take a lock of their own, because they touch
 # Azure storage, Cosmos and the queues only, and the controller, their one caller, runs one at a
 # time, and so do spool-out and batch-inventory, the controller's two bridge steps that only read
@@ -100,6 +109,8 @@
 # Called over ssh with a forced command (the controller's key may run nothing else), use
 # --from-ssh: the arguments come from SSH_ORIGINAL_COMMAND, split without a shell.
 set -euo pipefail
+# On a terminal bash writes the window's height over the first of LINES, the host's settings below.
+shopt -u checkwinsize
 usage() { awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0" >&2; exit 2; }
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -1055,6 +1066,19 @@ if [ -f "$CONF/kept-scans" ] &&
   done
 fi
 
+# A native Qwen submission's model files are checked before the lock (qwen-models, above).
+# This runner's status for a qwen-models step that the server image does not have.
+NO_MODELS_STEP=69
+models_first=false
+if [ "$TARGET:$STEP" = bridge:qwen-submit ]; then
+  # In the order the container reads them: the host's settings, then --var; the last one counts.
+  for v in ${LINES[@]+"${LINES[@]}"} ${VARS[@]+"${VARS[@]}"}; do
+    case $v in
+      QWEN_TARGET=native*) models_first=true ;;
+      QWEN_TARGET=*) models_first=false ;;
+    esac
+  done
+fi
 name="usnm-boinc-step-$(date -u +%Y%m%dT%H%M%SZ)-$STEP"
 # Scoped steps of two plans may start in the same second (#1836): the plan and this runner's pid
 # keep their container names apart.
@@ -1073,6 +1097,7 @@ if $WHAT_IF; then
     [ -z "$KEPT_SCANS" ] || echo "  USNM_KEPT_SCANS=$KEPT_SCANS ($((${#KEPT_MOUNTS[@]} / 2)) mounted read-only at the same paths)"
     for v in ${VARS[@]+"${VARS[@]}"}; do echo "  $v"; done
   else
+    ! $models_first || echo "would first run the step qwen-models with the same settings, without the step lock"
     echo "would run $IMAGE as $name with $CONF/bridge.env and:"
     echo "  BRIDGE_STEP=$STEP"
     [ -z "$KEPT_SCANS" ] || echo "  USNM_KEPT_SCANS=$KEPT_SCANS ($((${#KEPT_MOUNTS[@]} / 2)) mounted read-only at the same paths)"
@@ -1103,6 +1128,7 @@ case $TARGET:$STEP in
 esac
 case $TARGET:$STEP in
   bridge:quality-stage) lock_file=usnm-boinc-stage.lock ;;
+  bridge:qwen-models) lock_file=usnm-boinc-models.lock ;;
   handoff:* | bridge:spool-out | bridge:batch-inventory)
     lock_file=usnm-boinc-handoff.lock
     # A scoped step (#1836): the hand-off lock shared, then its plan's own lock.
@@ -1121,6 +1147,25 @@ case $TARGET:$STEP in
     # The archive waits for the hand-off lock before it looks for these (#2725).
     ! $operator_retry || plan_lock="" ;;
 esac
+if $models_first; then
+  models_started=$SECONDS
+  models_args=(--env "$ENV_NAME" --target bridge --step qwen-models --wait-mins "$WAIT_MINS" --lock-wait-secs "$lock_wait")
+  for v in ${VARS[@]+"${VARS[@]}"}; do models_args+=(--var "$v"); done
+  # Its name goes to stderr: this run's caller reads the submission's from stdout.
+  models_rc=0
+  bash "$0" "${models_args[@]}" < /dev/null >&2 || models_rc=$?
+  step_timeout=$((step_timeout - (SECONDS - models_started)))
+  [ "$step_timeout" -gt 0 ] || die "step deadline expired while checking the model files; nothing submitted"
+  case $models_rc in
+    0) VARS+=(QWEN_MODELS_PRECHECKED=1) ;;
+    "$NO_MODELS_STEP") echo "warning: this server image cannot check the model files before the step lock; qwen-submit checks them under it" >&2 ;;
+    # A busy models lock, a wrong file or a run cut short, as said above. A second check under the
+    # step lock would keep every other step waiting, and most likely fail the same way.
+    *) die "the model files were not checked; nothing submitted" ;;
+  esac
+  # What is left of the budget may now be shorter than the lock wait.
+  [ "$lock_wait" -lt "$step_timeout" ] || lock_wait=$((step_timeout - 1))
+fi
 lock_started=$SECONDS
 # Who holds a lock, for the failure text: the sidecar files handoff_lock.py note-holder writes.
 holders_of() { python3 "$LOCK_TOOL" --root "$HANDOFF_LOCK_ROOT" holders --lock-dir "$RUN_DIR" --lock "$1" 2> /dev/null || echo "$1 holder unknown"; }
@@ -1410,6 +1455,12 @@ elif [ "$TARGET" = publish ]; then
   "${run[@]}" --timeout "$step_timeout" --entrypoint /usr/local/lib/usnm-boinc/publish-appver.sh "$APPVER_IMAGE" || rc=$?
 else
   "${run[@]}" --timeout "$step_timeout" "$IMAGE" || rc=$?
+fi
+# bridge-job.sh ends with 1 when it refuses a step, before it reads any model file; a check that
+# failed has a status of its own.
+if [ "$TARGET:$STEP:$rc" = bridge:qwen-models:1 ]; then
+  echo "error: $name was refused by the server image; its log is in journalctl -t usnm-boinc-step" >&2
+  exit "$NO_MODELS_STEP"
 fi
 [ $rc -eq 0 ] || die "$name ended with status $rc; its log is in journalctl -t usnm-boinc-step"
 echo "$name succeeded" >&2

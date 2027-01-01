@@ -273,15 +273,24 @@ class SshHandoffTests(unittest.TestCase):
 
     def test_the_heartbeat_renews_and_notices_a_lost_lock(self):
         box = self.handoff(heartbeat_secs=0.05)
+        renewals = []
+
+        def taken_at_the_third(step, variables):
+            # This runs in the heartbeat's own thread, before the renewal reads the record. A change
+            # made from the test's thread could land inside a renewal, which would write it over.
+            if step == "lock-renew":
+                renewals.append(variables["LOCK_HOLDER"])
+                if len(renewals) == 3:
+                    record = json.loads((self.root / L.RECORD).read_text())
+                    (self.root / L.RECORD).write_text(json.dumps({**record, "holder": "taken"}))
+
+        self.host.fail = taken_at_the_third
         lease = box.acquire("x")
-        time.sleep(0.4)
-        renewals = [call for call in self.host.calls if call[0] == "lock-renew"]
-        self.assertGreaterEqual(len(renewals), 2)
-        self.assertEqual(renewals[0][1]["LOCK_HOLDER"], lease)
-        record = json.loads((self.root / L.RECORD).read_text())
-        record["holder"] = "taken"
-        (self.root / L.RECORD).write_text(json.dumps(record))
-        time.sleep(0.4)
+        self.addCleanup(box._stop.set)
+        # The heartbeat ends by itself once the lock is lost; the limit only guards against a hang.
+        box._thread.join(timeout=120)
+        self.assertFalse(box._thread.is_alive())
+        self.assertEqual(renewals, [lease] * 3)
         self.assertIn("taken or expired", box.lost)
         with self.assertRaisesRegex(S.HandoffRefused, "lock was lost"):
             box.delete(self.name, "e")
