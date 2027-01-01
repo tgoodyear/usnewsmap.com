@@ -328,7 +328,17 @@ class ShellSettingsTest(unittest.TestCase):
         remote = [c for c in self.calls() if c.startswith("ssh") and "bash -s --" in c]
         self.assertEqual(len(remote), 1, self.calls())
         self.assertIn("root@h.example.invalid", remote[0])
-        self.assertIn("s.example.invalid 903", remote[0])
+        self.assertIn("s.example.invalid 903 1", remote[0])
+        result = self.run_script(script, *full, "--submit-chunks", "4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any("s.example.invalid 903 4" in c for c in self.calls()))
+        self.assertEqual(self.run_script(script, *full, "--submit-chunks", "x").returncode, 1)
+
+    def test_the_quality_service_runs_with_an_env_file_from_before_submit_chunks(self):
+        unit = (HERE / "usnm-quality-ship.service").read_text()
+        # A later setting wins, so the default has to come before the file.
+        self.assertLess(unit.index("\nEnvironment=SUBMIT_CHUNKS=1\n"), unit.index("\nEnvironmentFile="))
+        self.assertIn("--submit-chunks ${SUBMIT_CHUNKS}", unit)
 
 
 if __name__ == "__main__":

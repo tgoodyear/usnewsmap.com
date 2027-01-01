@@ -89,6 +89,11 @@ pub fn physical_names(job: &Job) -> Vec<(String, &'static str)> {
 
 /// Writes one download file where `dir_hier_path` puts it, readable by Apache.
 pub async fn stage_file(project: &Path, physical: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    crate::atomic_download(&download_path(project, physical).await?, bytes)
+}
+
+/// Where `dir_hier_path` puts a download file.
+pub(crate) async fn download_path(project: &Path, physical: &str) -> anyhow::Result<PathBuf> {
     let output = Command::new(project.join("bin/dir_hier_path"))
         .arg(physical)
         .current_dir(project)
@@ -98,13 +103,11 @@ pub async fn stage_file(project: &Path, physical: &str, bytes: &[u8]) -> anyhow:
     let path = String::from_utf8(output.stdout)?;
     let path = Path::new(path.trim());
     ensure!(!path.as_os_str().is_empty(), "empty staging path");
-    let path = if path.is_absolute() {
+    Ok(if path.is_absolute() {
         path.to_owned()
     } else {
         project.join(path)
-    };
-    crate::atomic_download(&path, bytes)?;
-    Ok(())
+    })
 }
 
 pub async fn run(opts: &Options) -> anyhow::Result<Summary> {

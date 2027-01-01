@@ -7,10 +7,16 @@
 //! measure's resource file (`qe.bin`), in units whose job names one, is
 //! shared the same way by every unit of its language
 //! (`usnm_quality_qe_in`).
+//!
+//! Checking and copying the files takes far longer than `create_work`, so it
+//! can run before the caller takes its step lock ([`Files::Only`]); the run
+//! under the lock ([`Files::Prechecked`]) then only makes sure that nothing
+//! changed since.
 use super::{units, APP, JOB_FILE, PLACES_FILE, QE_FILE};
 use crate::{atomic, read};
 use anyhow::ensure;
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use tokio::process::Command;
 use usnm_ocr_contract::quality::{
     Job, MAX_ALTO, MAX_BUNDLE_ALTO, MAX_BUNDLE_SCAN, MAX_BUNDLE_TEXTS, MAX_JOB_JSON, MAX_PLACES,
@@ -22,12 +28,79 @@ pub struct Options {
     pub root: PathBuf,
     pub project: PathBuf,
     pub max_units: usize,
+    pub files: Files,
+}
+
+/// When a unit's files are checked and copied into the download tree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Files {
+    /// Right before the unit's `create_work`.
+    #[default]
+    Copy,
+    /// Now, and submit nothing: each unit gets a [`COPIED_FILE`] record. Needs no step lock.
+    Only,
+    /// Before this run, by [`Files::Only`]. A unit without a record, or with a file that
+    /// changed since, is checked and copied again before its `create_work`.
+    Prechecked,
 }
 
 #[derive(Debug, Default)]
 pub struct Summary {
     pub submitted: usize,
     pub uncertain: usize,
+    /// Units whose files [`Files::Only`] or [`Files::Prechecked`] checked and copied in this run.
+    pub copied: usize,
+}
+
+/// In a unit whose files are in the download tree: what was checked and copied, written last.
+pub const COPIED_FILE: &str = "copied.json";
+const COPIED_VERSION: u32 = 1;
+const MAX_COPIED_JSON: usize = 64 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Copied {
+    v: u32,
+    workunit: String,
+    files: Vec<CopiedFile>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CopiedFile {
+    file: String,
+    physical: String,
+    source: Stamp,
+    path: PathBuf,
+    copy: Stamp,
+}
+
+/// What tells that a file is still the one that was checked. Every writer here replaces a file by
+/// renaming a new one over it, which changes the inode. The change time is left out: the server's
+/// other steps set the group and mode of new download files, which changes nothing in them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Stamp {
+    bytes: u64,
+    inode: u64,
+    modified_secs: i64,
+    modified_nanos: i64,
+}
+
+#[cfg(unix)]
+fn stamp(path: &Path) -> anyhow::Result<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path)?;
+    ensure!(m.is_file(), "{} is not a regular file", path.display());
+    Ok(Stamp {
+        bytes: m.len(),
+        inode: m.ino(),
+        modified_secs: m.mtime(),
+        modified_nanos: m.mtime_nsec(),
+    })
+}
+
+/// The BOINC server is Linux-only.
+#[cfg(not(unix))]
+fn stamp(path: &Path) -> anyhow::Result<Stamp> {
+    anyhow::bail!("no file identity on this platform for {}", path.display())
 }
 
 /// One page: a few alignments of some thousand words and one pass over a
@@ -203,6 +276,82 @@ pub(crate) fn check_unit(
     Ok((job, streamed))
 }
 
+/// Checks every file of a unit against its job and copies the bytes it checked into the download
+/// tree, then records both in [`COPIED_FILE`]. A copy that is there already with the same bytes
+/// stays, so the files a campaign's units share keep the identity earlier records hold, and a run
+/// that was cut short goes on where it stopped.
+async fn copy_files(project: &Path, unit: &Path) -> anyhow::Result<Job> {
+    let job_bytes = read(&unit.join(JOB_FILE), MAX_JOB_JSON)?;
+    let job: Job = serde_json::from_slice(&job_bytes)?;
+    job.validate()?;
+    super::page_dims::require_image(unit, "quality submit")?;
+    let mut files = Vec::new();
+    for (physical, file) in physical_names(&job) {
+        let path = unit.join(file);
+        let source = stamp(&path)?;
+        let bytes = read(&path, limit(file))?;
+        let matches = match file {
+            super::PAGE_FILE => job.inputs.page.matches(&bytes),
+            super::ALTO_FILE => job.inputs.alto.matches(&bytes),
+            super::TEXTS_FILE => job.inputs.texts.matches(&bytes),
+            PLACES_FILE => job.inputs.places.matches(&bytes),
+            QE_FILE => job.qe.as_ref().is_some_and(|qe| qe.input.matches(&bytes)),
+            _ => bytes == job_bytes,
+        };
+        ensure!(
+            matches && stamp(&path)? == source,
+            "staged {file} changed for {}",
+            job.doc_id
+        );
+        let copy = crate::assess::submit::download_path(project, &physical).await?;
+        let same = hash_file(&copy, limit(file))
+            .is_ok_and(|(_, sha, _)| sha == usnm_ocr_contract::boinc::sha256(&bytes));
+        if !same {
+            crate::atomic_download(&copy, &bytes)?;
+        }
+        files.push(CopiedFile {
+            file: file.to_owned(),
+            physical,
+            source,
+            copy: stamp(&copy)?,
+            path: copy,
+        });
+    }
+    let record = Copied {
+        v: COPIED_VERSION,
+        workunit: job.workunit(),
+        files,
+    };
+    atomic(&unit.join(COPIED_FILE), &serde_json::to_vec(&record)?)?;
+    Ok(job)
+}
+
+/// The unit's job when [`copy_files`] recorded this very job and neither the unit's files nor the
+/// copies in the download tree changed since; `None` when the unit must be checked and copied.
+fn copied_unchanged(project: &Path, unit: &Path) -> Option<Job> {
+    let record = read(&unit.join(COPIED_FILE), MAX_COPIED_JSON).ok()?;
+    let record: Copied = serde_json::from_slice(&record).ok()?;
+    let job = read(&unit.join(JOB_FILE), MAX_JOB_JSON).ok()?;
+    let job: Job = serde_json::from_slice(&job).ok()?;
+    job.validate().ok()?;
+    let names = physical_names(&job);
+    let unchanged = record.v == COPIED_VERSION
+        && record.workunit == job.workunit()
+        && record.files.len() == names.len()
+        && record
+            .files
+            .iter()
+            .zip(&names)
+            .all(|(f, (physical, file))| {
+                f.file == *file
+                    && f.physical == *physical
+                    && f.path.starts_with(project)
+                    && stamp(&unit.join(file)).is_ok_and(|s| s == f.source)
+                    && stamp(&f.path).is_ok_and(|s| s == f.copy)
+            });
+    unchanged.then_some(job)
+}
+
 pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
     run_selected(opts, None).await
 }
@@ -216,7 +365,11 @@ pub async fn run_selected(
     let names = crate::selection::units(&dir, JOB_FILE, members)?;
     let mut summary = Summary::default();
     for unit in names {
-        if summary.submitted >= opts.max_units {
+        let done = match opts.files {
+            Files::Only => summary.copied,
+            Files::Copy | Files::Prechecked => summary.submitted,
+        };
+        if done >= opts.max_units {
             break;
         }
         if unit.join("submitted").exists() {
@@ -226,15 +379,32 @@ pub async fn run_selected(
             summary.uncertain += 1;
             continue;
         }
-        let job = load_checked(&unit)?;
+        let job = match opts.files {
+            Files::Copy => load_checked(&unit)?,
+            Files::Only | Files::Prechecked => match copied_unchanged(&project, &unit) {
+                Some(job) => job,
+                None => {
+                    if opts.files == Files::Prechecked {
+                        eprintln!("{}: checking and copying its files now", unit.display());
+                    }
+                    summary.copied += 1;
+                    copy_files(&project, &unit).await?
+                }
+            },
+        };
+        if opts.files == Files::Only {
+            continue;
+        }
         atomic(&unit.join("submitting"), job.workunit().as_bytes())?;
-        for (physical, file) in physical_names(&job) {
-            crate::assess::submit::stage_file(
-                &project,
-                &physical,
-                &read(&unit.join(file), limit(file))?,
-            )
-            .await?;
+        if opts.files == Files::Copy {
+            for (physical, file) in physical_names(&job) {
+                crate::assess::submit::stage_file(
+                    &project,
+                    &physical,
+                    &read(&unit.join(file), limit(file))?,
+                )
+                .await?;
+            }
         }
         let status = Command::new(project.join("bin/create_work"))
             .current_dir(&project)
@@ -287,6 +457,7 @@ mod tests {
             root: root.clone(),
             project,
             max_units: 1,
+            files: Files::Copy,
         };
         assert_eq!(
             run_selected(&opts, Some(&members)).await.unwrap().submitted,
@@ -298,6 +469,147 @@ mod tests {
         );
         assert!(units(&root).join(b).join("submitted").is_file());
         assert!(!units(&root).join(a).join("submitted").exists());
+    }
+
+    /// A campaign of `n` staged units, and a project whose `create_work` logs each workunit, and
+    /// fails while `fail` exists.
+    #[cfg(unix)]
+    fn campaign(tmp: &Path, n: usize) -> (Options, Vec<PathBuf>) {
+        let root = tmp.join("quality");
+        let mut dirs = Vec::new();
+        for seq in 1..=n {
+            let doc = format!("sn1_1900-01-01_ed-1_seq-{seq}");
+            let unit = units(&root).join(&doc);
+            let mut job = crate::quality::work::tests::unit(&unit);
+            job.doc_id = doc;
+            job.id = job.identity().unwrap();
+            atomic(&unit.join(JOB_FILE), &serde_json::to_vec(&job).unwrap()).unwrap();
+            dirs.push(unit);
+        }
+        let project = tmp.join("project");
+        crate::bundle::submit::tests::executable(
+            &project.join("bin/dir_hier_path"),
+            "#!/bin/sh\nprintf 'download/%s\\n' \"$1\"\n",
+        );
+        crate::bundle::submit::tests::executable(
+            &project.join("bin/create_work"),
+            "#!/bin/sh\necho \"$4\" >> created\n[ ! -e fail ]\n",
+        );
+        let opts = Options {
+            root,
+            project: project.canonicalize().unwrap(),
+            max_units: 100,
+            files: Files::Only,
+        };
+        (opts, dirs)
+    }
+
+    #[cfg(unix)]
+    fn created(opts: &Options) -> usize {
+        std::fs::read_to_string(opts.project.join("created"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    #[cfg(unix)]
+    fn download(opts: &Options, unit: &Path, file: &str) -> PathBuf {
+        let job: Job =
+            serde_json::from_slice(&read(&unit.join(JOB_FILE), MAX_JOB_JSON).unwrap()).unwrap();
+        let (physical, _) = physical_names(&job)
+            .into_iter()
+            .find(|(_, f)| *f == file)
+            .unwrap();
+        opts.project.join("download").join(physical)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_copied_before_the_lock_are_submitted_once_without_copying_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut opts, dirs) = campaign(tmp.path(), 3);
+        // The bound counts the units copied in this run, so a second run goes on.
+        opts.max_units = 2;
+        let s = run(&opts).await.unwrap();
+        assert_eq!((s.copied, s.submitted, created(&opts)), (2, 0, 0));
+        assert!(!dirs[0].join("submitting").exists());
+        let s = run(&opts).await.unwrap();
+        assert_eq!((s.copied, s.submitted, created(&opts)), (1, 0, 0));
+        assert_eq!(run(&opts).await.unwrap().copied, 0);
+
+        // Another step setting the group or mode of a copy does not count as a change.
+        use std::os::unix::fs::PermissionsExt;
+        let page = download(&opts, &dirs[0], crate::quality::PAGE_FILE);
+        std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0o664)).unwrap();
+        opts.files = Files::Prechecked;
+        opts.max_units = 100;
+        let s = run(&opts).await.unwrap();
+        assert_eq!((s.copied, s.submitted, created(&opts)), (0, 3, 3));
+        let s = run(&opts).await.unwrap();
+        assert_eq!((s.copied, s.submitted, created(&opts)), (0, 0, 3));
+        for unit in &dirs {
+            for file in super::super::inputs() {
+                let max = limit(file);
+                assert_eq!(
+                    read(&download(&opts, unit, file), max).unwrap(),
+                    read(&unit.join(file), max).unwrap()
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_unit_without_a_record_or_with_a_changed_copy_is_copied_under_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut opts, dirs) = campaign(tmp.path(), 4);
+        run(&opts).await.unwrap();
+        std::fs::remove_file(dirs[0].join(COPIED_FILE)).unwrap();
+        std::fs::write(dirs[1].join(COPIED_FILE), b"{").unwrap();
+        let replaced = download(&opts, &dirs[2], crate::quality::PAGE_FILE);
+        let good = std::fs::read(&replaced).unwrap();
+        atomic(&replaced, &vec![0; good.len()]).unwrap();
+        opts.files = Files::Prechecked;
+        let s = run(&opts).await.unwrap();
+        assert_eq!((s.copied, s.submitted, created(&opts)), (3, 4, 4));
+        assert_eq!(std::fs::read(&replaced).unwrap(), good);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_input_that_changed_after_the_copy_is_never_submitted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut opts, dirs) = campaign(tmp.path(), 1);
+        run(&opts).await.unwrap();
+        let page = dirs[0].join(crate::quality::PAGE_FILE);
+        let len = std::fs::metadata(&page).unwrap().len() as usize;
+        atomic(&page, &vec![0; len]).unwrap();
+        for files in [Files::Prechecked, Files::Only] {
+            opts.files = files;
+            let e = run(&opts).await.unwrap_err();
+            assert!(e.to_string().contains("page.jpg changed"), "{e:#}");
+            assert!(!dirs[0].join("submitting").exists());
+            assert_eq!(created(&opts), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_create_work_after_the_copy_stays_uncertain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut opts, dirs) = campaign(tmp.path(), 2);
+        run(&opts).await.unwrap();
+        std::fs::write(opts.project.join("fail"), b"").unwrap();
+        opts.files = Files::Prechecked;
+        assert!(run(&opts).await.is_err());
+        assert!(dirs[0].join("submitting").is_file());
+        std::fs::remove_file(opts.project.join("fail")).unwrap();
+        // Neither phase takes the uncertain unit again.
+        opts.files = Files::Only;
+        let s = run(&opts).await.unwrap();
+        assert_eq!((s.copied, s.uncertain), (0, 1));
+        opts.files = Files::Prechecked;
+        let s = run(&opts).await.unwrap();
+        assert_eq!((s.submitted, s.uncertain, created(&opts)), (1, 1, 2));
     }
 
     #[test]

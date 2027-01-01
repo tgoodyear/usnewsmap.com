@@ -120,6 +120,15 @@ pub enum QualityCommands {
         project: PathBuf,
         #[arg(long, default_value_t = 100)]
         max_units: usize,
+        /// Check every staged unit's files and copy them into the download tree, submit nothing,
+        /// and exit. It needs no step lock; run it before the submission that does. --max-units
+        /// bounds the units it copies.
+        #[arg(long, conflicts_with = "files_prechecked")]
+        files_only: bool,
+        /// Submit what an earlier `--files-only` run copied: a unit whose files are unchanged since
+        /// goes straight to create_work, any other is checked and copied first.
+        #[arg(long)]
+        files_prechecked: bool,
     },
     /// Write a unit from local files, to check a host or the image without LoC or BOINC.
     LocalUnit {
@@ -559,12 +568,19 @@ pub async fn run(command: QualityCommands) -> anyhow::Result<()> {
             root,
             project,
             max_units,
+            files_only,
+            files_prechecked,
         } => {
             let s = x::submit::run_selected(
                 &x::submit::Options {
                     root,
                     project,
                     max_units,
+                    files: match (files_only, files_prechecked) {
+                        (true, _) => x::submit::Files::Only,
+                        (false, true) => x::submit::Files::Prechecked,
+                        (false, false) => x::submit::Files::Copy,
+                    },
                 },
                 members.as_deref(),
             )

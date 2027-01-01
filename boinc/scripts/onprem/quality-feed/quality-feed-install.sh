@@ -7,7 +7,7 @@
 #     --host <laptop-host> --ctid <batch-ct> --scan-server http://<scanfetch-host>:<port>
 #     --server-host <onprem-host> --server-ct <onprem-ct>
 #     [--chunk-pages 500] [--max-pending 8] [--workers 4]
-#     [--max-unsent 300] [--max-chunks 30] [--bundle-size 500] [--enable]
+#     [--max-unsent 300] [--max-chunks 30] [--submit-chunks 1] [--bundle-size 500] [--enable]
 #     [--follow [--strata 1] [--pass-pages 2000] [--pass-batches /srv/locstats/bucket-batches.tsv]]
 #
 # --host is the batch container's host, --ctid the batch container on it, --scan-server the scan fetcher,
@@ -46,7 +46,7 @@ die() { echo "error: $*" >&2; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 CAMPAIGN="" ENGINE="" HOST="" CTID="" SCAN_SERVER="" SERVER_HOST="" SERVER_CT=""
-CHUNK=500 PENDING=8 WORKERS=4 MAX_UNSENT=300 MAX_CHUNKS=30 BUNDLE=500 ENABLE=false
+CHUNK=500 PENDING=8 WORKERS=4 MAX_UNSENT=300 MAX_CHUNKS=30 SUBMIT_CHUNKS=1 BUNDLE=500 ENABLE=false
 FOLLOW=false STRATA=1 PASS_PAGES=2000 PASS_BATCHES=""
 while [ $# -gt 0 ]; do
   case $1 in
@@ -62,6 +62,7 @@ while [ $# -gt 0 ]; do
     --workers) WORKERS=${2:-}; shift 2 ;;
     --max-unsent) MAX_UNSENT=${2:-}; shift 2 ;;
     --max-chunks) MAX_CHUNKS=${2:-}; shift 2 ;;
+    --submit-chunks) SUBMIT_CHUNKS=${2:-}; shift 2 ;;
     --bundle-size) BUNDLE=${2:-}; shift 2 ;;
     --enable) ENABLE=true; shift ;;
     --follow) FOLLOW=true; shift ;;
@@ -86,7 +87,7 @@ done
 [[ $SERVER_HOST =~ ^[a-z0-9][a-z0-9.-]*$ ]] || die "--server-host: a host name"
 [[ $SCAN_SERVER =~ ^http://[a-z0-9][a-z0-9.-]*:[0-9]+$ ]] || die "--scan-server: http://<host>:<port>"
 [[ -z $PASS_BATCHES || $PASS_BATCHES =~ ^/[A-Za-z0-9._/-]+$ ]] || die "--pass-batches: an absolute path in the container"
-for n in "$CTID" "$SERVER_CT" "$CHUNK" "$PENDING" "$WORKERS" "$MAX_UNSENT" "$MAX_CHUNKS" "$BUNDLE" "$STRATA" "$PASS_PAGES"; do
+for n in "$CTID" "$SERVER_CT" "$CHUNK" "$PENDING" "$WORKERS" "$MAX_UNSENT" "$MAX_CHUNKS" "$BUNDLE" "$STRATA" "$PASS_PAGES" "$SUBMIT_CHUNKS"; do
   [[ $n =~ ^[0-9]+$ ]] || die "numbers only: $n"
 done
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15 "root@$HOST")
@@ -110,10 +111,10 @@ scp -q "$HERE/quality_feed.py" "$HERE/scan_quarantine.py" "$HERE/quality_campaig
   "$HERE/../ocr-feed/usnm-quality-build.service" "$HERE/../ocr-feed/usnm-quality-build.timer" "root@$HOST:$stage/"
 
 "${SSH[@]}" bash -s -- "$CTID" "$stage" "$CAMPAIGN" "$SCAN_SERVER" "$CHUNK" "$PENDING" "$WORKERS" \
-  "$ENGINE" "$MAX_UNSENT" "$MAX_CHUNKS" "$BUNDLE" "$ENABLE" "$FOLLOW" "$STRATA" "$PASS_PAGES" "$SERVER_HOST" "$SERVER_CT" "$PASS_BATCHES" <<'REMOTE'
+  "$ENGINE" "$MAX_UNSENT" "$MAX_CHUNKS" "$BUNDLE" "$ENABLE" "$FOLLOW" "$STRATA" "$PASS_PAGES" "$SERVER_HOST" "$SERVER_CT" "$SUBMIT_CHUNKS" "$PASS_BATCHES" <<'REMOTE'
 set -euo pipefail
 ct=$1 stage=$2 campaign=$3 scan=$4 chunk=$5 pending=$6 workers=$7 engine=$8 unsent=$9 chunks=${10} bundle=${11} enable=${12}
-follow=${13} strata=${14} pass_pages=${15} server_host=${16} server_ct=${17} pass_batches=${18:-}  # ssh drops an empty last argument
+follow=${13} strata=${14} pass_pages=${15} server_host=${16} server_ct=${17} submit_chunks=${18} pass_batches=${19:-}  # ssh drops an empty last argument
 in_ct() { pct exec "$ct" -- "$@"; }
 in_ct test -d /srv/curated/pages || { echo "error: no curated copy in CT $ct: run batch-ct-quality.sh --mounts" >&2; exit 1; }
 in_ct bash -c 'export DEBIAN_FRONTEND=noninteractive; apt-get install -y -q python3-venv postgresql-client > /dev/null'
@@ -183,8 +184,8 @@ install -m 0755 "$stage/quality_results.py" "$stage/quality_results_partial.py" 
 install -m 0644 "$stage/usnm-quality-results.service" "$stage/usnm-quality-results.timer" \
   "$stage/usnm-quality-inventory.service" "$stage/usnm-quality-inventory.timer" /etc/systemd/system/
 printf 'CTID=%s\n' "$ct" > /etc/usnm/quality-results.env
-printf 'CAMPAIGN=%s\nENGINE_IMAGE=%s\nMAX_UNSENT=%s\nMAX_CHUNKS=%s\nBUNDLE_SIZE=%s\nSERVER_HOST=%s\nSERVER_CT=%s\nCTID=%s\n' \
-  "$campaign" "$engine" "$unsent" "$chunks" "$bundle" "$server_host" "$server_ct" "$ct" > /etc/usnm/quality-ship.env
+printf 'CAMPAIGN=%s\nENGINE_IMAGE=%s\nMAX_UNSENT=%s\nMAX_CHUNKS=%s\nSUBMIT_CHUNKS=%s\nBUNDLE_SIZE=%s\nSERVER_HOST=%s\nSERVER_CT=%s\nCTID=%s\n' \
+  "$campaign" "$engine" "$unsent" "$chunks" "$submit_chunks" "$bundle" "$server_host" "$server_ct" "$ct" > /etc/usnm/quality-ship.env
 systemctl daemon-reload
 if in_ct test -s /etc/usnm/quality-db/dsn; then
   systemctl enable --now usnm-quality-results.timer usnm-quality-inventory.timer
