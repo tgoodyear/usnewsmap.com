@@ -67,6 +67,15 @@ const REFUSALS: &str = "
       'refusals_paused', coalesce(paused, false))
     FROM counts FULL JOIN last USING (plan) WHERE counts.plan IS NOT NULL OR paused";
 
+/// Pages that refill jobs set aside because the scan store did not have their scans (#1698). A page
+/// counts once for each job that looked for it.
+const SCANS_MISSING: &str = "
+    SELECT plan, json_build_object('scans_missing',
+      sum((result #>> '{refill,scans_missing}')::bigint))
+    FROM usnm_controller.jobs WHERE kind = 'refill' AND state = 'done'
+      AND updated_at > now() - make_interval(days => $1)
+    GROUP BY plan HAVING sum((result #>> '{refill,scans_missing}')::bigint) > 0";
+
 /// One JSON object per plan with a low period or a hold in the last `days`.
 ///
 /// `low_periods` counts the periods that began in that time, `still_low` those open now whenever
@@ -115,6 +124,7 @@ pub async fn lines(db: &Db, days: u16) -> anyhow::Result<Vec<String>> {
             .iter()
             .chain(&t.query(REFILLS, &[&i32::from(days)]).await?)
             .chain(&refusals)
+            .chain(&t.query(SCANS_MISSING, &[&i32::from(days)]).await?)
         {
             let Value::Object(found) = row.get(1) else {
                 continue;

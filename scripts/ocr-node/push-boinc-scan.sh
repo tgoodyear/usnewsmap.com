@@ -21,6 +21,12 @@
 # one with no cached scan, and then exits 3 if any was missing, so the caller can hand that
 # message back to the queue. It may be given with --scan.
 #
+# A page is only called missing while the scan store is there (#1698). The run stops with exit 1,
+# names no page as missing and sends nothing when --scans-root holds no scans at all, when the
+# batch of a page not found is a link that leads nowhere (the other pool is not mounted), or when
+# more than 20 of the --keep-page pages are not found. If their scans really are lost,
+# USNM_PUSH_MAX_MISSING=<number> in the environment allows more.
+#
 # --skip-truncated (#1457) checks each --keep-page JP2's headers first
 # (boinc/scripts/onprem/quality-feed/quality_feed.py jp2-check; Python 3, no network): one cut
 # short at its source, which LoC holds as it is, is not pushed, and is named as `truncated <page>
@@ -80,6 +86,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 die() { echo "error: $*" >&2; exit 1; }
+MAX_MISSING=${USNM_PUSH_MAX_MISSING:-20}
+[[ $MAX_MISSING =~ ^[0-9]{1,6}$ ]] || die "USNM_PUSH_MAX_MISSING is a number of pages"
 [ -n "$ACCOUNT" ] && { [ ${#SCANS[@]} -gt 0 ] || [ ${#KEEP_PAGES[@]} -gt 0 ] || [ -n "$MANIFEST" ]; } || usage
 [[ $ACCOUNT =~ ^[a-z0-9]{3,24}$ ]] || die "--account is a storage account name"
 CONTAINER=boinc-handoff
@@ -104,6 +112,11 @@ if $TO_ONPREM; then
   [ ${#SCANS[@]} -eq 0 ] || die "--to-onprem takes --keep-page pages only"
   [[ $ONPREM_ENV =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die "--onprem-env is an environment name"
 fi
+# An unmounted store leaves an empty directory or none, and every page would look missing.
+if [ ${#KEEP_PAGES[@]} -gt 0 ] &&
+  [ -z "$(find -L "$SCANS_ROOT/keep" "$SCANS_ROOT/buffer" -mindepth 1 -maxdepth 1 -print -quit 2> /dev/null)" ]; then
+  die "the scan store $SCANS_ROOT holds no scans: is it mounted?"
+fi
 # A page the fetcher filed under keep/ (or, failing that, buffer/) is pushed under its keep/ name.
 for p in ${KEEP_PAGES[@]+"${KEEP_PAGES[@]}"}; do
   [[ $p =~ ^[a-z]{2,10}_[A-Za-z0-9_]+/[A-Za-z0-9_-]+/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9]+/[0-9]+$ ]] ||
@@ -117,6 +130,14 @@ for p in ${KEEP_PAGES[@]+"${KEEP_PAGES[@]}"}; do
   done
   if [ -n "$found" ]; then found_pages+=("$p" "$found" "$name"); else missing+=("$p"); fi
 done
+for p in ${missing[@]+"${missing[@]}"}; do
+  for set in keep buffer; do
+    f="$SCANS_ROOT/$set/${p%%/*}"
+    if [ -L "$f" ] && [ ! -e "$f" ]; then die "$f is a link that leads nowhere: is the other scan store mounted?"; fi
+  done
+done
+[ ${#missing[@]} -le "$MAX_MISSING" ] ||
+  die "${#missing[@]} of ${#KEEP_PAGES[@]} scans are missing, more than $MAX_MISSING: is the whole scan store there?"
 # One line a JP2, in order: `ok`, or `truncated` and a tab and why.
 checks=()
 if $SKIP_TRUNCATED; then

@@ -689,6 +689,7 @@ async fn pg_controller_a_live_plan_is_refilled_to_the_end() {
     bench.all_done(pages, "").await;
     let result = bench.result().await;
     assert_eq!(result["refill"]["submitted"], 23);
+    assert_eq!(result["refill"]["scans_missing"], 1);
     assert_eq!(result["refill"]["ended"], "dry");
     assert_eq!(result["shadow"], false);
     // Each hold reads all journals once, and each export only those written since.
@@ -727,6 +728,7 @@ async fn pg_controller_a_live_plan_is_refilled_to_the_end() {
     let line = lines.iter().find(|l| l.contains(bench.plan())).unwrap();
     let line: Value = serde_json::from_str(line).unwrap();
     assert_eq!(line["refilled_pages"], 24);
+    assert_eq!(line["scans_missing"], 1);
     for key in [
         "submit_secs_p50",
         "submit_secs_p90",
@@ -1086,10 +1088,20 @@ async fn pg_controller_a_journal_without_a_scan_keeps_its_claim() {
         world.no_scan = [1].into();
     }
     bench.step("w1").await;
-    assert!(bench.submitted().is_empty());
+    // The other page goes on (#1698).
+    bench.all_done(2..=2, "").await;
+    let result = bench.result().await;
+    assert_eq!(result["refill"]["scans_missing"], 1, "{result}");
     let entries = bench.handover();
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_eq!(entries[0]["entry"]["page"], page(2));
+
+    // With its scan there again it goes out, by a new worker too.
+    bench.fake.world.borrow_mut().no_scan.clear();
+    bench.job().await;
+    bench.step("w2").await;
+    bench.all_done(1..=2, "").await;
+    assert_eq!(bench.result().await["refill"]["scans_missing"], 0);
 }
 
 /// The pages whose claims the worker gave back.

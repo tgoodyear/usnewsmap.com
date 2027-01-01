@@ -74,6 +74,47 @@ class PushKeepPage(unittest.TestCase):
         )
         self.assertEqual(len([l for l in self.log.read_text().splitlines() if "upload" in l]), 2)
 
+    def assert_stopped(self, r, why):
+        """The run failed, and named no page that the caller could give back."""
+        self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+        self.assertIn(why, r.stderr)
+        self.assertFalse(self.log.exists(), "something was uploaded")
+
+    def test_a_store_without_any_scan_is_not_a_missing_page(self):
+        # #1698: a mount that is gone leaves an empty directory, or none.
+        page = "nbu_gage/sn1/1890-05-03/1/7"
+        self.assert_stopped(self.run_push(page), "holds no scans")
+        (self.root / "keep").mkdir(parents=True)
+        (self.root / "buffer").mkdir()
+        self.assert_stopped(self.run_push(page), "holds no scans")
+        self.scan("nbu_gage/sn1/1890-05-03/1/8", "jp2")
+        r = self.run_push(page)
+        self.assertEqual((r.returncode, r.stdout), (3, f"missing {page}\n"), r.stderr)
+
+    def test_a_batch_whose_link_leads_nowhere_is_not_missing(self):
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")
+        cold = self.tmp / "cold/buffer/dlc_cold"
+        (self.root / "buffer").mkdir()
+        (self.root / "buffer/dlc_cold").symlink_to(cold)
+        pages = "nbu_gage/sn1/1890-05-03/1/7", "dlc_cold/sn1/1890-05-03/1/7"
+        self.assert_stopped(self.run_push(*pages), "leads nowhere")
+        cold.mkdir(parents=True)
+        self.assertEqual(self.run_push(*pages).returncode, 3)
+
+    def test_many_missing_pages_stop_the_run(self):
+        self.scan("nbu_gage/sn1/1890-05-03/1/100", "jp2")
+        pages = [f"nbu_gage/sn1/1890-05-03/1/{n}" for n in range(100, 122)]
+        r = self.run_push(*pages[:-1])
+        self.assertEqual((r.returncode, r.stdout.count("missing ")), (3, 20), r.stderr)
+        self.log.unlink()
+        self.assert_stopped(self.run_push(*pages), "21 of 22 scans are missing")
+        # The scans are really lost: an operator says so.
+        self.env["USNM_PUSH_MAX_MISSING"] = "21"
+        r = self.run_push(*pages)
+        self.assertEqual((r.returncode, r.stdout.count("missing ")), (3, 21), r.stderr)
+        self.env["USNM_PUSH_MAX_MISSING"] = "all"
+        self.assertEqual(self.run_push(*pages).returncode, 1)
+
     def test_a_scan_without_its_sidecar_is_missing(self):
         self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")
         (self.root / "keep/nbu_gage/sn1/1890-05-03/1/7.jp2.json").unlink()

@@ -120,6 +120,8 @@ impl std::error::Error for Stopping {}
 pub struct Done {
     pub submitted: usize,
     pub holds: u32,
+    /// Pages set aside because the scan store no longer has their scans (#1698).
+    pub scans_missing: usize,
     /// Why there is no further hold.
     pub ended: &'static str,
 }
@@ -156,6 +158,8 @@ pub struct Worker<'a, R> {
     lost: Cell<bool>,
     /// The plan was on its way to its high mark at the last look.
     refilling: Cell<bool>,
+    /// The pages without a scan: one with a prepared journal is looked at in every hold.
+    missing: RefCell<BTreeSet<String>>,
     fence: RefCell<Option<Fence>>,
 }
 
@@ -382,6 +386,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             refusals: live.refusals,
             lost: Cell::new(false),
             refilling: Cell::new(false),
+            missing: RefCell::default(),
             fence: RefCell::new(None),
         }
     }
@@ -421,6 +426,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             let mut done = Done {
                 submitted: 0,
                 holds: 0,
+                scans_missing: 0,
                 ended: "",
             };
             // Since when the fetcher's lock is all that stops the refill, and the next wait.
@@ -429,6 +435,7 @@ impl<'a, R: Runner> Worker<'a, R> {
                 self.go()?;
                 done.holds += 1;
                 let held = self.hold(refill).await?;
+                done.scans_missing = self.missing.borrow().len();
                 if !matches!(held, Hold::Nothing(_)) {
                     locked = None;
                 }
@@ -1365,12 +1372,18 @@ impl<'a, R: Runner> Worker<'a, R> {
                         counted,
                     });
                 }
-                // The page has a journal, so its claim must not be given up.
+                // The page has a journal, so its claim must not be given up. Without its scan it
+                // waits for a later hold, which looks again, and the others go on (#1698).
+                Scan::Missing if counted => {
+                    self.scan_missing(&page, "its journal and its claim are kept");
+                    continue;
+                }
                 _ if counted => {
                     lost = Some(page);
                     continue;
                 }
                 Scan::Missing => {
+                    self.scan_missing(&page, "its claim is given back");
                     entry.release = true;
                     made.gone += 1;
                 }
@@ -1385,10 +1398,20 @@ impl<'a, R: Runner> Worker<'a, R> {
         // Before the export: a tick that finds the new journals finds their claims too.
         write_handover(&refill.handover, &work.fence.plan, &work.entries.borrow())?;
         if let Some(page) = lost {
-            return stop(format!("{page} has a prepared journal and no usable scan"));
+            return stop(format!(
+                "{page} has a prepared journal and a scan that was cut short"
+            ));
         }
         made.busy = locked(&made.ready);
         Ok(made)
+    }
+
+    /// Nothing is fetched again for it: the page goes out once the scan store has the scan.
+    fn scan_missing(&self, page: &str, kept: &str) {
+        if self.missing.borrow_mut().insert(page.to_owned()) {
+            let plan = self.plan.plan.as_str();
+            tracing::warn!(plan, page, kept, "the scan store has no scan for the page");
+        }
     }
 
     async fn send(

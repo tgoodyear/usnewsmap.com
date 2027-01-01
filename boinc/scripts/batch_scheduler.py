@@ -1512,6 +1512,8 @@ class Transport:
                  renew_batch=None,
                  collect_worker=False):
         self.config = config
+        # Of this tick (#1698): the scans that a push found, and those that it did not.
+        self.pushed_now, self.scans_missing = set(), set()
         # --refill-worker: this plan's journals may move while the host reads them too.
         self.refill_worker = refill_worker
         # --collect-worker: so may they while the collect worker publishes.
@@ -2574,9 +2576,9 @@ class Transport:
         (checked as the first push is, with --skip-truncated-scans, #1457): they are not exported,
         and the caller settles them like a first push's. `job_ids` may be a {job id: page} map:
         each execution then reads only its own pages' journals, and a multi-batch one names each
-        journal's page (HANDOFF_JOB_PAGES) so each base batch's run reads only its own. A
-        `restage` page whose scan the push no longer finds is not exported either: it is in
-        `export_gone` after the call, for the caller to give back."""
+        journal's page (HANDOFF_JOB_PAGES) so each base batch's run reads only its own. A page whose
+        scan the push no longer finds is not exported either, and the others are (#1698): it is in
+        `export_gone` after the call, for the caller to settle (settle_export_gone)."""
         queue = self.config.get("source") == "queue"
         self.export_gone = set()
         truncated_pages = {}
@@ -2590,22 +2592,21 @@ class Transport:
             # neither the BOINC host's staged scans (4 days) nor the hand-off container's
             # scans/ (30 days) are kept that long for sure, so it goes again, wherever export
             # reads it. Only an operator's recorded retry names `supersedes`. A page whose job
-            # vanished under a submission pause (`restage`) may be as old.
+            # vanished under a submission pause (`restage`) may be as old. Any other page that an
+            # earlier tick pushed is looked for again too (#1698): its staged copy or its original
+            # may be gone by now, and the export would fail for every page beside it. Not in the
+            # container, whose copy does not depend on the scan server.
             stale = sorted({page["scan_base"] for page in pages
                             if page.get("scan_base") and (page.get("pushed_to", "container") not in readable
-                                                          or page.get("supersedes") or page.get("restage"))})
+                                                          or page.get("supersedes") or page.get("restage")
+                                                          or (dest != "container"
+                                                              and page["scan_base"] not in self.pushed_now))})
             if stale:
                 # Checked as a first push is (#1457): a scan that was cut short, or became so
                 # after its first push, is not sent again.
                 found, missing, truncated = self.push_pages(stale)
-                # Only a page that is claimed anew in effect, as a first push's: one with a job on
-                # record (`supersedes`), or whose export moved, still waits for an operator.
-                gone = {page["page"]: page["scan_base"] for page in pages if page.get("restage")
-                        and not page.get("supersedes") and page.get("scan_base") in missing}
-                require(not set(missing) - set(gone.values()),
-                        "a claimed page's scan is gone from the scan server; release it")
-                self.export_gone = set(gone)
-                pages = [page for page in pages if page["page"] not in gone]
+                self.export_gone = {page["page"] for page in pages if page.get("scan_base") in missing}
+                pages = [page for page in pages if page["page"] not in self.export_gone]
                 truncated_pages = {page["page"]: truncated[page["scan_base"]] for page in pages
                                    if page.get("scan_base") in truncated}
                 pages = [page for page in pages if page["page"] not in truncated_pages]
@@ -2885,6 +2886,13 @@ class Transport:
             found.update(f)
             missing += m
             truncated.update(t)
+        self.pushed_now.update(found)
+        if missing:
+            self.scans_missing.update(missing)
+            log_event({"event": "boinc_batch_scans_missing", "schema_version": 1, "plan": self.config["plan"],
+                       "pages": len(missing), "first": sorted(missing)[:50],
+                       "message": "the kept scan is not in the scan store: these pages are left out and the "
+                                  "others go on; nothing is fetched again"})
         return found, missing, truncated
 
     @timed("push")
@@ -4543,12 +4551,14 @@ class QueueFeed:
             self.persist()
 
     def settle_export_gone(self, gone, selected, journaled=None):
-        """Pages staged again after a submission pause cleared (`restage`) whose scan the push no
-        longer finds: given back as a first push's are (fill), and dropped from `selected` so
-        they aren't waited for. A page with a journal keeps its claim: stop for an operator."""
-        live = sorted(page for page in gone if page in (journaled or {}))
-        require(not live, f"the scan of {', '.join(live)} is gone from the scan server, but the plan holds a "
-                "journal for it; reconcile the journal before the next tick")
+        """Pages that an export left out because the push no longer finds their scans (#1698): given
+        back as a first push's are (fill), and dropped from `selected` so they aren't waited for. A
+        page with a journal (a prepared one, or a deadline retry's failed one) keeps its claim and
+        its allocation, which the journal's ownership check needs. The next tick looks for its scan
+        again, so it goes out once the scan is back."""
+        gone = [page for page in gone if page not in (journaled or {})]
+        if not gone:
+            return
         for page in gone:
             self.claims[page]["release"] = True
             self.claims[page]["scan"] = None
@@ -8571,6 +8581,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                        "first": [{"page": page, "other_plans": conflicts[page]["plans"],
                                   **({"fault": conflicts[page]["fault"]} if "fault" in conflicts[page] else {})}
                                  for page in disputed[:5]]})
+    scans_missing = sorted(getattr(transport, "scans_missing", ()))
+    if scans_missing:
+        alerts.append({"code": "scan_missing", "pages": len(scans_missing), "first": scans_missing[:5]})
     lasting = lasting_claim_conflicts(state, now, int(config.get("lease_hours") or 24))
     if lasting:
         alerts.append({"code": "claim_conflict", "pages": lasting})
@@ -8629,6 +8642,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "ownership_conflicts": len(disputed) + lasting,
         "claim_conflicts": lasting,
         "dead_letters_failed": len(unlettered),
+        "scans_missing": len(scans_missing),
         "settled_elsewhere": len(conflicts) - len(disputed),
         "superseded_reservations": len(superseded),
         "stood_down": sum(1 for entry in conflicts.values() if entry.get("stood_down")),
