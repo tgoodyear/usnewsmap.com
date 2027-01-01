@@ -849,6 +849,138 @@ async fn the_command_line_takes_scans_from_several_directories() {
     assert_eq!(index.matches("\"pending\"").count(), 2);
 }
 
+/// Gives the unit that `create_work` was called for with `args` to the worker in a slot, as the
+/// client does, and puts what it returns where the assimilator does. The templates and the
+/// arguments alone say which file goes where. Returns the slot.
+async fn read_as_a_volunteer(site: &Site, args: &str, engine: &Path) -> tempfile::TempDir {
+    let args: Vec<_> = args.split_whitespace().collect();
+    let option = |name: &str| args[args.iter().position(|a| *a == name).unwrap() + 1];
+    let open_names = |template: &str| -> Vec<String> {
+        std::fs::read_to_string(site.path("project").join(template))
+            .unwrap()
+            .split("<open_name>")
+            .skip(1)
+            .map(|rest| rest.split_once("</open_name>").unwrap().0.to_owned())
+            .collect()
+    };
+    let slot = tempfile::tempdir().unwrap();
+    let inputs = open_names(option("--wu_template"));
+    for (physical, name) in args[args.len() - inputs.len()..].iter().zip(&inputs) {
+        std::fs::copy(
+            site.path("project/download").join(physical),
+            slot.path().join(name),
+        )
+        .unwrap();
+    }
+    let base = format!("registry.example/tesseract@sha256:{}", "c".repeat(64));
+    super::work::run_as(slot.path(), &base, engine.to_owned())
+        .await
+        .unwrap();
+    for name in open_names(option("--result_template")) {
+        let spooled = format!(
+            "project/results/{}/{}__file_{name}",
+            option("--batch"),
+            option("--wu_name")
+        );
+        std::fs::copy(slot.path().join(name), site.path(&spooled)).unwrap();
+    }
+    slot
+}
+
+/// The engine gets a scan of either kind as it is in its file, and the results are the same.
+#[tokio::test]
+async fn a_jpeg_goes_all_the_way_just_as_a_jp2_does() {
+    let site = Site::new(2);
+    let mut jpeg = std::io::Cursor::new(vec![]);
+    image::GrayImage::from_fn(60, 40, |x, y| image::Luma([((x * y) % 256) as u8]))
+        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+        .unwrap();
+    let scans = [
+        ("a/1.jpg", jpeg.into_inner()),
+        (
+            "a/2.jp2",
+            include_bytes!("../../tests/fixtures/line-60x40.jp2").to_vec(),
+        ),
+    ];
+    assert!(scans[0].1.starts_with(b"\xff\xd8\xff"));
+    assert!(scans[1].1.starts_with(b"\x00\x00\x00\x0cjP  "));
+    let mut list = String::new();
+    for (n, (name, bytes)) in scans.iter().enumerate() {
+        std::fs::write(site.path("scans").join(name), bytes).unwrap();
+        let row = serde_json::json!({
+            "doc_id": doc(n + 1), "scan": name, "production_text_sha256": sha256(b"eng\n"),
+        });
+        list.push_str(&format!("{row}\n"));
+    }
+    std::fs::write(site.path("pages.jsonl"), list).unwrap();
+
+    // An engine that keeps a copy of what each model was given to read.
+    let engine = site.path("engine/tesseract");
+    std::fs::create_dir(site.path("engine")).unwrap();
+    std::fs::write(site.path("engine/alto"), ALTO).unwrap();
+    usnm_test_support::write_executable(
+        &engine,
+        format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+             --version) echo 'tesseract 5.5.0'; exit ;;\n\
+             --list-langs) printf 'List of available languages (1):\\neng\\n'; exit ;;\n\
+             esac\n\
+             cp \"$1\" '{dir}/seen_'\"$4\"\n\
+             echo \"$4\" > \"$2.txt\"\n\
+             cat '{dir}/alto' > \"$2.xml\"\n",
+            dir = site.path("engine").display()
+        ),
+    )
+    .unwrap();
+
+    let s = stage::run(&site.stage("one")).unwrap();
+    assert_eq!((s.staged, s.refused), (2, 0));
+    assert_eq!(send(&site.submit("one")).await.unwrap().submitted, 2);
+    for (args, (name, bytes)) in site.created().iter().zip(&scans) {
+        let slot = read_as_a_volunteer(&site, args, &engine).await;
+        assert!(slot.path().join(RESULT_FILE).exists());
+        for model in ["eng", "first", "second"] {
+            let seen = site.path("engine").join(format!("seen_{model}"));
+            assert!(std::fs::read(&seen).unwrap() == *bytes, "{name} {model}");
+            std::fs::remove_file(seen).unwrap();
+        }
+    }
+
+    let (summary, rows) = site.collect("one");
+    assert_eq!(
+        summary,
+        collect::Summary {
+            collected: 2,
+            ..Default::default()
+        }
+    );
+    for (n, (row, (name, _))) in rows.iter().zip(&scans).enumerate() {
+        assert_eq!(row["status"], "collected", "{name}: {row}");
+        assert_eq!(row["control_is_production_text"], true, "{name}: {row}");
+        for (reading, model) in row["readings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(["eng", "first", "second"])
+        {
+            assert_eq!(reading["name"], model);
+            assert!(reading["seconds"].as_f64().unwrap() > 0.0, "{reading}");
+            let out = site.path("out").join(doc(n + 1));
+            assert_eq!(
+                std::fs::read_to_string(out.join(format!("{model}.txt"))).unwrap(),
+                format!("{model}\n")
+            );
+            assert_eq!(
+                std::fs::read_to_string(out.join(format!("{model}.xml"))).unwrap(),
+                ALTO
+            );
+        }
+    }
+    assert_eq!(rows[0]["readings"].as_array().unwrap().len(), 3);
+    assert_eq!(rows[1]["readings"].as_array().unwrap().len(), 3);
+}
+
 /// Production collects a job by its journal record, and a trial never has one.
 #[tokio::test]
 async fn production_collect_refuses_a_trial() {

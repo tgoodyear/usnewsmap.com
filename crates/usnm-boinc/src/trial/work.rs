@@ -64,6 +64,19 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
     unit(work, &job, &bench).await
 }
 
+/// Reads the slot `work` as the image does, with the Tesseract image `base` and the engine `program`
+/// in place of the image's own.
+#[cfg(test)]
+pub(super) async fn run_as(work: &Path, base: &str, program: PathBuf) -> anyhow::Result<()> {
+    let bench = Bench {
+        base: base.to_owned(),
+        program,
+        memory: Memory::unreadable(work),
+        check_installed: |_| Ok(()),
+    };
+    unit(work, &read_job(work)?, &bench).await
+}
+
 /// Reads the unit, and removes the laid-out models however that ends. In a Docker job container
 /// they belong to root, and the client then can't empty the slot.
 async fn unit(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<()> {
