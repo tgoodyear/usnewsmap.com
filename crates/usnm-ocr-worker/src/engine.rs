@@ -9,7 +9,7 @@ use usnm_core::ocr_engine::Digest;
 pub use usnm_ocr_contract::routing::{EngineKind, EngineRoute};
 
 mod column_cut;
-mod page_clock;
+pub mod page_clock;
 mod sandbox;
 mod tesseract;
 
@@ -580,7 +580,7 @@ fn route_with_catalog(
 }
 
 /// The last `n` characters of `s`.
-pub(crate) fn tail(s: &str, n: usize) -> String {
+pub fn tail(s: &str, n: usize) -> String {
     let skip = s.chars().count().saturating_sub(n);
     s.chars().skip(skip).collect()
 }
