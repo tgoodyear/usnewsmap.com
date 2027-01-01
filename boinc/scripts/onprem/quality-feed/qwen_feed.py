@@ -214,8 +214,12 @@ def transfer_subset(a, payload, identity):
 
 def ship_subsets(a):
     """The existing Temporal ship activity opts in; this creates no new owner or timer."""
-    outbox = a.outbox
-    with (outbox / (".qwen-ship-" + a.campaign + ".lock")).open("a") as lock:
+    path = a.outbox / (".qwen-ship-" + a.campaign + ".lock")
+    inherited = getattr(a, "ship_lock_fd", None)
+    # quality-ship.sh's own descriptor has the lock already, and locking it again changes nothing.
+    with path.open("a") if inherited is None else os.fdopen(inherited, "a") as lock:
+        if not os.path.samestat(os.fstat(lock.fileno()), path.stat()):
+            raise ValueError("--ship-lock-fd is not this campaign's ship lock")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -547,7 +551,11 @@ def ship_main():
     ap.add_argument("--max-unsent", type=int, default=300)  # Legacy CLI compatibility; never gates native.
     ap.add_argument("--step-window-minutes", type=int, default=0)
     ap.add_argument("--what-if", action="store_true")
+    ap.add_argument("--ship-lock-fd", type=int, help="quality-ship.sh's open descriptor of the campaign's ship lock")
     a = ap.parse_args()
+    # quality-ship.sh pays the owed verifies and locks the roots; a run without it would skip both.
+    if a.ship_lock_fd is None:
+        ap.error("--ship-lock-fd is missing: start a subset shipment with quality-ship.sh --qwen-subsets")
     if not a.server_host:
         ap.error("the BOINC server's host is not set: pass --server-host or set SERVER_HOST")
     if a.server_ct is None:

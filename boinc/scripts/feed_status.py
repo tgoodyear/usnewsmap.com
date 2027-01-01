@@ -155,6 +155,10 @@ ROOT_DISK_MIN_FREE_BYTES = 50 * 1024**3
 # Tasks whose container docker_wrapper couldn't stop (#2796), on only when the config sets
 # "wrapper_stops". The scan runs once a day, so its last record is stale after two missed runs.
 WRAPPER_STOPS_MAX_AGE_S = 50 * 3600
+# An own computer whose BOINC client doesn't see a GPU it should have (#1698), on only when the config
+# sets "expected_gpus". BOINC looks for GPUs once, when it starts, so a failed detection lasts until
+# the next restart. Ten minutes leaves time for someone who is already restarting it.
+GPU_UNUSABLE_HOLD_S = 10 * 60
 # Which source each check waits on (#1698). An unknown check carries the first of its sources
 # that is down as `cause` ("source:server"), and the alert rule raises one alert per cause, not one
 # per check: a server source going down turned six checks unknown, and each was its own email.
@@ -164,7 +168,7 @@ DEPENDS = (
                 "main_timer_stopped", "server_root_disk", "wrapper_stops")),
     ("controller", ("plan_discovery", "main_timer_stopped", "archive_timer_stopped") + CONTROLLER_TICK_CHECKS),
     ("backlog", ("usnm_ocr_no_work", "usnm_qwen_no_work")),
-    ("clients", ("cpu_shortage", "gpu_shortage")),
+    ("clients", ("cpu_shortage", "gpu_shortage", "gpu_unusable")),
     ("dbbackup", DB_CHECKS),
 )
 # A planned maintenance window (#1698): the rotation window's file format, limit and expiry, plus the
@@ -432,7 +436,8 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
         # A source under maintenance must not hide another that is down too.
         return next((source for source in found if source not in held_names), found[0] if found else None)
 
-    def check(code, condition, hold=0, generation=None, archive_until=None, **measurements):
+    def check(code, condition, hold=0, generation=None, archive_until=None, started=None, **measurements):
+        # `started`: when the condition began, for a check that times its own parts.
         prior = old.get(code, {})
         if not isinstance(prior, dict):
             prior = {}
@@ -441,6 +446,8 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
         # A corrupt or future-dated timer is not an elapsed duration.
         if not isinstance(since, (int, float)) or not 0 <= since <= now:
             since = now
+        if started is not None:
+            since = started
         duration = now - since if condition is True else 0
         rotated = code in ROTATION_DEFERRED and deferred_until is not None and now < deferred_until
         archived = archive_until is not None and now < archive_until
@@ -563,6 +570,10 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
     stops = facts.get("wrapper_stops")
     if stops is not None:
         wrapper_stops_check(check, stops, now)
+    gpus, gpus_since = facts.get("gpu_unusable"), {}
+    if gpus is not None:
+        gpus_since = missing_since(gpus["missing"], previous.get("gpus_missing_since") if continuous else None, now)
+        gpu_unusable_check(check, gpus, gpus_since, now)
     stopped = facts.get("main_timer_stopped")
     if stopped is not None:
         main_timer_check(check, stopped)
@@ -683,6 +694,7 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
              "last_failure_at": max(failure_at, previous.get("last_failure_at", 0)),
              "maintenance_failure_at": maintenance_at,
              "collection_elapsed": carried, "archive_runs": archived_runs,
+             **({"gpus_missing_since": gpus_since} if gpus_since else {}),
              "collection_faults": {fault: value for fault, value in fault_times.items() if value is not None},
              **({"collection_outside": outside_carried, "collection_outside_checks": maintenance["checks"]}
                 if maintenance else {})}
@@ -751,6 +763,29 @@ def wrapper_stops_check(check, stops, now):
         check("wrapper_stops", True, generation="scan_stale", reason="scan_stale", seconds=age)
     else:
         check("wrapper_stops", False, seconds=age)
+
+
+def missing_since(missing, remembered, now):
+    """When each "host N: GPU" in `missing` was first seen missing without a break. `remembered` is
+    the previous evaluation's answer, or None after a reset."""
+    remembered = remembered if isinstance(remembered, dict) else {}
+    return {name: since if type(since := remembered.get(name)) in (int, float) and 0 <= since <= now else now
+            for name in missing}
+
+
+def gpu_unusable_check(check, gpus, since, now):
+    """gpu_unusable (#1698): an own client has not reported an expected GPU for GPU_UNUSABLE_HOLD_S.
+    Each GPU has its own time (`since`, from missing_since), so one computer can't inherit another's,
+    and a firing check names only those missing that long. A missing GPU counts whatever the other
+    clients say. Otherwise a client that can't be read, or doesn't report its GPUs, makes the check
+    unknown."""
+    if gpus["missing"]:
+        lasting = [name for name in gpus["missing"] if now - since[name] >= GPU_UNUSABLE_HOLD_S]
+        named = lasting or gpus["missing"]
+        check("gpu_unusable", True, GPU_UNUSABLE_HOLD_S, started=min(since.values()), reason="gpu_missing",
+              hosts=len({name.split(":")[0] for name in named}), missing_gpus=named)
+    else:
+        check("gpu_unusable", None if gpus["unknown"] else False, GPU_UNUSABLE_HOLD_S, reason=gpus["unknown"])
 
 
 def handoff_r2_check(check, copy, now, limits=None):

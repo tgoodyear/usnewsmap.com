@@ -68,5 +68,12 @@
     "windows_x86_64": "sha256:b57dbac1479fdb30b64a576cc7432355ec20110233e6382470efe322e5f5d064",
     "arm64-apple-darwin": "sha256:b6d0ae93317ca09aaca4a0473ab5d815f45e336edd2eeb19257116579e497689",
     "aarch64-unknown-linux-gnu": "sha256:b6d0ae93317ca09aaca4a0473ab5d815f45e336edd2eeb19257116579e497689"
+  },
+  "sha256:2515087ebc1124e4405ccbdf269ef40941ecc4475c213870f50e45340b9237e3": {
+    "x86_64-pc-linux-gnu": "sha256:c0f63a24031e609606a77a867c78078feff5e278abf0d72e4eabdaddcb619b3e",
+    "x86_64-apple-darwin": "sha256:c0f63a24031e609606a77a867c78078feff5e278abf0d72e4eabdaddcb619b3e",
+    "windows_x86_64": "sha256:c0f63a24031e609606a77a867c78078feff5e278abf0d72e4eabdaddcb619b3e",
+    "arm64-apple-darwin": "sha256:8a6fa9b185b1023feeb360ca868910fb8652c3bc21cb0e85c6b104c0706f702d",
+    "aarch64-unknown-linux-gnu": "sha256:8a6fa9b185b1023feeb360ca868910fb8652c3bc21cb0e85c6b104c0706f702d"
   }
 }
