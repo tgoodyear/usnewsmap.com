@@ -12,11 +12,12 @@
 //! can run before the caller takes its step lock ([`Files::Only`]); the run
 //! under the lock ([`Files::Prechecked`]) then only makes sure that nothing
 //! changed since.
+use super::stage::settled_generation;
 use super::{units, APP, JOB_FILE, PLACES_FILE, QE_FILE};
 use crate::{atomic, read};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 use usnm_ocr_contract::quality::{
@@ -66,7 +67,7 @@ const MAX_COPIED_JSON: usize = 64 * 1024;
 /// In the campaign's root: the units [`Files::Only`] last found for its samples, so the run under
 /// the lock doesn't read every unsubmitted job again to find them.
 const SELECTED_FILE: &str = "selected.json";
-const SELECTED_VERSION: u32 = 2;
+const SELECTED_VERSION: u32 = 3;
 const MAX_SELECTED_JSON: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -79,6 +80,9 @@ struct Selected {
     /// The other unsubmitted units whose jobs were read and hold no page of the samples. A unit in
     /// neither list, or whose job changed since, is looked into again.
     others: BTreeMap<String, Stamp>,
+    /// [`settled_generation`] from before the search. While it stays the same, no job in `others`
+    /// has changed, and the run under the lock doesn't open them to find that out.
+    generation: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -477,6 +481,7 @@ fn record_selection(
     samples: &[PathBuf],
     units: &[PathBuf],
     others: BTreeMap<String, Stamp>,
+    generation: Option<String>,
 ) -> anyhow::Result<()> {
     let record = Selected {
         v: SELECTED_VERSION,
@@ -486,6 +491,7 @@ fn record_selection(
             .filter_map(|u| Some(u.file_name()?.to_str()?.to_owned()))
             .collect(),
         others,
+        generation,
     };
     atomic(&root.join(SELECTED_FILE), &serde_json::to_vec(&record)?)
 }
@@ -500,22 +506,28 @@ fn recorded_selection(root: &Path, dir: &Path, samples: &[PathBuf]) -> Option<Ve
     if record.v != SELECTED_VERSION || !sums.iter().all(|s| record.samples.contains(s)) {
         return None;
     }
+    let unchanged = record.generation.is_some() && record.generation == settled_generation(root);
     let mut units = Vec::new();
+    let mut listed = BTreeSet::new();
     for name in &record.units {
         let plain = Path::new(name).file_name() == Some(std::ffi::OsStr::new(name));
         let unit = dir.join(name);
         if !plain || !unit.join(JOB_FILE).exists() {
             return None;
         }
+        listed.insert(name.as_str());
         units.push(unit);
     }
     for entry in std::fs::read_dir(dir).ok()? {
         let unit = entry.ok()?.path();
-        let settled = unit
-            .file_name()
-            .and_then(|n| record.others.get(n.to_str()?))
-            .is_some_and(|s| stamp(&unit.join(JOB_FILE)).is_ok_and(|now| now == *s));
-        if !settled && !unit.join("submitted").exists() && !units.contains(&unit) {
+        let name = unit.file_name().and_then(|n| n.to_str());
+        if name.is_some_and(|n| listed.contains(n)) {
+            continue;
+        }
+        let settled = name
+            .and_then(|n| record.others.get(n))
+            .is_some_and(|s| unchanged || stamp(&unit.join(JOB_FILE)).is_ok_and(|now| now == *s));
+        if !settled && !unit.join("submitted").exists() {
             units.push(unit);
         }
     }
@@ -539,9 +551,11 @@ pub async fn run_selected(
             Files::Prechecked => recorded_selection(&opts.root, &dir, &opts.samples),
             Files::Copy | Files::Only => None,
         };
+        // Read before the search, so staging that starts during it shows later.
+        let generation = settled_generation(&opts.root);
         let (found, others) = units_of_samples(&dir, &opts.samples, among)?;
         if opts.files == Files::Only {
-            record_selection(&opts.root, &opts.samples, &found, others)?;
+            record_selection(&opts.root, &opts.samples, &found, others, generation)?;
         }
         found
     };
@@ -1101,6 +1115,7 @@ mod tests {
                 samples: sample_sums(std::slice::from_ref(&second)).unwrap(),
                 units: vec![name.into()],
                 others: BTreeMap::new(),
+                generation: None,
             };
             let bytes = serde_json::to_vec(&record).unwrap();
             atomic(&opts.root.join(SELECTED_FILE), &bytes).unwrap();
@@ -1132,6 +1147,42 @@ mod tests {
         assert_eq!(run(&opts).await.unwrap().submitted, 2);
         assert!(dirs[1].join("submitted").is_file());
         assert!(!dirs[2].join("submitted").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jobs_of_other_samples_are_opened_again_only_after_staging() {
+        use super::super::stage::UnitChanges;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut opts, dirs) = campaign(tmp.path(), 4);
+        opts.samples = vec![sample(tmp.path(), "wanted.jsonl", &[doc(&dirs[0])])];
+        let dir = units(&opts.root);
+        let looked_at = || recorded_selection(&opts.root, &dir, &opts.samples).unwrap();
+        let rewrite = |unit: &Path| {
+            let job = std::fs::read(unit.join(JOB_FILE)).unwrap();
+            atomic(&unit.join(JOB_FILE), &job).unwrap();
+        };
+        UnitChanges::begin(&opts.root).unwrap().done().unwrap();
+        run(&opts).await.unwrap();
+        // The campaign's generation is the recorded one, so the other jobs aren't opened: this
+        // one, changed without staging, isn't noticed.
+        rewrite(&dirs[2]);
+        assert_eq!(looked_at(), vec![dirs[0].clone()]);
+        // A directory the record doesn't know is always looked into.
+        let new = dir.join("new");
+        std::fs::create_dir(&new).unwrap();
+        assert_eq!(looked_at(), vec![dirs[0].clone(), new.clone()]);
+        std::fs::remove_dir(&new).unwrap();
+
+        // Staging that started since, finished or not, has every other job checked.
+        let changes = UnitChanges::begin(&opts.root).unwrap();
+        assert_eq!(looked_at(), vec![dirs[0].clone(), dirs[2].clone()]);
+        // So does a selection made while staging runs.
+        run(&opts).await.unwrap();
+        rewrite(&dirs[3]);
+        assert_eq!(looked_at(), vec![dirs[0].clone(), dirs[3].clone()]);
+        changes.done().unwrap();
+        assert_eq!(looked_at(), vec![dirs[0].clone(), dirs[3].clone()]);
     }
 
     #[test]

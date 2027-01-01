@@ -405,19 +405,22 @@ submit_staged() {
   # The status page caches its counts for a minute; the controller's next tick reads the queue
   # these units joined, as after the bridge step. --help reads nothing, so asking for it here
   # costs no time and can't disagree with the image that submits. The samples' paths hold no
-  # spaces (checked when the chunk was received), so they go as one argument.
+  # spaces (checked when the chunk was received), so they go as one argument. The count of jobs, the
+  # two arguments after it, is from before the lock. It bounds an image that submits the whole
+  # campaign; with the samples named, every job of theirs goes, also one staged or repaired since.
   # shellcheck disable=SC2016  # expanded in the container
   in_ct flock -w "$1" -E 75 /run/usnm-boinc-step.lock podman exec usnm-boinc-server \
     timeout --signal=TERM --kill-after=30s 30m sh -c \
     'samples=$1; shift
     case "$(usnm-boinc quality submit --help)" in
       *--files-prechecked*)
+        shift 2
         for s in $samples; do set -- "$@" --sample "$s"; done
-        set -- "$@" --files-prechecked ;;
+        set -- "$@" --max-units 1000000 --files-prechecked ;;
     esac
     usnm-boinc quality submit "$@" && rm -f /project/usnmocr/html/cache/f2/server_status.php_job_status' sh \
-    "${STAGED_SAMPLES[*]}" --root "/project/quality/$target" --project /project/usnmocr \
-    --max-units "$STAGED_JOBS" || rc=$?
+    "${STAGED_SAMPLES[*]}" --max-units "$STAGED_JOBS" \
+    --root "/project/quality/$target" --project /project/usnmocr || rc=$?
   [ "$rc" -eq 0 ] || return "$rc"
   for c in "${STAGED[@]}"; do
     freed=$("${SSH[@]}" pct exec "$CT" -- python3 - --campaign "$target" --chunk "$c" --after-submit \

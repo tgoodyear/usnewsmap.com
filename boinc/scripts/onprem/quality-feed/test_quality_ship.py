@@ -609,14 +609,16 @@ esac
         self.assertEqual(self.run_ship([], native=False).returncode, 0)
         calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
         copy, submit = (c for c in calls if "--max-units" in c)
-        plain = "quality submit --root /project/quality/test --project /project/usnmocr --max-units 1"
-        mine = plain + " --sample /project/quality/test/incoming/c00001/sample.jsonl"
+        where = "--root /project/quality/test --project /project/usnmocr"
+        named = " --sample /project/quality/test/incoming/c00001/sample.jsonl"
         new = "--files-only --files-prechecked"
-        self.assertEqual(self.server_script(copy, new), (0, [mine + " --files-only"]))
-        self.assertEqual(self.server_script(submit, new), (0, [mine + " --files-prechecked"]))
+        self.assertEqual(self.server_script(copy, new), (0, [f"quality submit {where} --max-units 1{named} --files-only"]))
+        # The count from before the lock doesn't bound the samples' jobs: one may have come since.
+        self.assertEqual(self.server_script(submit, new),
+                         (0, [f"quality submit {where}{named} --max-units 1000000 --files-prechecked"]))
         # An image from before the flags submits as it always did, and is never asked to copy.
         self.assertEqual(self.server_script(copy, ""), (64, []))
-        self.assertEqual(self.server_script(submit, ""), (0, [plain]))
+        self.assertEqual(self.server_script(submit, ""), (0, [f"quality submit --max-units 1 {where}"]))
         # Either one's failure reaches the shipper.
         self.assertEqual(self.server_script(copy, new, submit_exit=3)[0], 3)
         self.assertEqual(self.server_script(submit, new, submit_exit=3)[0], 3)
