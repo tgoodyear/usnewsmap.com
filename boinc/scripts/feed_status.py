@@ -155,6 +155,10 @@ ROOT_DISK_MIN_FREE_BYTES = 50 * 1024**3
 # Tasks whose container docker_wrapper couldn't stop (#2796), on only when the config sets
 # "wrapper_stops". The scan runs once a day, so its last record is stale after two missed runs.
 WRAPPER_STOPS_MAX_AGE_S = 50 * 3600
+# An own computer whose BOINC client doesn't see a GPU it should have (#1698), on only when the config
+# sets "expected_gpus". BOINC looks for GPUs once, when it starts, so a failed detection lasts until
+# the next restart. Ten minutes leaves time for someone who is already restarting it.
+GPU_UNUSABLE_HOLD_S = 10 * 60
 # Which source each check waits on (#1698). An unknown check carries the first of its sources
 # that is down as `cause` ("source:server"), and the alert rule raises one alert per cause, not one
 # per check: a server source going down turned six checks unknown, and each was its own email.
@@ -164,7 +168,7 @@ DEPENDS = (
                 "main_timer_stopped", "server_root_disk", "wrapper_stops")),
     ("controller", ("plan_discovery", "main_timer_stopped", "archive_timer_stopped") + CONTROLLER_TICK_CHECKS),
     ("backlog", ("usnm_ocr_no_work", "usnm_qwen_no_work")),
-    ("clients", ("cpu_shortage", "gpu_shortage")),
+    ("clients", ("cpu_shortage", "gpu_shortage", "gpu_unusable")),
     ("dbbackup", DB_CHECKS),
 )
 # A planned maintenance window (#1698): the rotation window's file format, limit and expiry, plus the
@@ -563,6 +567,9 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
     stops = facts.get("wrapper_stops")
     if stops is not None:
         wrapper_stops_check(check, stops, now)
+    gpus = facts.get("gpu_unusable")
+    if gpus is not None:
+        gpu_unusable_check(check, gpus)
     stopped = facts.get("main_timer_stopped")
     if stopped is not None:
         main_timer_check(check, stopped)
@@ -751,6 +758,17 @@ def wrapper_stops_check(check, stops, now):
         check("wrapper_stops", True, generation="scan_stale", reason="scan_stale", seconds=age)
     else:
         check("wrapper_stops", False, seconds=age)
+
+
+def gpu_unusable_check(check, gpus):
+    """gpu_unusable (#1698): an own client has not reported an expected GPU for GPU_UNUSABLE_HOLD_S.
+    One that misses a GPU counts whatever the others say. Otherwise a client that can't be read, or
+    doesn't report its GPUs, makes the check unknown."""
+    if gpus["missing"]:
+        check("gpu_unusable", True, GPU_UNUSABLE_HOLD_S, reason="gpu_missing", hosts=gpus["hosts"],
+              missing_gpus=gpus["missing"])
+    else:
+        check("gpu_unusable", None if gpus["unknown"] else False, GPU_UNUSABLE_HOLD_S, reason=gpus["unknown"])
 
 
 def handoff_r2_check(check, copy, now, limits=None):

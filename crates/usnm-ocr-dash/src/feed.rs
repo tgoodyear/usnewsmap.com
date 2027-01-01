@@ -18,7 +18,7 @@ const CHECKS: [&str; 7] = [
 /// Opt-in checks (#1462, #1698, #1715, #1898, #2118, #2508, #2052, #2796, and the BOINC database's backups and replica): each appears
 /// at most once, and no other code is accepted. Deploy a dashboard that knows a code before an
 /// evaluator config turns it on.
-const OPTIONAL_CHECKS: [&str; 16] = [
+const OPTIONAL_CHECKS: [&str; 17] = [
     "feeder_allocation",
     "general_admission",
     "controller_cap",
@@ -35,6 +35,7 @@ const OPTIONAL_CHECKS: [&str; 16] = [
     "archive_timer_stopped",
     "wrapper_stops",
     "dead_letter_growth",
+    "gpu_unusable",
 ];
 const MAX_BYTES: u64 = 65536;
 /// feed_collect's own-client limit: a shortage check can't exclude more hosts than that.
@@ -151,6 +152,9 @@ pub struct Check {
     pub results: Option<u64>,
     pub hosts: Option<u64>,
     pub versions: Option<Vec<String>>,
+    /// gpu_unusable (#1698): GPUs that own clients should report and don't, such as
+    /// "host 9: NVIDIA". `hosts` is on how many computers.
+    pub missing_gpus: Option<Vec<String>>,
     /// The source an unknown check waits on, such as "source:server".
     pub cause: Option<String>,
     /// cpu_shortage and gpu_shortage (#1698): own hosts left out because their running tasks
@@ -528,6 +532,26 @@ mod tests {
         value["checks"].as_array_mut().unwrap().push(check.clone());
         let view = parse(&serde_json::to_vec(&value).unwrap(), now).unwrap();
         assert_eq!(view.checks.last().unwrap().results, Some(120));
+        value["checks"].as_array_mut().unwrap().push(check);
+        assert!(parse(&serde_json::to_vec(&value).unwrap(), now).is_err());
+    }
+
+    #[test]
+    fn the_gpu_unusable_check_is_accepted_once() {
+        let now = Utc::now();
+        let mut value = document(now.timestamp());
+        let check = json!({
+            "code": "gpu_unusable", "state": "firing", "duration_s": 600, "threshold_s": 600,
+            "reason": "gpu_missing", "hosts": 1, "missing_gpus": ["host 9: NVIDIA"]
+        });
+        value["checks"].as_array_mut().unwrap().push(check.clone());
+        let view = parse(&serde_json::to_vec(&value).unwrap(), now).unwrap();
+        let gpus = view.checks.last().unwrap();
+        assert_eq!(gpus.hosts, Some(1));
+        assert_eq!(
+            gpus.missing_gpus.as_deref(),
+            Some(&["host 9: NVIDIA".to_string()][..])
+        );
         value["checks"].as_array_mut().unwrap().push(check);
         assert!(parse(&serde_json::to_vec(&value).unwrap(), now).is_err());
     }

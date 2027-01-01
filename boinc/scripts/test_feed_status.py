@@ -475,6 +475,39 @@ class DurationTest(unittest.TestCase):
             self.assertEqual((checks["wrapper_stops"]["state"], checks["wrapper_stops"]["reason"]), (state, reason))
         self.assertNotEqual(checks["collection"]["state"], "healthy")
 
+    def test_gpu_unusable_is_opt_in_and_fires_after_its_hold(self):
+        # #1698: a client that found no GPU at its start left it idle until someone looked.
+        self.assertNotIn("gpu_unusable", self.tick(0))
+        self.state = {}
+        seen = {"missing": [], "hosts": 0, "unknown": None}
+        lost = {"missing": ["host 9: NVIDIA"], "hosts": 1, "unknown": None}
+        self.facts["gpu_unusable"] = seen
+        self.assertEqual(self.tick(0)["gpu_unusable"]["state"], "healthy")
+        # One lost reading, or a restart within the hold, never fires.
+        self.facts["gpu_unusable"] = lost
+        self.assertEqual(self.tick(60)["gpu_unusable"]["state"], "pending")
+        self.facts["gpu_unusable"] = seen
+        self.assertEqual(self.tick(120)["gpu_unusable"]["state"], "healthy")
+        self.facts["gpu_unusable"] = lost
+        for at in range(180, 180 + F.GPU_UNUSABLE_HOLD_S, 60):
+            self.assertEqual(self.tick(at)["gpu_unusable"]["state"], "pending")
+        # A second host joining, or one that can't be read, doesn't start the hold again.
+        self.facts["gpu_unusable"] = {"missing": ["host 9: NVIDIA", "host 10: ATI"], "hosts": 2,
+                                      "unknown": "client_unavailable"}
+        found = self.tick(180 + F.GPU_UNUSABLE_HOLD_S)["gpu_unusable"]
+        self.assertEqual({key: found[key] for key in ("state", "reason", "hosts", "missing_gpus")},
+                         {"state": "firing", "reason": "gpu_missing", "hosts": 2,
+                          "missing_gpus": ["host 9: NVIDIA", "host 10: ATI"]})
+        self.assertIn('boinc_feed_hosts{check="gpu_unusable"} 2', F.metrics(self.document))
+        self.facts["gpu_unusable"] = seen | {"unknown": "not_reported"}
+        found = self.tick(840)["gpu_unusable"]
+        self.assertEqual((found["state"], found["reason"]), ("unknown", "not_reported"))
+        self.facts["gpu_unusable"] = seen | {"unknown": "client_unavailable"}
+        self.facts["sources"] = {"client_0": {"observed_at": None, "state": "unknown", "reason": "stale_source"}}
+        found = self.tick(900)["gpu_unusable"]
+        self.assertEqual((found["state"], found["cause"]), ("unknown", "source:clients"))
+        self.assertIn("gpu_unusable", F.MAINTENANCE_NAMES)
+
     def test_server_root_disk_is_opt_in_and_fires_under_the_free_space_floor(self):
         # #2508: the root filesystem filled and a tick failed in submit with nothing firing first.
         self.assertNotIn("server_root_disk", self.tick(0))
