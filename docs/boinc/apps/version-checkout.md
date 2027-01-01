@@ -116,7 +116,9 @@ These two rows fail most, and this step costs no database write and no release w
 
 - `--target_host` names the computer, and `--app_version_num` the version.
 - `--batch 1`. The scheduler refuses any other batch above 0 for plan class `docker`, and the
-  only sign is `App version for assigned WU not found` in its log.
+  only sign is `App version for assigned WU not found` in its log. The results go to `results/1`,
+  which also holds [trial readings](trial-models.md) (`usnm_trial_*`), so pick the test jobs' files
+  by name.
 - `--min_quorum 1 --target_nresults 1 --max_error_results 1 --max_total_results 1`, so a failure
   is reported once and not retried.
 - The name is `usnm_test<version>_h<host>_<1|2>`.
@@ -189,7 +191,8 @@ version misses them, report that; don't change the limits to fit.
   the rest.
 
 Record one line per row on the release's issue: platform, version, commit, result, and what
-wasn't tested. Then delete the test jobs' output files.
+wasn't tested. Then delete the test jobs' output files, by name: `results/1` can hold trial
+readings too.
 
 ## What the first run found
 
