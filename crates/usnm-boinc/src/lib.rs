@@ -1136,6 +1136,35 @@ pub fn installed_models() -> BTreeSet<String> {
         .map(str::to_owned)
         .collect()
 }
+/// Why an export may not read a queued page with the column-cut re-read mark `reserved` (#2122), if
+/// it may not. `list` is the sha256 of the export's re-read list, and `expected` is the mark that
+/// this list gives the page.
+fn not_this_exports(
+    reserved: Option<&str>,
+    column_cut: bool,
+    list: Option<&str>,
+    expected: Option<&str>,
+) -> Option<String> {
+    if reserved.is_some() && !column_cut {
+        return Some(
+            "it is reserved as a column-cut re-read, and this export has no --column-cut".into(),
+        );
+    }
+    match (reserved, list) {
+        // The reservation and the list agree: a listed page is reserved under this list, and no
+        // page is reserved under another one.
+        (_, Some(list)) => (reserved != expected).then(|| {
+            format!(
+                "it is reserved with column-cut re-read mark {reserved:?}, but this export's re-read list {list} gives {expected:?}"
+            )
+        }),
+        // The plan has no list, so a marked reservation is another list's.
+        (Some(_), None) => {
+            Some("it is reserved as a column-cut re-read, but this export has no re-read list".into())
+        }
+        (None, None) => None,
+    }
+}
 /// Export a small, explicitly allocated cohort and register native requests.
 pub async fn export(
     opts: &ExportOptions,
@@ -1637,41 +1666,35 @@ pub async fn export(
             // keeps its record, marked or not, and a page read whole is never marked. A
             // deadline retry reads the page as the failed job did, its mark included, whatever
             // this export's list says. The mark is settled before the first file is written, so
-            // a refused export leaves no job directory behind.
+            // a refused or skipped page leaves no job directory behind.
             let reread = match (&ledger_row, retry) {
                 // A queue-fed page is a re-read when its reservation says so: `ocr-enqueue
                 // --column-cut-reread` wrote the list's sha256 on the ledger row.
-                (Some(reserved), _) => {
+                (Some(reserved), Some((failed, _, _, failed_reread))) => {
                     ensure!(
                         reserved.column_cut_reread.is_none() || job.engine.column_cut,
                         "page {} is reserved as a column-cut re-read; export it with --column-cut",
                         row.doc_id
                     );
-                    if let Some((failed, _, _, failed_reread)) = retry {
-                        ensure!(
-                            *failed_reread == reserved.column_cut_reread,
-                            "the deadline retry of job {failed} differs from its reservation in the column-cut re-read mark"
-                        );
-                    } else if let Some((_, list)) = &reread {
-                        // With `--reread-pages`, the reservation and the export's list agree:
-                        // a listed page is reserved under this list, and no page is reserved
-                        // under another one.
-                        let expected = listed.clone().filter(|_| job.engine.column_cut);
-                        ensure!(
-                            reserved.column_cut_reread == expected,
-                            "page {} is reserved with column-cut re-read mark {:?}, but this export's re-read list {list} gives {:?}",
-                            row.doc_id,
-                            reserved.column_cut_reread,
-                            expected
-                        );
-                    } else {
-                        // No re-read list: the plan has none, so a marked reservation is
-                        // another list's and not this plan's to read.
-                        ensure!(
-                            reserved.column_cut_reread.is_none(),
-                            "page {} is reserved as a column-cut re-read, but this export has no re-read list",
-                            row.doc_id
-                        );
+                    ensure!(
+                        *failed_reread == reserved.column_cut_reread,
+                        "the deadline retry of job {failed} differs from its reservation in the column-cut re-read mark"
+                    );
+                    reserved.column_cut_reread.clone()
+                }
+                (Some(reserved), None) => {
+                    // Any plan that claims from the queue can get a page that only another plan
+                    // may read. It gets no job here and its claim goes back; the others go on.
+                    let list = reread.as_ref().map(|(_, sha256)| sha256.as_str());
+                    let expected = listed.as_deref().filter(|_| job.engine.column_cut);
+                    if let Some(why) = not_this_exports(
+                        reserved.column_cut_reread.as_deref(),
+                        job.engine.column_cut,
+                        list,
+                        expected,
+                    ) {
+                        eprintln!("skipped {}: {why}", job.message.page);
+                        continue;
                     }
                     reserved.column_cut_reread.clone()
                 }
