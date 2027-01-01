@@ -243,17 +243,17 @@ Keep-set scans are copied to Cold container `scans` in `SCAN_ARCHIVE_ACCOUNT` ([
    **Restore drill (#895, maintainer approval each time).** `scripts/ocr-node/restore-drill.sh` restores a sample from Cold and from a ZFS snapshot and checks every copy. Run it only with approval for the scratch dataset and Cold read, while the storage pool (`<pool>`) is quiet (no #1483 copy writing: `zfs get written` unchanged over a minute).
 
    ```sh
-   sudo zfs create -o quota=2G <pool>/usnm-restore-drill-<date>   # never mounted into a CT
-   sudo chmod 0700 /<pool>/usnm-restore-drill-<date>
+   sudo zfs create -o quota=2G -o mountpoint=<scratch-dir> <pool>/usnm-restore-drill-<date>   # never mounted into a CT
+   sudo chmod 0700 <scratch-dir>
    sudo systemd-run --unit=usnm-restore-drill --pipe --wait --collect -p RuntimeMaxSec=900 \
      -p IOSchedulingClass=idle -p Nice=19 bash <reviewed copy>/restore-drill.sh \
-     --dir /<pool>/usnm-restore-drill-<date> --dataset <pool>/usnm-restore-drill-<date> \
+     --dir <scratch-dir> --dataset <pool>/usnm-restore-drill-<date> \
      --snapshot <snapshot-name> --count 20 --budget-bytes 100000000
    sudo zfs destroy <pool>/usnm-restore-drill-<date>
-   sudo umount /<scans-dataset>/.zfs/snapshot/<snapshot-name>   # if the automount outlives zfs_expire_snapshot
+   sudo umount <scans-dir>/.zfs/snapshot/<snapshot-name>   # if the automount outlives zfs_expire_snapshot
    ```
 
-   `<snapshot-name>` is the part after `@` of a recent daily snapshot from `zfs list -t snapshot -o name <scans-dataset>` (for example `autosnap_2026-11-05_00:00:03_daily`).
+   `<scratch-dir>` is a new, unused path, and `<scans-dir>` is where `<scans-dataset>` is mounted (`zfs get -H -o value mountpoint <scans-dataset>`). `<snapshot-name>` is the part after `@` of a recent daily snapshot from `zfs list -t snapshot -o name <scans-dataset>` (for example `autosnap_2026-11-05_00:00:03_daily`).
    - It takes `--count` (1–99) distinct names spread over `archived.tsv`, half a step off the acceptance sample, and HEADs them, stopping before `--budget-bytes` (at most 100,000,000) would be exceeded.
    - It GETs each (capped at its HEAD length) and copies the same scans from the snapshot; scans newer than the snapshot are skipped there, and the drill fails if no sampled scan is in the snapshot.
    - Each Cold copy's length, sha256 and md5 must match the HEAD length, the sidecar (format `jp2`/`jpeg` matching the extension, `full` resolution), the blob's `sha256` metadata and Content-MD5, tier `Cold`, and the live and snapshot copies. Only JP2 sidecars carry an md5; one without it fails.
