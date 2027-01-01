@@ -11,6 +11,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -1769,6 +1770,26 @@ class MaintenanceTests(unittest.TestCase):
 
 
 class CollectionTests(unittest.TestCase):
+    def test_trials_are_neither_queued_work_nor_a_sign_of_a_submit(self):
+        # Trials of new Tesseract models run in usnm_ocr in batch 7301. The two reads in SQLite.
+        apps, units = (re.search(r"\$%s = rows\(\"(.*?)\"(?:, \d+)?\);" % name, C.PHP, re.S)[1]
+                       for name in ("apps", "units"))
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+CREATE TABLE app (id INTEGER, name TEXT, min_version INTEGER);
+CREATE TABLE workunit (id INTEGER, appid INTEGER, batch INTEGER, create_time INTEGER, app_version_num INTEGER,
+ hr_class INTEGER, rsc_memory_bound REAL, rsc_disk_bound REAL, canonical_resultid INTEGER, error_mask INTEGER);
+CREATE TABLE result (workunitid INTEGER, hostid INTEGER, server_state INTEGER, sent_time INTEGER, outcome INTEGER);
+CREATE TABLE assignment (workunitid INTEGER);
+INSERT INTO app VALUES (1, 'usnm_ocr', 0), (6, 'usnm_qwen', 117);
+INSERT INTO workunit VALUES (10, 1, 0, 100, 0, 0, 1, 1, 0, 0), (11, 1, 1, 110, 0, 0, 1, 1, 0, 0),
+ (12, 1, 7301, 900, 115, 0, 1, 1, 0, 0);
+INSERT INTO result VALUES (10, 0, 2, 0, 0), (11, 0, 2, 0, 0), (12, 0, 2, 0, 0);
+""")
+            self.assertEqual(sorted(db.execute(apps)), [("usnm_ocr", 1, 0, 110), ("usnm_qwen", 6, 117, 0)])
+            units = units.replace("JSON_ARRAYAGG", "json_group_array")
+            self.assertEqual([row[:3] for row in db.execute(units)], [("usnm_ocr", 10, 0), ("usnm_ocr", 11, 1)])
+
     def test_inventory_counts_assignments_in_one_pass(self):
         # assignment has no index on workunitid: a subquery per unsent workunit reads the whole
         # table each time, and the read passed its 5 s limit as the queue grew (8 Dec 2026).

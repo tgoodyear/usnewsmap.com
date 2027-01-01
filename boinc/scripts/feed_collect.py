@@ -871,9 +871,11 @@ function rows($sql, $limit = 8000) {
 }
 if (!$db->do_query('SET SESSION TRANSACTION READ ONLY') ||
     !$db->do_query('START TRANSACTION WITH CONSISTENT SNAPSHOT')) throw new Exception('database_unavailable');
+// Batch 7301 holds the trials of new Tesseract models (docs/boinc/apps/trial-models.md). They are
+// sent by hand, so they are neither production's queue nor a sign that production submits work.
 $apps = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ a.name,a.id,a.min_version,
     COALESCE(MAX(w.create_time),0) AS last_workunit
-    FROM app a LEFT JOIN workunit w ON a.id=w.appid
+    FROM app a LEFT JOIN workunit w ON a.id=w.appid AND w.batch<>7301
     WHERE a.name IN ('usnm_ocr','usnm_qwen') GROUP BY a.id");
 $versions = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ a.name AS app,
     av.id,av.version_num,av.plan_class,p.name AS platform
@@ -897,7 +899,7 @@ $units = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ a.name AS app,w.id,w.batch
         ON x.workunitid=w.id
     WHERE a.name IN ('usnm_ocr','usnm_qwen') AND r.server_state=2
         AND r.hostid=0 AND r.sent_time=0 AND r.outcome=0
-        AND w.canonical_resultid=0 AND w.error_mask=0
+        AND w.canonical_resultid=0 AND w.error_mask=0 AND w.batch<>7301
     GROUP BY w.id LIMIT 24001", 24000);
 $db->do_query('ROLLBACK');
 if ($feed_config_before !== feed_config()) throw new Exception('config_changed');

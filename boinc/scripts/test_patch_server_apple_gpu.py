@@ -177,24 +177,28 @@ int main() {
         {104, true, "docker_intel_opencl_4b", 0, 0, 104}
     };
     const int expected[] = {1, 1, 12, 18, 2, 8, 8, 2, 104};
-    const int batches[] = {1, 12, 18, 2, 8, 104};
+    const int batches[] = {1, 12, 18, 2, 8, 104, 7301};
     for (int i = 0; i < 9; ++i) {
         for (int b : batches) { WU wu{b}; assert(infeasible(&classes[i], &wu) == (b != expected[i])); }
         // A unit with no batch: the patched table never applies, and the stock min_batch check
         // refuses it on every class that names a minimum.
         WU legacy{0}; assert(infeasible(&classes[i], &legacy) == (classes[i].min_batch != 0));
     }
-    // A plain docker class has no bounds and still expects batch 1 of any numbered unit.
+    // A plain docker class has no bounds and still expects batch 1 of any numbered unit, or the
+    // trials' 7301. No other class takes that one (the table above, docker_lines below).
     {
         PC plain{0, true, "docker"};
         WU one{1}, lines{1621}, none{0};
         assert(!infeasible(&plain, &one) && infeasible(&plain, &lines) && !infeasible(&plain, &none));
+        WU trial{7301}; assert(!infeasible(&plain, &trial));
+        const int refused[] = {2, 8, 12, 18, 104, 7300, 7302};
+        for (int b : refused) { WU wu{b}; assert(infeasible(&plain, &wu)); }
     }
     // docker_lines (#1621) names batch 1621 as both bounds, so only that batch is feasible.
     {
         PC lines_class{1621, true, "docker_lines", 0, 0, 1621};
         WU ok{1621}; assert(!infeasible(&lines_class, &ok));
-        const int refused[] = {0, 1, 12, 18, 104, 1620, 1622};
+        const int refused[] = {0, 1, 12, 18, 104, 1620, 1622, 7301};
         for (int b : refused) { WU wu{b}; assert(infeasible(&lines_class, &wu)); }
     }
     const char* native_names[] = {"nvidia_cuda_2b", "nvidia_cuda_8b"};

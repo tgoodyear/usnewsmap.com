@@ -19,7 +19,7 @@ const MAX_STEP: Duration = Duration::from_secs(5);
 
 /// Why a page's time ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Over {
+pub enum Over {
     /// The page used its limit.
     Limit(Duration),
     /// The page was unfinished this long after it started, pauses included.
@@ -45,7 +45,7 @@ struct Seen {
 
 /// One page's time, from when it is made.
 #[derive(Debug)]
-pub(super) struct PageClock {
+pub struct PageClock {
     limit: Duration,
     /// With a value, `limit` is running time and this bounds the page by the system's clock.
     /// Without one, `limit` is by the system's clock.
@@ -55,7 +55,7 @@ pub(super) struct PageClock {
 }
 
 impl PageClock {
-    pub(super) fn new(limit: Duration, wall: Option<Duration>) -> Self {
+    pub fn new(limit: Duration, wall: Option<Duration>) -> Self {
         let now = Instant::now();
         Self {
             limit,
@@ -68,19 +68,27 @@ impl PageClock {
         }
     }
 
+    /// The time that `limit` counts, up to now. With a wall limit, a pause adds at most
+    /// [`MAX_STEP`].
+    pub fn running(&self) -> Duration {
+        self.look(Instant::now())
+    }
+
+    fn look(&self, now: Instant) -> Duration {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let gap = now.saturating_duration_since(seen.at);
+        seen.at = now;
+        seen.running += match self.wall {
+            Some(_) => gap.min(MAX_STEP),
+            None => gap,
+        };
+        seen.running
+    }
+
     /// What's left of the page's time.
     fn left(&self) -> Result<Duration, Over> {
         let now = Instant::now();
-        let used = {
-            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-            let gap = now.saturating_duration_since(seen.at);
-            seen.at = now;
-            seen.running += match self.wall {
-                Some(_) => gap.min(MAX_STEP),
-                None => gap,
-            };
-            seen.running
-        };
+        let used = self.look(now);
         // First: a pause this long can also use up the last seconds of `limit`, and the page still
         // isn't known to be slow.
         if let Some(wall) = self.wall {
@@ -95,7 +103,7 @@ impl PageClock {
     }
 
     /// `work`'s output, if it ends within the page's time. Dropped when it doesn't.
-    pub(super) async fn within<F: Future>(&self, work: F) -> Result<F::Output, Over> {
+    pub async fn within<F: Future>(&self, work: F) -> Result<F::Output, Over> {
         tokio::pin!(work);
         loop {
             let left = self.left()?;
@@ -148,6 +156,11 @@ mod tests {
         let pause = Duration::from_secs(27 * 60);
         let clock = PageClock::new(LIMIT, Some(WALL));
         assert_eq!(paused(&clock, 600, 288, pause).await, Ok(()));
+        let running = clock.running();
+        assert!(
+            (Duration::from_secs(600)..=Duration::from_secs(606)).contains(&running),
+            "{running:?}"
+        );
         // By the system's clock the same page is over its limit.
         let clock = PageClock::new(LIMIT, None);
         assert_eq!(

@@ -115,8 +115,9 @@ These two rows fail most, and this step costs no database write and no release w
 `usnm_ocr_bundle_in` and `usnm_ocr_bundle_out`, and the bundle's two input files:
 
 - `--target_host` names the computer, and `--app_version_num` the version.
-- `--batch 1`. The scheduler refuses any other batch above 0 for plan class `docker`, and the
-  only sign is `App version for assigned WU not found` in its log.
+- `--batch 1`. The scheduler refuses any other batch above 0 for plan class `docker`, except 7301,
+  which is for [trial readings](trial-models.md) only. The only sign of a refusal is
+  `App version for assigned WU not found` in its log. The results go to `results/1`.
 - `--min_quorum 1 --target_nresults 1 --max_error_results 1 --max_total_results 1`, so a failure
   is reported once and not retried.
 - The name is `usnm_test<version>_h<host>_<1|2>`.

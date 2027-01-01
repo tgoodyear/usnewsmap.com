@@ -4,10 +4,12 @@ import io
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("release_window", HERE / "release-window.py")
@@ -37,6 +39,7 @@ class Runner:
     def __init__(self, reports, hold_rc=0, stranded=None, release_rc=0):
         self.reports, self.hold_rc, self.release_rc, self.calls = list(reports), hold_rc, release_rc, []
         self.stranded = stranded or {}
+        self.trials = {}
 
     def __call__(self, cmd, **_):
         self.calls.append(cmd)
@@ -48,7 +51,8 @@ class Runner:
                 cmd, 1 if refused else 0, json.dumps({"stranded_workunits": self.stranded}) + "\n",
                 "Refusing: unfinished workunits pinned" if refused else "")
         rc = self.release_rc if "release" in cmd else self.hold_rc
-        return subprocess.CompletedProcess(cmd, rc, "", "Refusing: example" if rc else "")
+        record = json.dumps({"stranded_trial_workunits": self.trials}) + "\n"
+        return subprocess.CompletedProcess(cmd, rc, record, "Refusing: example" if rc else "")
 
     def actions(self):
         """The applied actions, in order (previews left out)."""
@@ -212,6 +216,29 @@ class WindowTests(unittest.TestCase):
         # The failure hold and the cleanup hold each warn.
         self.assertEqual(text.count("HOLD FAILED"), 2)
 
+    def test_every_hold_names_the_trial_units_it_strands(self):
+        def fails(*_):
+            raise OSError("no such command")
+        for on_sleep, reports in ((None, [outcomes(client_errors=1)]), (fails, [outcomes()])):
+            w, r = self.window(reports, on_sleep=on_sleep)
+            r.trials = {"107": 24}
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                w.run_window()
+            self.assertEqual(r.actions(), ["release", "hold"])
+            self.assertEqual(err.getvalue().count('{"107": 24}'), 1)
+            self.assertIn("Stop a trial", err.getvalue())
+            entries = [json.loads(line) for line in Path(w.journal).read_text().splitlines()]
+            self.assertEqual([e["event"] for e in entries if e.get("stranded_trial_workunits") == {"107": 24}],
+                             ["cleanup_hold" if on_sleep else "hold"])
+
+    def test_a_hold_that_strands_no_trial_says_nothing_of_them(self):
+        w, _ = self.window([outcomes(client_errors=1)])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            w.run_window()
+        self.assertEqual(err.getvalue(), "")
+
     def test_qualification_does_not_hold(self):
         w, r = self.window([outcomes(valid=2)])
         self.assertEqual(w.run_window(), 0)
@@ -231,6 +258,22 @@ class OutcomesTests(unittest.TestCase):
     def test_summary(self):
         doc = avo.summary([(1, 1, 3), (3, 0, 1), (1, 2, 1), (6, 0, 2)], 138, 100)
         self.assertEqual((doc["valid"], doc["invalid"], doc["client_errors"], doc["validate_errors"]), (3, 1, 1, 2))
+
+    def test_trials_do_not_count_for_or_against_a_version(self):
+        # A new model that fails in a trial (batch 7301) must not hold a released version again.
+        with patch.object(avo.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
+            run.return_value.stdout = ""
+            self.assertEqual(avo.main(["--mysql-defaults-file", "x", "--database", "db", "--app-version-id", "7",
+                                       "--since", "100"]), 0)
+        sql = run.call_args.args[0][-1]
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+CREATE TABLE result (app_version_id INTEGER, batch INTEGER, received_time INTEGER, server_state INTEGER,
+ outcome INTEGER, validate_state INTEGER);
+INSERT INTO result VALUES (7, 1, 100, 5, 1, 1), (7, 0, 100, 5, 3, 0), (7, 7301, 100, 5, 3, 0),
+ (7, 7301, 100, 5, 1, 1), (8, 1, 100, 5, 1, 1), (7, 1, 99, 5, 1, 1);
+""")
+            self.assertEqual(sorted(db.execute(sql)), [(1, 1, 1), (3, 0, 1)])
 
     def test_argument_checks(self):
         self.assertEqual(avo.main(["--mysql-defaults-file", "x", "--database", "a;b", "--app-version-id", "1",
