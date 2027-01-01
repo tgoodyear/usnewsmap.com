@@ -87,9 +87,10 @@ done
 [[ $SERVER_HOST =~ ^[a-z0-9][a-z0-9.-]*$ ]] || die "--server-host: a host name"
 [[ $SCAN_SERVER =~ ^http://[a-z0-9][a-z0-9.-]*:[0-9]+$ ]] || die "--scan-server: http://<host>:<port>"
 [[ -z $PASS_BATCHES || $PASS_BATCHES =~ ^/[A-Za-z0-9._/-]+$ ]] || die "--pass-batches: an absolute path in the container"
-for n in "$CTID" "$SERVER_CT" "$CHUNK" "$PENDING" "$WORKERS" "$MAX_UNSENT" "$MAX_CHUNKS" "$BUNDLE" "$STRATA" "$PASS_PAGES" "$SUBMIT_CHUNKS"; do
+for n in "$CTID" "$SERVER_CT" "$CHUNK" "$PENDING" "$WORKERS" "$MAX_UNSENT" "$MAX_CHUNKS" "$BUNDLE" "$STRATA" "$PASS_PAGES"; do
   [[ $n =~ ^[0-9]+$ ]] || die "numbers only: $n"
 done
+[[ $SUBMIT_CHUNKS =~ ^[1-9][0-9]{0,2}$ ]] || die "--submit-chunks: 1 to 999"
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15 "root@$HOST")
 stage=/root/usnm-quality-feed-install
 

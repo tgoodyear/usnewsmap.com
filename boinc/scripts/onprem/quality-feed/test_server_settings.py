@@ -332,7 +332,14 @@ class ShellSettingsTest(unittest.TestCase):
         result = self.run_script(script, *full, "--submit-chunks", "4")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(any("s.example.invalid 903 4" in c for c in self.calls()))
-        self.assertEqual(self.run_script(script, *full, "--submit-chunks", "x").returncode, 1)
+        # What quality-ship.sh refuses is refused here, before anything is sent.
+        before = self.calls()
+        for bad in ("0", "1000", "x"):
+            with self.subTest(submit_chunks=bad):
+                result = self.run_script(script, *full, "--submit-chunks", bad)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("--submit-chunks: 1 to 999", result.stderr)
+                self.assertEqual(self.calls(), before)
 
     def test_the_quality_service_runs_with_an_env_file_from_before_submit_chunks(self):
         unit = (HERE / "usnm-quality-ship.service").read_text()

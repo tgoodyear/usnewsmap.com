@@ -90,8 +90,9 @@ struct Stamp {
 #[cfg(unix)]
 fn stamp(path: &Path) -> anyhow::Result<Stamp> {
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(path)?;
-    ensure!(m.is_file(), "{} is not a regular file", path.display());
+    // Opening the file makes an NFS client ask the server for its attributes; a plain lstat may
+    // answer from its cache for up to a minute.
+    let m = crate::open_regular(path)?.metadata()?;
     Ok(Stamp {
         bytes: m.len(),
         inode: m.ino(),
@@ -631,6 +632,27 @@ mod tests {
         let s = run(&opts).await.unwrap();
         assert_eq!((s.copied, s.submitted, created(&opts)), (3, 4, 4));
         assert_eq!(std::fs::read(&replaced).unwrap(), good);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stamp_opens_the_file_and_sees_a_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("page.jpg");
+        atomic(&path, b"one").unwrap();
+        let first = stamp(&path).unwrap();
+        assert!(stamp(&path).unwrap() == first);
+        atomic(&path, b"two").unwrap();
+        assert!(stamp(&path).unwrap() != first);
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(stamp(&link).is_err());
+        // Only an open fails on a file without read permission; an lstat doesn't. Root reads it.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&path).is_err() {
+            assert!(stamp(&path).is_err());
+        }
     }
 
     #[cfg(unix)]
