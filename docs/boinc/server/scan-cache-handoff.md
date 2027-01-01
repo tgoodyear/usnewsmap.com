@@ -83,7 +83,7 @@ The role assignments:
 | Hand-off job                                 | the shared registry               | AcrPull                                                    |
 | BOINC bridge (`usnm-boinc-id-<env>`)         | container `boinc-handoff`         | OCR node writer                                            |
 | BOINC bridge                                 | scan archive `scans`              | Storage Blob Data Reader (staging reads it first)          |
-| Scan fetcher (`usnm-ocr-node5-arcs-<env>`)   | container `boinc-handoff`         | OCR node writer                                            |
+| Scan fetcher (`<scan-fetch-arc-machine>`)    | container `boinc-handoff`         | OCR node writer                                            |
 
 The main stack makes all of them, the bridge's included (it reads the BOINC identity as an
 existing resource), so the BOINC stack only adds the service endpoint. The Cosmos, ledger,
@@ -159,7 +159,7 @@ work](batch-scheduler.md#queue-fed-work).
 The scan fetcher (deployed by infrastructure tooling) holds the prefetch
 manifest and the scans and pushes them with `push-boinc-scan.sh`. It is an
 unprivileged Debian 12 container; the Azure Connected Machine agent runs in it like on a VM. Its
-Arc machine, `usnm-ocr-node5-arcs-prod` in the environment's group, gives it a
+Arc machine, `<scan-fetch-arc-machine>` in the environment's group, gives it a
 system-assigned identity. It is not an OCR worker and is not in the nodes' Entra group, so
 it has none of the queue grants.
 
@@ -177,7 +177,8 @@ Set up once, from the operator's machine and the storage host, after the BOINC s
 deployed (with `"server": "azure"`, the workspace grant needs `usnm-boinc-log-<env>` to exist):
 
 ```sh
-# <scanfetch-ct> is the scan-fetch container's ID.
+# <scanfetch-ct> is the scan-fetch container's ID, and <scan-fetch-arc-machine> the name of
+# its Arc machine. Both are in the private operations repository.
 # On the storage host: the agent, locked down before it connects (no extensions, no
 # machine configuration, no incoming connections), and az.
 pct exec <scanfetch-ct> -- bash -c 'curl -fsSL -o /root/arc.sh https://aka.ms/azcmagent && bash /root/arc.sh'
@@ -185,12 +186,12 @@ pct exec <scanfetch-ct> -- azcmagent config set extensions.enabled false
 pct exec <scanfetch-ct> -- azcmagent config set guestconfiguration.enabled false
 pct exec <scanfetch-ct> -- azcmagent config set incomingconnections.enabled false
 # Connect with a short-lived ARM token in a root-only file (never on a command line),
-# --resource-group <the environment's group> --resource-name usnm-ocr-node5-arcs-prod
+# --resource-group <the environment's group> --resource-name <scan-fetch-arc-machine>
 # --tags environment=prod,project=usnewsmap,role=boinc-handoff --config <file>.
 
 # On the operator's machine: the grant.
 az resource show -g "$(scripts/azure/settings.sh --env prod --key AZURE_RESOURCE_GROUP)" \
-  -n usnm-ocr-node5-arcs-prod --resource-type Microsoft.HybridCompute/machines \
+  -n "<scan-fetch-arc-machine>" --resource-type Microsoft.HybridCompute/machines \
   --query identity.principalId -o tsv
 scripts/azure/settings.sh --env prod --key USNM_BOINC_HANDOFF_RUNNER --value <object id>
 scripts/azure/provision.sh --env prod --what-if

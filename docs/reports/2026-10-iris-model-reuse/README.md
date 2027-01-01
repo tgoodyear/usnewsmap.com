@@ -7,7 +7,7 @@ generated table (`summary.md`). Regenerate the table with
 
 ## Setup
 
-- Computer 9: i7-1185G7 (4C/8T), 15.8 GiB, Linux kernel 7.0.14,
+- Computer 9: i7-1185G7 (4C/8T), 15.8 GiB, Linux,
   Iris Xe, `intel-opencl-icd` 25.18.33578.6, OpenVINO / GenAI 2026.4.1, CPU governor `performance`.
 - The pinned pilot worker image (`1322b6f92481`, the one BOINC was running) executed `bench.py` inside the computer's client container
   with the worker's limits (`boinc/apps/iris/job.toml`: read-only root, no network, 9 GiB, tmpfs
