@@ -524,7 +524,8 @@ else: print(json.dumps(dict(released=True,dispatched=True)))
                                     '--evidence', str(receipt), '--poll-interval', '.02'],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            deadline = time.monotonic() + 5
+            # Both limits only end a hang: four commands start before the first status request.
+            deadline = time.monotonic() + 60
             while time.monotonic() < deadline:
                 if log.exists() and 'status' in log.read_text():
                     break
@@ -534,7 +535,7 @@ else: print(json.dumps(dict(released=True,dispatched=True)))
             else:
                 self.fail('runner did not reach pending state')
             process.send_signal(signal.SIGTERM)
-            stdout, stderr = process.communicate(timeout=5)
+            stdout, stderr = process.communicate(timeout=60)
             self.assertEqual(process.returncode, 1, stdout + stderr)
             result = json.loads(receipt.read_text())
             self.assertFalse(result['accepted'])
@@ -546,6 +547,22 @@ else: print(json.dumps(dict(released=True,dispatched=True)))
             if process.poll() is None:
                 process.kill()
                 process.communicate()
+
+    def test_a_signal_while_a_command_starts_is_the_reported_error(self):
+        # The signal lands in communicate() before it has set itself up.
+        real, calls = subprocess.Popen._communicate, []
+
+        def communicate(process, *args):
+            calls.append(process)
+            if len(calls) == 1:
+                raise A.AcceptanceError('interrupted by signal 15')
+            return real(process, *args)
+
+        with patch.object(subprocess.Popen, '_communicate', communicate), \
+                self.assertRaisesRegex(A.AcceptanceError, 'interrupted by signal 15'):
+            A.run([sys.executable, '-c', 'import time; time.sleep(60)'], 60)
+        self.assertEqual(calls[0].returncode, -signal.SIGKILL)
+        self.assertTrue(all(stream.closed for stream in (calls[0].stdin, calls[0].stdout, calls[0].stderr)))
 
     def test_timeout_kills_descendants_even_after_group_leader_exits(self):
         source = ('import subprocess,sys; subprocess.Popen([sys.executable, "-c", '

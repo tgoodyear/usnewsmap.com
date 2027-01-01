@@ -1120,15 +1120,15 @@ mod tests {
     #[tokio::test]
     async fn expiry_is_judged_only_on_a_fresh_checkpoint() {
         use axum::{routing::get, Router};
-        let reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let r = Arc::clone(&reads);
+        let hangs = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let h = Arc::clone(&hangs);
         let app = Router::new().route(
             "/api/v1/indexes/idx",
             get(move || {
-                let first = r.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let hung = h.load(std::sync::atomic::Ordering::SeqCst);
                 async move {
-                    if !first {
-                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    if hung {
+                        std::future::pending::<()>().await;
                     }
                     axum::Json(serde_json::json!({"checkpoint": {"kafka": {
                         "00000000000000000000": "00000000000000000099"}}}))
@@ -1143,7 +1143,12 @@ mod tests {
             Arc::new(Counted::default()),
             10_000,
         );
+        // The first read must arrive, however busy the machine is.
+        w.read_timeout = Duration::from_secs(60);
         assert!(w.check(&[200], &[0], 10_000, None).await.unwrap());
+        assert_eq!(w.last_next, [100]);
+        hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+        w.read_timeout = Duration::from_millis(50);
         // The next read fails; the cached position (100) is behind the
         // partition's start (150), but that isn't proof of loss.
         assert!(w.check(&[200], &[150], 10_000, None).await.unwrap());

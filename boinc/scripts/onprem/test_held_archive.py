@@ -182,7 +182,12 @@ case "$1" in
     case "$2" in
       # The shared unit from before #1690, when a test sets it apart.
       usnm-boinc-priority-controller.timer) cat "${FAKE_LEGACY_TIMER:-$FAKE_TIMER}" ;;
-      *.timer) cat "$FAKE_TIMER" ;;
+      *.timer)
+        # With FAKE_JOB_SLOW systemd takes that long to answer while a started tick's job is there.
+        if [ -n "$FAKE_JOB_SLOW" ] && [ "$(cat "$FAKE_LOG.job" 2> /dev/null || echo 0)" -gt 0 ]; then
+          sleep "$FAKE_JOB_SLOW"
+        fi
+        cat "$FAKE_TIMER" ;;
       # A tick that is running on the first look and then ends in the state the test names: the
       # gap's, so with the gap file there and the timer started (a pause writes the file too, with
       # the timer stopped, while it waits for the plan's own tick).
@@ -780,6 +785,12 @@ class HeldArchive(unittest.TestCase):
     def test_alongside_a_started_tick_that_does_not_end_spends_the_budget_and_no_pause_follows(self):
         done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "0", SECONDS="52",
                                 FAKE_JOB_LOOKS="1000")
+        self.assert_ended_on_budget(done, ["pause", "dispatch", "resume", "bridge"])
+
+    def test_alongside_the_budget_can_run_out_while_systemd_answers(self):
+        # There is budget at the last look and none when the timer's state is back.
+        done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "0", SECONDS="52",
+                                FAKE_JOB_LOOKS="1000", FAKE_JOB_SLOW="9")
         self.assert_ended_on_budget(done, ["pause", "dispatch", "resume", "bridge"])
 
     def test_alongside_a_later_tick_is_not_waited_out_as_the_started_one(self):

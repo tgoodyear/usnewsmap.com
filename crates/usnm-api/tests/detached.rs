@@ -564,7 +564,9 @@ async fn hits_that_end_between_polls_are_kept_for_the_next_one() {
     assert_eq!(backend.calls(), calls + 2);
 }
 
-#[tokio::test]
+// The paused clock stands still while the log's file is written, so a slow disk
+// can't use up the 5 s the shutdown waits for it.
+#[tokio::test(start_paused = true)]
 async fn a_polled_search_is_logged_once() {
     let dir = std::env::temp_dir().join(format!("usnm-detached-log-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -635,7 +637,7 @@ async fn a_search_nobody_asks_about_any_more_is_cancelled() {
     assert_eq!(backend.calls(), 1, "never restarted");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn persisted_results_need_no_slot() {
     let dir = std::env::temp_dir().join(format!("usnm-detached-blob-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -654,13 +656,15 @@ async fn persisted_results_need_no_slot() {
         .with_response_store(store.clone()),
     );
     assert_eq!(get(&first, silver).await.0, StatusCode::OK);
-    for _ in 0..100 {
-        if std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0) > 0 {
-            break;
+    // Wait for the stored object itself: its directories are there before it is.
+    let version = first.snapshot.load().refdata.version().to_owned();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while store.list(&version).await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    })
+    .await
+    .expect("the first replica persists its result");
     // Another, with its one slot taken by a slow search, still serves it.
     cfg.compute_concurrency = 1;
     let backend = Slow::new(Duration::from_secs(5));
