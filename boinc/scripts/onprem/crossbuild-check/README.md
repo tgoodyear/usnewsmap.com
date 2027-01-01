@@ -28,7 +28,7 @@ Runs on the scan-fetch container (`usnm-scanfetch`, on the storage host), which 
    ```
    HANDOFF_DIR=<directory with spool/<job>/ and dispatch/jobs/<job>/ for native-feed-5's collected results>
    SCANS_DIR=/tank/ocr/scans
-   TRACKING_ISSUE=1911
+   TRACKING_ISSUE=1418
    CER_LIMIT=0.10
    F1_LIMIT=0.90
    ```
@@ -57,7 +57,7 @@ Both services run in `usnm-crossbuild.slice` (200% CPU, 4 GB in all), so overlap
 ```
 HANDOFF_DIR=<directory with spool/ and dispatch/jobs/ for native-feed-4's collected results>
 SCANS_DIR=/tank/ocr/scans
-TRACKING_ISSUE=1911
+TRACKING_ISSUE=1418
 CER_LIMIT=0.01
 F1_LIMIT=0.98
 RATIO_MIN=0.98

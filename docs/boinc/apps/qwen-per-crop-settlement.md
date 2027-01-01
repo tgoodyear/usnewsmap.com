@@ -2,15 +2,15 @@
 
 Issue: [#1963](https://github.com/tgoodyear/usnewsmap.com/issues/1963). Evidence: [#1919](https://github.com/tgoodyear/usnewsmap.com/issues/1919). Related changes: #1964 and #1967 (client crash handling), #1965 (empty-return guard and vouching), #1968 (`quality.excluded_qwen_readings`). Rule being changed: `crop-consensus-v2` in `crates/usnm-boinc/src/qwen/consensus.rs`.
 
-Status: Proposed, not adopted. Issue #1963 is open and the science decision has not been made (as of 22 Nov 2026). Nothing here is built, and `crop-consensus-v2` is unchanged. The rerun described on #1919 has a pre-registered rule that says nothing changes in v2 before the Science Coordinator decides.
+Status: Not adopted. The issue was closed as not planned on 1 January 2027. Nothing here is built, and `crop-consensus-v2` is unchanged. The issue can be reopened if disputes start to hold jobs up.
 
 ## Summary
 
 - **Problem.** Under `crop-consensus-v2` one disagreeing crop fails a whole unit of 130 to 250 crops. Two Nordic units had 95% and 97% of their text crops agreeing and still produced no agreed result.
 - **Proposal.** Accept a pair when at least 80% of its text crops agree, vouch only the agreeing crops, and re-issue each disagreeing crop once in pooled follow-up units. The 80% is a proposed value, not a finding.
-- **Status.** Proposed, not adopted. Issue #1963 is open.
+- **Status.** Not adopted.
 - **Evidence since.** The matured #1919 rerun ([21 Nov](https://github.com/tgoodyear/usnewsmap.com/issues/1919#issuecomment-7065037753), 426 v2 units) found first-pair agreement up 3.6 points on the baseline. Its any-pair gap (95.1% against 99.2%) was [traced](https://github.com/tgoodyear/usnewsmap.com/issues/1919#issuecomment-7065116471) to 16 units waiting for a second replica, none of them a dispute, so v2 stays on unchanged. That rerun did not test per-crop settlement or the 80% value.
-- **What deciding it needs.** A Science Coordinator decision on the six open questions below, chiefly whether disputed units are still common enough to justify per-crop settlement, and a test of the 80% value. The three failed units of 14 Nov are the only direct case studies.
+- **What reopening it would need.** A Science Coordinator decision on the six open questions below, chiefly whether disputed units are still common enough to justify per-crop settlement, and a test of the 80% value. The three failed units of 14 Nov are the only direct case studies.
 
 ![Share of text crops agreeing in the three failed units: the two Nordic units 95% and 97%, against the proposed 80% floor, which both clear. The ces+spa unit has no bar: 135 of its 248 crops disagreed, 131 of them because one host returned a blank reading and four real misreads, and its text-crop agreement is not reported.](figures/qwen-per-crop-settlement.svg)
 
