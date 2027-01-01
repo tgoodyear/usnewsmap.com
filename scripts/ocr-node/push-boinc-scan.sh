@@ -23,7 +23,7 @@
 #
 # A page is only called missing while the scan store is there (#1698). The run stops with exit 1,
 # names no page as missing and sends nothing when --scans-root holds no scans at all, when the
-# batch of a page not found is a link that leads nowhere (the other pool is not mounted), or when
+# batch of a page not found is a link that leads nowhere (the store it is in is not mounted), or when
 # more than 20 of the --keep-page pages are not found. If their scans really are lost,
 # USNM_PUSH_MAX_MISSING=<number> in the environment allows more.
 #

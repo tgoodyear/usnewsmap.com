@@ -10048,11 +10048,11 @@ class QueueTransportTests(unittest.TestCase):
 
     def queue_transport(self):
         cfg = queue_config()
-        cfg.update(step_command=["ssh", "root@boinc.example", "--"], scans_root="/tank/ocr/scans")
+        cfg.update(step_command=["ssh", "root@boinc.example", "--"], scans_root="/scans")
         t = batch.Transport(cfg, Path("."), onprem_handoff=("export",))
         pages = [{"page": f"sn1/1890-05-03/ed-1/seq-{n}", "batch": "dlc_aaa", "pushed_to": "onprem",
                   "scan_base": f"keep/dlc_aaa/sn1/1890-05-03/1/{n}",
-                  "scan": f"/tank/ocr/scans/keep/dlc_aaa/sn1/1890-05-03/1/{n}.jp2"} for n in (1, 2)]
+                  "scan": f"/scans/keep/dlc_aaa/sn1/1890-05-03/1/{n}.jp2"} for n in (1, 2)]
         return t, pages
 
     def test_export_looks_again_only_for_scans_an_earlier_tick_pushed(self):
