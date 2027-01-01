@@ -342,9 +342,14 @@ pub const FPOPS_BOUND: &str = "1e16";
 
 /// A unit's estimate and bound: [`FPOPS_EST`] and [`FPOPS_BOUND`] per page,
 /// so a bundle's runtime estimate and the client's work buffer scale with
-/// the pages in it.
+/// the pages in it. A benchmark unit counts its crops: each was a page until
+/// `benchmark-stage --crops-per-page` put several on one.
 pub fn fpops(job: &Job) -> (String, String) {
-    let pages = job.pages.len().max(1);
+    let pages = if job.input.source.starts_with("benchmark:") {
+        job.crops.len().max(1)
+    } else {
+        job.pages.len().max(1)
+    };
     if pages == 1 {
         return (FPOPS_EST.into(), FPOPS_BOUND.into());
     }
