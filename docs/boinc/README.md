@@ -46,6 +46,7 @@ baselines and adapted models with `usnm_qwen`.
 - [OCR quality](apps/quality.md): `usnm_quality` and `usnm_qwen`.
 - [Qwen per-crop settlement](apps/qwen-per-crop-settlement.md): a proposal to change the `crop-consensus-v2` rule (#1963), not adopted.
 - [OCR bundles](apps/ocr-bundles.md): several pages in one `usnm_ocr` workunit.
+- [Trial models](apps/trial-models.md): reading pages with new Tesseract models, for study only.
 - [Penn State pages](apps/penn-state-pages.md): staging, exporting and holding pages from Penn
   State's scans.
 - [Native OCR](apps/native-ocr.md): `usnm_ocr` and `usnm_gold` without a container runtime.

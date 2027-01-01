@@ -82,6 +82,19 @@ class Shards(unittest.TestCase):
                     patch.object(runner, "run_module", return_value=(code, output, False)):
                 self.assertEqual(runner.main([]), 1)
 
+    def test_the_output_ends_with_every_modules_time(self):
+        import contextlib
+        import io
+        files = [f"scripts/test_{n}.py" for n in range(12)]
+        with patch.object(runner, "selected", return_value=([(rel, None) for rel in files], [])), \
+                patch.object(runner, "run_module", return_value=(0, "Ran 3 tests in 0.1s\nOK\n", False)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(runner.main([]), 0)
+        times = out.getvalue().split("Time per module, slowest first:\n")[1].splitlines()
+        self.assertEqual(sorted(line.split()[-1] for line in times), sorted(files))
+        for line in times:
+            self.assertRegex(line, r"^ *\d+\.\d{3}s +3 tests ")
+
     def test_timings_are_written_for_failed_modules(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(runner, "selected", return_value=([("scripts/test_x.py", None)], [])), \

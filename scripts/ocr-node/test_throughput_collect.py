@@ -1,7 +1,10 @@
+import contextlib
 from datetime import datetime, timezone
 import importlib.util
 import json
 from pathlib import Path
+import re
+import sqlite3
 import tempfile
 import subprocess
 import unittest
@@ -557,6 +560,24 @@ class BoincTests(unittest.TestCase):
         self.assertEqual(upper.count("LIMIT 20000"), 2)
         for word in ("INSERT ", "UPDATE ", "DELETE ", "DROP ", "XML_DOC", "STDERR_OUT"):
             self.assertNotIn(word, upper)
+
+    def test_trials_are_not_production_ocr(self):
+        # Trials of new Tesseract models run in usnm_ocr in batch 7301. The two reads in SQLite.
+        results, units = (re.search(r'\$%s = \$read\("(.*?)"\);' % name, collector.PHP, re.S)[1]
+                          .replace("$from", "3600").replace("$ids", "1,6") for name in ("results", "units"))
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.create_function("FLOOR", 1, lambda x: int(x // 1))
+            db.executescript("""
+CREATE TABLE workunit (id INTEGER, canonical_resultid INTEGER);
+CREATE TABLE result (id INTEGER, workunitid INTEGER, appid INTEGER, batch INTEGER, name TEXT, server_state INTEGER,
+ received_time INTEGER, outcome INTEGER, validate_state INTEGER, elapsed_time REAL);
+INSERT INTO workunit VALUES (10, 100), (11, 110), (12, 120);
+INSERT INTO result VALUES (100, 10, 1, 1, 'usnm_ocrb_a_0', 5, 7200, 1, 1, 30),
+ (110, 11, 1, 0, 'usnm_b_0', 5, 7201, 1, 1, 12), (120, 12, 1, 7301, 'usnm_trial_c_0', 5, 7202, 1, 1, 500),
+ (121, 13, 1, 7301, 'usnm_trial_d_0', 5, 7203, 3, 0, 5);
+""")
+            self.assertEqual([row[:5] for row in db.execute(results)], [(1, 7200, 1, 1, 2)])
+            self.assertEqual(db.execute(units).fetchall(), [(1, 7200, 2, 42)])
 
     def test_step_runs_are_the_lock_split_by_hour(self):
         w = window()

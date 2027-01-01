@@ -28,6 +28,9 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
     if work.join(crate::ndlocr::JOB_FILE).exists() {
         return crate::ndlocr::work(&work).await;
     }
+    if work.join(crate::trial::JOB_FILE).exists() {
+        return crate::trial::work::run(&work).await;
+    }
     if work
         .join(usnm_ocr_contract::boinc::bundle::JOB_FILE)
         .exists()
@@ -110,7 +113,7 @@ pub(crate) async fn tesseract(
     tesseract_at(spec, engine_program()).await
 }
 
-async fn tesseract_at(
+pub(crate) async fn tesseract_at(
     spec: &usnm_ocr_contract::boinc::Engine,
     program: std::path::PathBuf,
 ) -> anyhow::Result<Tesseract> {
@@ -136,6 +139,18 @@ async fn tesseract_at(
     .await?
     .with_column_cut(spec.column_cut))
 }
+
+/// The output configs of a tessdata directory that isn't the image's own, as Debian's package has
+/// them.
+pub(crate) const CONFIGS: [(&str, &str); 2] = [
+    ("alto", "tessedit_create_alto 1\n"),
+    (
+        "txt",
+        "# This config file should be used with other config files which create renderers.\n\
+         # usage example: tesseract eurotext.tif eurotext txt hocr pdf\n\
+         tessedit_create_txt 1\n",
+    ),
+];
 
 /// What runs the engine: `tesseract`, found on `PATH`, which is the container's engine and, on
 /// Linux and macOS, the native worker's link to its engine. Windows has no link, so the native
@@ -163,7 +178,7 @@ const CONTAINER_WALL_LIMIT: Duration = Duration::from_secs(72 * 3600);
 /// engine has a CPU limit instead, which doesn't run during a suspension either. A gold unit
 /// keeps its limit by the clock: it starts again after a suspension, and its validator bounds
 /// crop times.
-fn read_timeout(secs: u32) -> Duration {
+pub(crate) fn read_timeout(secs: u32) -> Duration {
     if std::env::var_os(CPU_DEADLINE_ENV).is_some() {
         NATIVE_WALL_TIMEOUT
     } else {
@@ -173,7 +188,7 @@ fn read_timeout(secs: u32) -> Duration {
 
 /// The limit on one page by the clock, for the container worker. The native worker isn't paused
 /// with its engine in one container, and its limit by the clock is `NATIVE_WALL_TIMEOUT`.
-fn read_wall_limit() -> Option<Duration> {
+pub(crate) fn read_wall_limit() -> Option<Duration> {
     std::env::var_os(CPU_DEADLINE_ENV)
         .is_none()
         .then_some(CONTAINER_WALL_LIMIT)
@@ -324,6 +339,27 @@ mod tests {
         other.kind = EngineKind::NdlocrLite;
         let err = tesseract_at(&other, program).await.unwrap_err().to_string();
         assert!(err.contains("column cut"), "{err}");
+    }
+
+    /// The trial file decides, whatever else the slot holds: its reader refuses this version.
+    #[tokio::test]
+    async fn a_slot_with_a_trial_is_read_as_one() {
+        let slot = tempfile::tempdir().unwrap();
+        for other in ["request.json", boinc::bundle::JOB_FILE] {
+            std::fs::write(slot.path().join(other), "{}").unwrap();
+        }
+        let job = serde_json::json!({
+            "v": 2, "kind": "trial", "campaign": "test", "instance": "",
+            "doc_id": "a",
+            "scan": {"sha256": "", "bytes": 1},
+            "engine": {"image": "", "bases": [], "version": "", "psm": 3, "dpi": 300,
+                       "timeout_secs": 1},
+            "control": {"name": "eng", "sha256": ""},
+            "models": [],
+        });
+        std::fs::write(slot.path().join(crate::trial::JOB_FILE), job.to_string()).unwrap();
+        let error = run(slot.path()).await.unwrap_err().to_string();
+        assert!(error.contains("unsupported trial job version"), "{error}");
     }
 
     /// Reads every page with one ALTO and one set of read options.

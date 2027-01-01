@@ -812,7 +812,8 @@ pre_batch_tick() {
 # start_controller queued after the last pause has ended, so the next pause can't cancel or outrun it.
 # Its systemd job is there from the moment it is queued, also before the unit shows as activating.
 # Returns early once the budget can't cover another batch, or once an operator has stopped the
-# timer (the caller then ends the run).
+# timer (the caller then ends the run). The budget is asked again when the wait is over: it can end
+# the wait, and it can run out while systemd answers, after the first look at it.
 join_started_tick() {
   local allowed until job first=""
   allowed=$(wait_secs)
@@ -823,7 +824,10 @@ join_started_tick() {
     # Another job is a later tick, so the one first seen has ended.
     [ "$job" = "${first:=$job}" ] || break
     if over_budget || operator_paused; then return 0; fi
-    [ $SECONDS -lt $until ] || die "the tick started after the last batch is still running after $allowed seconds"
+    if [ $SECONDS -ge $until ]; then
+      if over_budget; then return 0; fi
+      die "the tick started after the last batch is still running after $allowed seconds"
+    fi
     sleep 1
   done
   if [ "$(systemctl is-active "$UNIT.service" || true)" = failed ]; then

@@ -182,7 +182,12 @@ case "$1" in
     case "$2" in
       # The shared unit from before #1690, when a test sets it apart.
       usnm-boinc-priority-controller.timer) cat "${FAKE_LEGACY_TIMER:-$FAKE_TIMER}" ;;
-      *.timer) cat "$FAKE_TIMER" ;;
+      *.timer)
+        # With FAKE_JOB_SLOW systemd takes that long to answer while a started tick's job is there.
+        if [ -n "$FAKE_JOB_SLOW" ] && [ "$(cat "$FAKE_LOG.job" 2> /dev/null || echo 0)" -gt 0 ]; then
+          sleep "$FAKE_JOB_SLOW"
+        fi
+        cat "$FAKE_TIMER" ;;
       # A tick that is running on the first look and then ends in the state the test names: the
       # gap's, so with the gap file there and the timer started (a pause writes the file too, with
       # the timer stopped, while it waits for the plan's own tick).
@@ -284,8 +289,28 @@ class HeldArchive(unittest.TestCase):
              "--archive-dir", str(root / "archive"), "--tool", str(root / "tool.py"), "--wait-mins", "1", *extra],
             env=environment, capture_output=True, text=True, timeout=60)
 
+    def controlled_clock(self, start):
+        """Settings for a run whose SECONDS starts at `start` and moves only by what the run and the
+        fakes sleep. They don't really sleep, and however long a step takes, it takes no time."""
+        clock = self.root / "clock"
+        clock.write_text(f"{start}\n")
+        (self.root / "bin/sleep").write_text(
+            f'#!/bin/sh\nread -r now < "{clock}"\necho $((now + $1)) > "{clock}"\n')
+        (self.root / "bin/sleep").chmod(0o755)
+        # Unset, SECONDS becomes a plain variable. The trap reads the clock before every command, in
+        # functions and subshells too, so a fake that sleeps in a $(...) moves the run's clock.
+        (self.root / "clock.sh").write_text(
+            f"unset SECONDS\nset -o functrace\ntrap 'read -r SECONDS < \"{clock}\"' DEBUG\n")
+        return {"BASH_ENV": str(self.root / "clock.sh")}
+
     def log(self):
         return (self.root / "log").read_text().splitlines()
+
+    def after_the_bridge(self):
+        """What the run asked systemd once its only bridge step had started."""
+        log = self.log()
+        bridge = next(n for n, line in enumerate(log) if line.startswith("step "))
+        return [line for line in log[bridge:] if line.startswith("systemctl ")]
 
     def summary(self, done):
         return json.loads([line for line in done.stdout.splitlines() if '"boinc_held_archive"' in line][-1])
@@ -371,6 +396,8 @@ class HeldArchive(unittest.TestCase):
         self.assertEqual((self.root / "timer").read_text().strip(), "active")
 
     TIMER = "usnm-boinc-priority-controller@main.timer"
+    TIMER_STATE = f"systemctl is-active {TIMER}"
+    JOB = "systemctl show -p Job --value usnm-boinc-priority-controller@main.service"
     BESIDE = "bridge: timer active, archive lock free, tick lock free, run lock held, gap file present"
 
     def order(self):
@@ -778,8 +805,19 @@ class HeldArchive(unittest.TestCase):
         self.assertLess(log.index("started tick ended"), pauses[1])
 
     def test_alongside_a_started_tick_that_does_not_end_spends_the_budget_and_no_pause_follows(self):
-        done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "0", SECONDS="52",
-                                FAKE_JOB_LOOKS="1000")
+        done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "0",
+                                FAKE_JOB_LOOKS="1000", **self.controlled_clock(52))
+        # It looked at the tick at every second from 52 to 60, and for an operator's pause in between.
+        self.assertEqual(self.after_the_bridge()[:17], ([self.JOB, self.TIMER_STATE] * 9)[:17], done.stderr)
+        self.assertEqual(self.after_the_bridge().count(self.JOB), 9)
+        self.assert_ended_on_budget(done, ["pause", "dispatch", "resume", "bridge"])
+
+    def test_alongside_the_budget_can_run_out_while_systemd_answers(self):
+        # There is budget at the only look at the tick, and none when the timer's state is back.
+        done = self.run_archive("--alongside", "--max-minutes", "1", "--batch-mins", "0",
+                                FAKE_JOB_LOOKS="1000", FAKE_JOB_SLOW="9", **self.controlled_clock(52))
+        self.assertEqual(self.after_the_bridge()[:2], [self.JOB, self.TIMER_STATE], done.stderr)
+        self.assertEqual(self.after_the_bridge().count(self.JOB), 1)
         self.assert_ended_on_budget(done, ["pause", "dispatch", "resume", "bridge"])
 
     def test_alongside_a_later_tick_is_not_waited_out_as_the_started_one(self):
