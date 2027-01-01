@@ -3,8 +3,8 @@
 `usnm_quality` holds every quality signal we have about a page, keyed by `doc_id`, so pages
 can be ranked for OCR and for the image pass with one query (#962). Before it, the results
 were per-campaign Parquet and JSONL files on the BOINC share and the damage audit's files in
-curated. It lives on the queue container's PostgreSQL 17 server (`usnm-queue`, home-infra
-`scripts/lab/queue-ct.sh --quality-db`), beside `usnm_queue` and separate from it: its own
+curated. It lives on the queue container's PostgreSQL 17 server
+(set up from the private operations repository), beside `usnm_queue` and separate from it: its own
 database, roles and `pg_hba` line, the same CA, TLS 1.3 and client certificates only
 ([ADR-0025](../../../docs/design/adr/0025-onprem-database-client-certificates.md)).
 
@@ -52,7 +52,7 @@ unresolved pages (`boinc_provenance.py --skip`) and upserts them (`provenance_lo
 `quality_loader`; a resolved row is never lowered). Three pieces feed it, none with a new secret:
 
 - **BOINC export, read-only.** `boinc/scripts/provenance-export.py` runs inside the `usnm-boinc-server`
-  container on the BOINC server container, with the server's own database login (`config.xml`), in a `READ ONLY`
+  container on the BOINC server, with the server's own database login (`config.xml`), in a `READ ONLY`
   transaction, and writes `export.tar.gz` (`wu.tsv`, `av.tsv`, the bundle request files; about
   4 MB) to stdout. `provenance-export-fetch.sh` runs in the batch container (over its ssh
   access to the BOINC server's host) from `usnm-quality-provenance-fetch.{service,timer}` at
@@ -153,10 +153,10 @@ the loader may call it. The queue container's disk grew to 96 GiB for it (24 Oct
 | `quality_text_writer` | Read everything; insert and update `text_compare`; insert `campaigns`                                                                                             |
 | `quality_reader`      | Read everything                                                                                                                                                   |
 
-Each logs in only with a certificate whose CN is the role (`queue-ct.sh --issue-client --role
+Each logs in only with a certificate whose CN is the role (`<queue script> --issue-client --role
 <name>`), and none has a password. `test_roles.sql` checks every row of this table, and CI runs it
-with the loader's upserts and the ranking queries (`ci-check.sh`). Certificates go from the queue container to
-the client host through the Proxmox hosts, never through a workstation, and the key stays only on
+with the loader's upserts and the ranking queries (`ci-check.sh`). `<queue script>` is the queue container's script in the private operations repository. Certificates go from the queue container to
+the client host through their container hosts, never through a workstation, and the key stays only on
 the client host (mode 0600). The loader's is in the batch container, `/etc/usnm/quality-db/`.
 
 ## Loading
@@ -189,11 +189,11 @@ Where each source comes in:
   `usnm-quality-agree-load.timer` runs it hourly in the batch container, which mounts that tree read-only
   at `/srv/text-agreement`.
 - **LoC's word confidence:** `usnm-ocr-worker loc-alto-stats` in the scan-fetch container reads each bulk OCR
-  archive in `/tank/locbulk/ocr` into one Parquet file in `tank/locstats`, which the batch container mounts
+  archive in `<loc-bulk-ocr>` into one Parquet file in `<locstats>`, which the batch container mounts
   read-only at `/srv/locstats`; `load.py locwc` (hourly, `usnm-quality-locwc-load.timer`) loads
   them into `loc_alto`. Ranking averages the damage score with `1 - wc_mean`.
 - **LoC's OCR software:** `usnm-ocr-worker loc-software`, run with
-  `--archives /tank/locbulk/ocr` and `--out /tank/locstats/software/loc-software.parquet`, reads
+  `--archives <loc-bulk-ocr>` and `--out <locstats>/software/loc-software.parquet`, reads
   the first page's ALTO header of each archive (about a minute for all 3,011) into one row per
   batch version. The same timer then loads it with `load.py locsw` into `loc_software` when the
   file changes. Software is recorded per batch: `software` keeps every `processingSoftware` in

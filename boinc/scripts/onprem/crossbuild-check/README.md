@@ -21,13 +21,13 @@ The same engine and models differ by 1% to 8% per page across builds, mostly pag
 
 ## Install
 
-Runs on the scan-fetch container (`usnm-scanfetch`, on the storage host), which has `/tank/ocr/scans` locally. As root:
+Runs on the scan-fetch container, which has the kept scans on a local path. `<scans>` and `<loc-bulk-ocr>` below stand for the scan root and the directory of LoC's bulk OCR archives. The real paths are in the private operations repository. As root:
 
 1. `useradd --system usnm-crossbuild`. Copy `native_crossbuild_check.py`, `boinc/project/native-build-trust.json` and `ocr/engines/tesseract/models.lock` to `/opt/usnm-crossbuild/`. Put the Linux native artifact's `usnm_tesseract` (sha256 `21877bc3...`) in `/opt/usnm-crossbuild/linux-build/` and the locked models there as `tessdata/<model>.traineddata` (at least `eng`), plus `tessdata/configs/alto` (`tessedit_create_alto 1`) and `tessdata/configs/txt` (`tessedit_create_txt 1`). The service user needs read access to all of it.
 2. `/etc/usnm-crossbuild-check.env`:
    ```
    HANDOFF_DIR=<directory with spool/<job>/ and dispatch/jobs/<job>/ for native-feed-5's collected results>
-   SCANS_DIR=/tank/ocr/scans
+   SCANS_DIR=<scans>
    TRACKING_ISSUE=1418
    CER_LIMIT=0.10
    F1_LIMIT=0.90
@@ -39,7 +39,7 @@ Runs on the scan-fetch container (`usnm-scanfetch`, on the storage host), which 
 
 A same-build check of Linux native while Linux results have no other cross-check: `usnm-crossbuild-linux.service` and `.timer` (07:00 daily) sample plan native-feed-4 results from host 13 whose `engine.image` starts with `4d6e2a3b` and re-read them with the identical Linux build (`/opt/usnm-crossbuild`, the same `usnm_tesseract`). The same build should reproduce its own text almost exactly, so the limits are tight: CER at most 0.01, ratio 0.98 to 1.02, word F1 at least 0.98.
 
-Where it runs, and which tier that makes it. The scan-fetch container (on the storage host) is an Intel Core i7-7700K: `/proc/cpuinfo` there lists `avx2` and no `avx512f` (checked on 14 Nov 2026). The check re-reads host 13's output, and host 13 is a Ryzen 9 3900X, also AVX2 with no AVX-512. So the check compares **same build, same SIMD level**, and the strict limits above are the right tier. Pointed at a host with AVX-512 (host 9, an i7-1185G7), it would be a **cross-SIMD** pair of one build, whose tier is CER at most 0.002 and word F1 at least 0.995 (`CROSS_SIMD_SAME_BUILD` in `native_spot.rs`, [native-ocr.md](../../../../docs/boinc/apps/native-ocr.md)); label and judge such a run by that tier, not by the strict one.
+Where it runs, and which tier that makes it. The scan-fetch container's CPU has AVX2 and no AVX-512: `/proc/cpuinfo` there lists `avx2` and no `avx512f` (checked on 14 Nov 2026). The check re-reads host 13's output, and host 13 is a Ryzen 9 3900X, also AVX2 with no AVX-512. So the check compares **same build, same SIMD level**, and the strict limits above are the right tier. Pointed at a host with AVX-512 (host 9, an i7-1185G7), it would be a **cross-SIMD** pair of one build, whose tier is CER at most 0.002 and word F1 at least 0.995 (`CROSS_SIMD_SAME_BUILD` in `native_spot.rs`, [native-ocr.md](../../../../docs/boinc/apps/native-ocr.md)); label and judge such a run by that tier, not by the strict one.
 
 Instances differ only in selector, limits, state and tag (the script takes each as a flag, with an `XB_*` env fallback: `--image`/`XB_IMAGE`, `--host`/`XB_HOSTS`, `--plan`/`XB_PLAN`, `--cer-limit`, `--f1-limit`, `--ratio-min`, `--ratio-max`, `--label`). With no selector the script samples the Windows builds, as above. `--image` takes a digest prefix and must match a build in `native-build-trust.json`.
 
@@ -56,7 +56,7 @@ Both services run in `usnm-crossbuild.slice` (200% CPU, 4 GB in all), so overlap
 
 ```
 HANDOFF_DIR=<directory with spool/ and dispatch/jobs/ for native-feed-4's collected results>
-SCANS_DIR=/tank/ocr/scans
+SCANS_DIR=<scans>
 TRACKING_ISSUE=1418
 CER_LIMIT=0.01
 F1_LIMIT=0.98
@@ -92,7 +92,7 @@ The hard-page rule needs LoC's text for the pages the day's run will sample, and
 For each sampled page without a file in the output directory it takes LoC's text from the first source that has it:
 
 1. **local**: a `<seq>.txt` or `<seq>/ocr.txt` beside the scan in the keep store. The keep store holds scans only today, so this is normally empty.
-2. **archive**: LoC's bulk OCR archive for the page's batch, `/tank/locbulk/ocr/<batch>.tar.bz2` (else the highest `<batch>_verNN`), member `<sn>/<yyyy>/<mm>/<dd>/ed-<n>/seq-<m>/ocr.txt`. The page's batch names the archive, so there is no index to build. A bz2 stream can't be seeked, so each archive the run needs is read once from the start, all of that run's pages from it are taken in that pass, and reading stops at the last one. The pass is bounded by `--archive-budget-secs` (default 1800). The unit's `Nice=19` and `IOSchedulingClass=idle` apply to the step.
+2. **archive**: LoC's bulk OCR archive for the page's batch, `<loc-bulk-ocr>/<batch>.tar.bz2` (else the highest `<batch>_verNN`), member `<sn>/<yyyy>/<mm>/<dd>/ed-<n>/seq-<m>/ocr.txt`. The page's batch names the archive, so there is no index to build. A bz2 stream can't be seeked, so each archive the run needs is read once from the start, all of that run's pages from it are taken in that pass, and reading stops at the last one. The pass is bounded by `--archive-budget-secs` (default 1800). The unit's `Nice=19` and `IOSchedulingClass=idle` apply to the step.
 3. **loc.gov**, only for pages the first two lack, at most `--loc-max` (10) a run, or none with `--no-loc-gov`. Per page: `https://www.loc.gov/item/<sn>/<date>/ed-<n>/?fo=json` (the page's entry in `resources[0].files` carries a `fulltext_service` URL on `tile.loc.gov`), then that URL, whose JSON holds `full_text`. Both requests are 5 s apart (`Crawl-Delay: 5` in robots.txt), have timeouts, and send the project's own User-Agent (`usnewsmap-ocr-worker/...`, the one `usnm-ocr-worker` uses). The tier reads the host's shared LoC pacer file (`--loc-pacer /var/lib/usnm-loc/pacer.json`, the fetcher's `USNM_LOC_GLOBAL_PACER`) and is skipped while the file holds all requests, is slowed after a push-back, or can't be read. The step never writes that file (it belongs to the fetcher's user): at most 10 pages, 20 requests, a day, 5 s apart. `--loc-max` counts pages attempted, not fetched. The first 403, 429 or 503 ends the tier for that run. The raw answers are kept under `_loc-gov/`.
 
 Every staged file is kept; nothing is deleted. The step prints one line to the journal, for example `stage_loc_texts 2026-11-14 have=0 local=0 archive=9 loc.gov=1 missing=0`, so loc.gov use is visible. It fails soft: any error is logged, the exit status is 0, and the check runs as before, judging a page with no text on the two builds alone. With no new returns (an empty sample) it stages nothing and says so.

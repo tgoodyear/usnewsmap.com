@@ -42,15 +42,15 @@ An explicit cohort's configuration is operator-owned JSON outside version contro
   "manifest": "snapshot-1/manifest.parquet",
   "image": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "push_command": ["/opt/usnm/scripts/ocr-node/push-boinc-scan.sh"],
-  "scans_root": "/tank/ocr/scans",
-  "manifests_root": "/tank/ocr/manifests",
+  "scans_root": "/path/to/scans",
+  "manifests_root": "/path/to/manifests",
   "batch_size": 10,
   "max_pending": 40,
   "pages_per_host": 2,
   "pages": [
     {
       "page": "sn12345678/1900-01-01/ed-1/seq-1",
-      "scan": "/tank/ocr/scans/keep/example_batch/sn12345678/1900-01-01/ed-1/seq-1.jp2"
+      "scan": "/path/to/scans/keep/example_batch/sn12345678/1900-01-01/ed-1/seq-1.jp2"
     }
   ]
 }
@@ -425,7 +425,7 @@ A plan with `"app": "usnm_ocr_native"` feeds the native build ([native-ocr.md](.
   "account": "exchange123", "plan": "native-feed-1", "manifest": "snapshot-1/manifest.parquet",
   "image": "sha256:<the native build's engine.image>",
   "push_command": ["/opt/usnm/scripts/ocr-node/push-boinc-scan.sh"],
-  "scans_root": "/tank/ocr/scans", "manifests_root": "/tank/ocr/manifests",
+  "scans_root": "/path/to/scans", "manifests_root": "/path/to/manifests",
   "batch_size": 10, "max_pending": 10, "pages_per_host": 24,
   "claim_queues": ["ocr-bulk"], "lease_hours": 96, "claim_languages": ["eng"],
   "native_hosts": []
@@ -484,8 +484,8 @@ Serving the original file itself, with no file in `download/` for each job, was 
 With `scan_stage` every queued page is first copied into the staging tree. That copy shares blocks only when the scan and the tree are in one storage pool; a scan in the other pool is read and written in full. `scan_in_place`, off unless the plan's config sets it, leaves the scan where the fetcher put it:
 
 ```json
-"scan_stage": "/tank/ocr/handoff-scans",
-"scan_in_place": ["/tank/ocr/scans", "/cold/ocr/scans"]
+"scan_stage": "/path/to/handoff-scans",
+"scan_in_place": ["/path/to/scans", "/path/to/second-scan-store"]
 ```
 
 (The paths are examples.) The key is a list of 1 to 8 directories on the controller host, each holding `keep/` and `buffer/`. They must be the same trees that the BOINC host's `kept-scans` file lists, whatever each host calls them. A batch that was moved to another pool is a link in the first directory, so list the directory it leads to as well: a page is read in place only when its file really is in a listed directory. The key is not in the allocation digest, so setting, changing or removing it is no new plan.
@@ -608,7 +608,7 @@ With `"source": "queue"` the controller takes pages from the OCR queues `ocr-bul
   "schema_version": 1, "source": "queue", "env": "dev", "account": "exchange123",
   "plan": "queue-feed-1", "manifest": "snapshot-1/manifest.parquet", "image": "sha256:...",
   "push_command": ["/opt/usnm/scripts/ocr-node/push-boinc-scan.sh"],
-  "scans_root": "/tank/ocr/scans", "manifests_root": "/tank/ocr/manifests",
+  "scans_root": "/path/to/scans", "manifests_root": "/path/to/manifests",
   "batch_size": 10, "max_pending": 40, "pages_per_host": 2,
   "claim_queues": ["ocr-bulk"], "lease_hours": 96
 }
@@ -1021,7 +1021,7 @@ The maintainer approves each live run:
    ```
 
 3. Apply with `--apply --confirm-controller-paused` (receipt in `<archive dir>/batches/<NNNN>/receipts/dispatch.json`).
-4. Copy `manifest.json` and `receipts/dispatch.json` unchanged to `/srv/usnm-boinc/project/archive/batches/<NNNN>/` on the BOINC host, using the same `<NNNN>` (the step refuses another batch's receipt or a `bridge-plan.json` from another manifest), and `archive_history.py` from the same checkout to `/srv/usnm-boinc/project/archive/`. Run `bridge` as root; it holds `/run/usnm-boinc-step.lock`, `/run/usnm-boinc-handoff.lock` and `$HANDOFF_DIR/.lock`, so other bridge steps fail meanwhile, and archives a bundle's output only when none of its pages remain. It refuses a job that the server has not finished. A job [given up without a workunit](job-gate.md) stays `reserved` there; the step takes it only with its given-up refusal in `gate/refused/`, of the same reservation, and the matching marker as its one result, and never when it was in a bundle. The refusal stays there. It refuses a `--handoff-dir` or `--results` that is a symlink: name the directory it points to. `/srv/usnm-boinc/project/archive` is its own mount on the BOINC host, not the host's root filesystem: the bridge moves each batch's journals and results there (3–7 GB a batch), and the Qwen feed pauses while the host has less than 50 GB free (`storage_backpressure`). In the on-prem deployment it is the ZFS dataset `cold/usnm-boinc-archive` on the storage host over NFS (it was `bulk8/usnm-boinc-archive` until 13 Nov 2026, when `bulk8` was destroyed); the bridge copies across filesystems when a hard link can't be made.
+4. Copy `manifest.json` and `receipts/dispatch.json` unchanged to `/srv/usnm-boinc/project/archive/batches/<NNNN>/` on the BOINC host, using the same `<NNNN>` (the step refuses another batch's receipt or a `bridge-plan.json` from another manifest), and `archive_history.py` from the same checkout to `/srv/usnm-boinc/project/archive/`. Run `bridge` as root; it holds `/run/usnm-boinc-step.lock`, `/run/usnm-boinc-handoff.lock` and `$HANDOFF_DIR/.lock`, so other bridge steps fail meanwhile, and archives a bundle's output only when none of its pages remain. It refuses a job that the server has not finished. A job [given up without a workunit](job-gate.md) stays `reserved` there; the step takes it only with its given-up refusal in `gate/refused/`, of the same reservation, and the matching marker as its one result, and never when it was in a bundle. The refusal stays there. It refuses a `--handoff-dir` or `--results` that is a symlink: name the directory it points to. `/srv/usnm-boinc/project/archive` is its own mount on the BOINC host, not the host's root filesystem: the bridge moves each batch's journals and results there (3–7 GB a batch), and the Qwen feed pauses while the host has less than 50 GB free (`storage_backpressure`). In the on-prem deployment it is a dataset on the storage host over NFS; the bridge copies across filesystems when a hard link can't be made.
 
    ```sh
    python3 /srv/usnm-boinc/project/archive/archive_history.py bridge \
@@ -1275,7 +1275,7 @@ It verifies sha256, uploads with `If-None-Match: *` and the archived Content-MD5
 
 `submit-bundle` keeps a second copy of each OCR bundle's scans, `$HANDOFF_DIR/bundles/<id>/pages`, beside the bundle's manifest `ocr_bundle.json`, and puts the same bytes into the download tree. A bundle whose pages all [share their scans](#sharing-scans-instead-of-copying-them-2653) has no held copy. Nothing reads the held `pages` after `create_work`: `spool-out` splits an assimilated result with `ocr_bundle.json`, and `reconcile` asks BOINC about the workunit. `archive_history.py bridge` moves the page journals and the spool outputs but never touched `bundles/`, so the copies piled up on the BOINC host's root disk, 20 to 45 MB a bundle (about 27 GB after three days of OCR, 11 November 2026).
 
-`boinc/scripts/onprem/handoff-retention/` frees them: `usnm-handoff-retention.timer` runs `handoff_retention.py prune-bundles` hourly in the BOINC host's CT. It deletes a bundle's `pages` only when it is at least two hours old, no page journal names the bundle in a stage before `submitted` (a bundle no journal names, because the archive moved them, qualifies), and every scan in it has another copy (rule of 8 November 2026: no scan is deleted). The first test is a list: `scan_confirm.py` runs on the storage host (`usnm-scan-confirm.timer`, as the scans' owner, every 6 hours): for each row of `index-full.jsonl` it checks that `keep/` or `buffer/` of `/tank/ocr/scans`, or `/cold/ocr-scans`, holds the file at the indexed size with a sidecar naming the indexed sha256, and writes the confirmed sha256 values (hashes only) to `scan-confirmed/confirmed-sha256.txt` in the `handoff-scans` share, which the BOINC host mounts. `prune-bundles` reads `ocr_bundle.json`, requires it to lay its scans out over the whole of `pages` and each scan's sha256 to be on that list, and otherwise keeps the file and journals the bundle once as `kept: no other copy` (or `kept:` and the reason, such as no readable manifest). A list that is missing, torn or more than 24 hours old stops the run before anything is deleted.
+`boinc/scripts/onprem/handoff-retention/` frees them: `usnm-handoff-retention.timer` runs `handoff_retention.py prune-bundles` hourly in the BOINC host's CT. It deletes a bundle's `pages` only when it is at least two hours old, no page journal names the bundle in a stage before `submitted` (a bundle no journal names, because the archive moved them, qualifies), and every scan in it has another copy (rule of 8 November 2026: no scan is deleted). The first test is a list: `scan_confirm.py` runs on the storage host (`usnm-scan-confirm.timer`, as the scans' owner, every 6 hours): for each row of `index-full.jsonl` it checks that `keep/` or `buffer/` of `/path/to/scans`, or `/path/to/second-scan-store`, holds the file at the indexed size with a sidecar naming the indexed sha256, and writes the confirmed sha256 values (hashes only) to `scan-confirmed/confirmed-sha256.txt` in the `handoff-scans` share, which the BOINC host mounts. `prune-bundles` reads `ocr_bundle.json`, requires it to lay its scans out over the whole of `pages` and each scan's sha256 to be on that list, and otherwise keeps the file and journals the bundle once as `kept: no other copy` (or `kept:` and the reason, such as no readable manifest). A list that is missing, torn or more than 24 hours old stops the run before anything is deleted.
 
 Most runs of `scan_confirm.py` look at few scans. Its state file, `scan-confirm-state` beside the list, remembers which index rows (`doc_id`, batch, format, sha256 and bytes together) were confirmed and which were missing. A run stats each batch's directory under each root, then checks on disk only the rows that are new, whose last look failed, whose scan was fetched again, or whose batch's directory went, came, was replaced or had an entry added or removed. So a batch that `scan-cold-mover` moves is checked again where it now is. What this means for the list:
 

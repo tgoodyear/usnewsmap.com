@@ -94,7 +94,7 @@ German baseline image:
 ## The 20,000-page source stage exists
 
 The actual persistent stage is on the **storage host**, not inside the batch controller:
-`/tank/ocr/scans/experiments/iris-20000-v1`.
+`<scans>/experiments/iris-20000-v1`.
 It contains 20,000 distinct page IDs and 20,000 distinct image checksums,
 83,665,016,881 source bytes. Its retained completed verification records
 20,000 read-back SHA-256 matches and 20,000 standalone, full-resolution JPEGs.
@@ -103,7 +103,7 @@ A fresh manifest check matches both the campaign and completed verification:
 This is retained full-image read-back evidence, not a claim that all 83 GB
 were rehashed on 27 October.
 The exact retained receipt is
-`/tank/ocr/scans/experiments/iris-20000-v1/verification.json`, SHA-256
+`<scans>/experiments/iris-20000-v1/verification.json`, SHA-256
 `a7e1eeb3244e05b9ae254d039b5f599f6ce56cc547c61ca59975ea09bab200ae`.
 An unchanged copy is published as `retrye-iris-retained-verification.json` in
 [the verification/binding evidence release](https://github.com/tgoodyear/usnewsmap.com/releases/tag/data-iris-pilot-bindings-20261027).
@@ -118,7 +118,7 @@ The reviewed source-only stager is commit
 `5f7ef0c5ea07e2bd385716b1bf4403b0694df502e86f6ca66b7e3da34da9175b`.
 The stage binds the inspected original-pilot acceptance and worker above.
 Specifically, hash the staged
-`/tank/ocr/scans/experiments/iris-20000-v1/acceptance.json` and require both
+`<scans>/experiments/iris-20000-v1/acceptance.json` and require both
 the original acceptance SHA-256 above and the retained verification receipt's
 `acceptance_sha256` to equal
 `c672b203e571ba9131fcc59841ec7b5097c03053fff31c175ca56f7aba0371e1`.
