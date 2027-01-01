@@ -316,10 +316,11 @@ def run_root(args):
                          if args.qwen_campaign else root + "/no-qwen"),
     ]
     if args.qwen_campaign and getattr(args, "hold", False):
-        # Xiaomi-OCR-0 units are batch 108 (#1776); their jobs read only this spool. Only a held
-        # (Xiaomi-OCR-0) root passes it: the loaded roots never read batch 108, and their collectors
-        # (older than #1849) reject the flag.
-        collect_args.extend(["--qwen-xiaomi-spool", "/project/usnmocr/results/108"])
+        # Xiaomi-OCR-0 units are batch 108, or 110 for a root sent to the CPU class (#1776); their
+        # jobs read only this spool. Only a held (Xiaomi-OCR-0) root passes it: the loaded roots
+        # never read either batch, and their collectors (older than #1849) reject the flag.
+        collect_args.extend(["--qwen-xiaomi-spool",
+                             f"/project/usnmocr/results/{getattr(args, 'qwen_xiaomi_batch', 108)}"])
     crop_states = getattr(args, "qwen_crop_states", None)
     if args.qwen_campaign and crop_states:
         # Only the crops an agreeing crop-consensus-v2 pair vouched for join (#1434).
@@ -497,7 +498,10 @@ def main(argv=None):
     parser.add_argument("--qwen-batch", type=int, choices=(8, 9), default=8,
                         help="the batch the Qwen root's 8B units went to: 9 for a root qwen_submit "
                              "recorded in its submit-batch (full-resolution 8B, #2168), 8 otherwise. "
-                             "Xiaomi-OCR-0 results are batch 108 either way")
+                             "Xiaomi-OCR-0 results have their own (--qwen-xiaomi-batch)")
+    parser.add_argument("--qwen-xiaomi-batch", type=int, choices=(108, 110), default=108,
+                        help="with --hold: the batch every root of this run sent its Xiaomi-OCR-0 units "
+                             "to: 110 for `qwen submit --target native-xiaomi-cpu`, 108 otherwise (#1776)")
     parser.add_argument("--qwen-crop-states", metavar="DIR",
                         help="the server's `qwen compare --crop-states` directory, passed to collectors "
                              "joining Qwen readings so only vouched crops join (needs a collector from #1434 on)")
@@ -578,6 +582,8 @@ def main(argv=None):
         parser.error("--skip-unchanged-secs: 0 to 604800, and only with --warm-without-lock")
     if args.skip_unchanged_secs and args.hold:
         parser.error("--skip-unchanged-secs is for loaded roots: a held root (--hold) loads nothing")
+    if args.qwen_xiaomi_batch != 108 and not (args.hold and (args.native_campaign or args.qwen_campaign)):
+        parser.error("--qwen-xiaomi-batch 110 needs --hold and a Qwen root: no other run reads Xiaomi-OCR-0 results")
     if args.qwen_campaign and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", args.qwen_campaign):
         parser.error("invalid native Qwen campaign")
     if args.qwen_crop_states and not re.fullmatch(r"/[A-Za-z0-9._/-]+", args.qwen_crop_states):

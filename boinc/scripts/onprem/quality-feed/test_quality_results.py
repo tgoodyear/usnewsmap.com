@@ -718,6 +718,39 @@ class ResultsTest(unittest.TestCase):
         self.assertEqual((report["loaded"], report["held"]),
                          (False, "/var/lib/usnm-quality-feed/results/x08-fre-wf1415/held/latest/out/pages.parquet"))
 
+    def test_a_held_root_sent_to_the_cpu_class_is_collected_from_batch_110_alone(self):
+        args = self.args()
+        args.campaign = args.qwen_campaign = "x08-cpu-pilot"
+        args.hold, args.qwen_xiaomi_batch = True, 110
+        with mock.patch.object(results.subprocess, "run") as run:
+            self.assertFalse(results.run(args)["loaded"])
+        command = shlex.split(run.call_args_list[0].args[0][-1])
+        # The collector takes the flag once.
+        self.assertEqual(command.count("--qwen-xiaomi-spool"), 1)
+        self.assertEqual(command[command.index("--qwen-xiaomi-spool") + 1], "/project/usnmocr/results/110")
+        self.assertNotIn("/project/usnmocr/results/108", command)
+
+    def test_the_xiaomi_batch_reaches_held_roots_and_is_refused_elsewhere(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        common = ["--engine-image", "sha256:" + "a" * 64, "--lock", directory.name + "/lock",
+                  "--state-dir", directory.name]
+        root = ["--native-campaign", "x08-cpu-pilot"]
+        for extra, batch in (([], 108), (["--qwen-xiaomi-batch", "110"], 110)):
+            with self.subTest(batch=batch), mock.patch.object(results, "run", return_value={}) as run, \
+                    mock.patch.object(results.sys, "stdout", new_callable=io.StringIO):
+                results.main([*common, *root, "--hold", *extra])
+                self.assertEqual(run.call_args.args[0].qwen_xiaomi_batch, batch)
+        for extra in ([*root, "--qwen-xiaomi-batch", "110"],
+                      [*root, "--hold", "--qwen-xiaomi-batch", "109"],
+                      ["--campaign", "test", "--hold", "--qwen-xiaomi-batch", "110"]):
+            with self.subTest(extra=extra), mock.patch.object(results, "run") as run, \
+                    mock.patch.object(results.sys, "stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as error:
+                    results.main([*common, *extra])
+                self.assertEqual(error.exception.code, 2)
+                run.assert_not_called()
+
     def test_no_xiaomi_spool_without_a_qwen_campaign(self):
         with mock.patch.object(results.subprocess, "run") as run:
             results.run(self.args())
