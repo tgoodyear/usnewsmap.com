@@ -1,0 +1,107 @@
+"""The Fraktur pilot's decision rule and its weighted estimates, on made-up calls."""
+
+import importlib.util
+from pathlib import Path
+import unittest
+
+HERE = Path(__file__).resolve().parent
+_spec = importlib.util.spec_from_file_location("fraktur_score", HERE / "score.py")
+score = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(score)
+
+
+def probs(**kw):
+    return [kw.get(c, 0.0) for c in score.CLASSES]
+
+
+def page(stratum, weight, hit, whole=False):
+    return {"stratum": stratum, "weight": weight, "hit": hit, "whole": whole, "a": 20 if hit else 10, "b": 10}
+
+
+class Windows(unittest.TestCase):
+    def test_grid_stays_on_the_page(self):
+        for size in ((5000, 7000), (1200, 900), (300, 8000)):
+            got = score.windows(*size)
+            self.assertEqual(len(got), 30)
+            for x0, y0, x1, y1 in got:
+                self.assertTrue(0 <= x0 < x1 <= size[0] and 0 <= y0 < y1 <= size[1])
+                self.assertEqual((x1 - x0, y1 - y0), (min(1000, size[0]), min(1000, size[1])))
+
+    def test_signals(self):
+        self.assertEqual([score.call_osd(s) for s in ("Fraktur", "Latin", "Cyrillic", None)],
+                         ["black", "roman", None, None])
+        self.assertEqual(score.call_typegroup(probs(fraktur=0.3, schwabacher=0.3, antiqua=0.2)), "black")
+        self.assertEqual(score.call_typegroup(probs(antiqua=0.4, italic=0.2, fraktur=0.3)), "roman")
+        self.assertIsNone(score.call_typegroup(probs(fraktur=0.4, not_a_font=0.6)))
+        self.assertIsNone(score.call_typegroup(None))
+        self.assertEqual([score.call_readers(*x) for x in ((20, 10), (10, 20), (12, 11), (9, 0), (10, 0))],
+                         ["black", "roman", None, None, "black"])
+
+    def test_two_signals_must_agree(self):
+        self.assertEqual(score.call_window(("black", "black", "roman")), "black")
+        self.assertEqual(score.call_window((None, "roman", "roman")), "roman")
+        self.assertIsNone(score.call_window(("black", "roman", None)))
+
+
+class Pages(unittest.TestCase):
+    def test_types(self):
+        def call(b, r):
+            return score.call_page(["black"] * b + ["roman"] * r + [None] * (30 - b - r))[0]
+        self.assertEqual([call(5, 0), call(6, 0), call(8, 2), call(7, 3), call(2, 8), call(0, 20)],
+                         ["undecided", "fraktur", "fraktur", "mixed", "latin", "latin"])
+
+    def test_gain_needs_both_measures(self):
+        more, less = {"known": 125, "oov": 0.2}, {"known": 100, "oov": 0.4}
+        self.assertEqual(score.call_gain(more, less), "gain")
+        self.assertEqual(score.call_gain(less, more), "loss")
+        self.assertEqual(score.call_gain({**more, "oov": 0.5}, less), "same")
+        self.assertEqual(score.call_gain({"known": 124, "oov": 0.2}, less), "same")
+        self.assertEqual(score.call_gain({"known": 9, "oov": 0.2}, {"known": 0, "oov": 1.0}), "same")
+        self.assertEqual(score.call_gain({"known": 10, "oov": 0.2}, {"known": 0, "oov": None}), "gain")
+        # The language model decides where it is given, whatever the word lists say.
+        self.assertEqual(score.call_gain(more, less, {"lm_oov": 5.0}, {"lm_oov": 4.0}), "same")
+        self.assertEqual(score.call_gain(more, less, {"lm_oov": 3.0}, {"lm_oov": 4.0}), "gain")
+
+    def test_folding(self):
+        self.assertEqual(score.words_of("Waſſer über 3 Føroyar", False), ["wasser", "über", "føroyar"])
+        self.assertEqual(score.words_of("på ærø įžanga žmonės", True), ["pa", "aero", "izanga", "zmones"])
+
+
+class Estimates(unittest.TestCase):
+    def test_interval(self):
+        # Clopper-Pearson for 8 of 10 and for none of 20, from standard tables.
+        lo, hi = score.share_interval(0.8, 10)
+        self.assertAlmostEqual(lo, 0.4439, 3)
+        self.assertAlmostEqual(hi, 0.9748, 3)
+        lo, hi = score.share_interval(0.0, 20)
+        self.assertEqual(lo, 0.0)
+        self.assertAlmostEqual(hi, 0.1684, 3)
+        self.assertEqual(score.share_interval(1.0, 20)[1], 1.0)
+
+    def test_weighted_share(self):
+        rows = [page("a", 9.0, True)] + [page("b", 1.0, False)] * 3
+        got = score.share(rows, lambda r: r["hit"])
+        self.assertEqual((got["pages"], got["hits"], got["share"]), (4, 1, 0.75))
+        self.assertAlmostEqual(got["n_eff"], 144 / 84, 1)
+
+    def test_bootstrap(self):
+        rows = [page("a", 5.0, i % 2 == 0) for i in range(40)]
+        got = score.bootstrap(rows, score.total_ratio("a", "b"))
+        self.assertEqual(got["value"], 1.5)
+        self.assertTrue(1.2 < got["low"] < 1.5 < got["high"] < 1.8)
+        self.assertEqual(got, score.bootstrap(rows, score.total_ratio("a", "b")))
+        whole = [page("a", 1.0, i % 2 == 0, whole=True) for i in range(4)]
+        got = score.bootstrap(whole, score.total_ratio("a", "b"))
+        self.assertEqual(got["low"], got["high"])
+
+    def test_pilot_weights_add_up_to_the_frame(self):
+        pages = score.load_pages(HERE.parents[1] / "ocr" / "fraktur-pilot")
+        total = {}
+        for p in pages:
+            total[p["sample"]] = total.get(p["sample"], 0) + p["weight"]
+        self.assertEqual(sorted(total), sorted(score.READERS))
+        self.assertGreater(total["ger"], 40_000)
+
+
+if __name__ == "__main__":
+    unittest.main()
