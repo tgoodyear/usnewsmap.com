@@ -908,9 +908,9 @@ without that option when Podman refuses it (#2761). It also starts the container
 when Podman refuses the limit (#2753), the other failure seen with Podman 3.4.4. Version 1.14 added the
 suspend and quit fix (#2805), the page limit (#2764) and the build retry (#2769).
 
-Version 1.15 (115), on worker `a5a396d1`, was released for Linux and both Mac platforms on 1 January
-2027. The 1.14 wrapper can't start a container where rootless Podman uses runc and has no cgroup to put
-it in. The 1.15 wrapper starts it there without the limits that runc refuses (#2835), and tries a task
+Version 1.15 (115), on worker `a5a396d1`, was released for Linux and both Mac platforms on
+1 January 2027. The 1.14 wrapper can't start a container where rootless Podman uses runc and has no
+cgroup to put it in. The 1.15 wrapper starts it there without the limits that runc refuses (#2835), and tries a task
 again later when its container can't be started (#2858). The worker also runs in a slot whose file modes
 can't be changed (#2842). Version 1.15 was the first container version of `usnm_ocr` for
 `windows_x86_64`. No task has run with it on Windows yet, so it stays on hold on that platform.
