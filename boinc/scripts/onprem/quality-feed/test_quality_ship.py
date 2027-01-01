@@ -68,9 +68,11 @@ elif "lvs" in args:
 elif "/project/ops/qwen-feed/qwen_submit.py" in args:
     preflight = "--preflight" in args
     prepare = "--phase" in args and args[args.index("--phase") + 1] == "prepare"
-    phase = "preflight" if preflight else "prepared" if prepare else "locked_recheck"
+    verify = "--phase" in args and args[args.index("--phase") + 1] == "verify"
+    phase = "preflight" if preflight else "prepared" if prepare else "verified" if verify else "locked_recheck"
     code = int(os.environ.get("SHIP_TEST_PREFLIGHT_EXIT" if preflight else
-                              "SHIP_TEST_PREPARE_EXIT" if prepare else "SHIP_TEST_PUBLISH_EXIT", "0"))
+                              "SHIP_TEST_PREPARE_EXIT" if prepare else
+                              "SHIP_TEST_VERIFY_EXIT" if verify else "SHIP_TEST_PUBLISH_EXIT", "0"))
     if prepare and "-i" in args:
         hold = os.read(0, 5)
         (root / "hold").write_bytes(hold)
@@ -116,8 +118,7 @@ elif "python3" in args and "-" in args:
             with self.subTest(expected=expected):
                 result = self.run_ship(extra)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
-                submit = next(c for c in reversed(calls) if "/project/ops/qwen-feed/qwen_submit.py" in c)
+                submit = self.native_calls()[-1]
                 self.assertEqual(submit[submit.index("--max-ready") + 1], expected)
                 self.assertEqual(submit[submit.index("--max-pages") + 1], "1")
                 script = submit[submit.index("-c") + 1]
@@ -199,9 +200,16 @@ elif "python3" in args and "-" in args:
 
     GUARDED = ["--prompt-version", "3", "--qwen-root", "guard-v3", "--qwen-yiddish-root", "guard-v4"]
 
-    def native_calls(self):
+    def submit_calls(self):
         calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
         return [c for c in calls if "/project/ops/qwen-feed/qwen_submit.py" in c]
+
+    def native_calls(self):
+        """The calls that admit pages: all but --phase verify."""
+        return [c for c in self.submit_calls() if "verify" not in c]
+
+    def phases(self):
+        return ["preflight" if "--preflight" in c else c[c.index("--phase") + 1] for c in self.submit_calls()]
 
     def test_by_default_chunks_keep_their_campaign_and_request_version_1(self):
         result = self.run_ship([])
@@ -219,7 +227,7 @@ elif "python3" in args and "-" in args:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 native = self.native_calls()
                 self.assertEqual(len(native), 3)
-                for call in native:
+                for call in self.submit_calls():
                     self.assertEqual(call[call.index("--campaign") + 1], root)
                     self.assertEqual(call[call.index("--prompt-version") + 1], version)
                 text = (self.root / "calls.jsonl").read_text()
@@ -578,8 +586,7 @@ sed -i.bak 1d {minutes}
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr.count("waiting for the next step window"), 1)
         # At 14:30 of a 15-minute window, the lock wait ends with the window.
-        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
-        submit = next(c for c in reversed(calls) if "/project/ops/qwen-feed/qwen_submit.py" in c)
+        submit = self.native_calls()[-1]
         # The pool read before the lock counts against it.
         self.assertIn(int(submit[submit.index("-w") + 1]), range(20, 31))
 
@@ -649,6 +656,86 @@ sed -i.bak 1d {minutes}
             self.assertEqual(call[call.index("--sample") + 1], "/project/quality/test/incoming/c00001/sample.jsonl")
         self.assertLess(result.stderr.index("native staging, outside the step lock"),
                         result.stderr.index("native submission waiting for normal project mutex"))
+
+    def assert_verify(self, call, *args):
+        """A --phase verify call: its arguments, and no lock or admission flag."""
+        start = call.index("/project/ops/qwen-feed/qwen_submit.py") + 1
+        self.assertEqual(call[start:], [*args, "--phase", "verify"])
+        self.assertNotIn("flock", call)
+        self.assertNotIn("/run/usnm-boinc-step.lock", call)
+
+    def test_the_audit_runs_after_the_publication_without_the_step_lock(self):
+        result = self.run_ship([])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.phases(), ["preflight", "prepare", "publish", "verify"])
+        self.assert_verify(self.submit_calls()[-1], "--campaign", "test", "--prompt-version", "1",
+                           "--sample", "/project/quality/test/incoming/c00001/sample.jsonl")
+        # It comes right after the publication, before the chunk is acknowledged.
+        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
+        publish, verify, submit, after = (next(i for i, c in enumerate(calls) if word in c)
+                                          for word in ("publish", "verify", "--max-units", "--after-submit"))
+        self.assertEqual(verify, publish + 1)
+        self.assertLess(verify, submit)
+        self.assertLess(submit, after)
+
+    def test_a_failed_audit_keeps_the_chunk_ready_and_the_next_run_repeats_it(self):
+        self.env["SHIP_TEST_VERIFY_EXIT"] = "1"
+        result = self.run_ship([])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("c00001: native verification failed (1); READY retained", result.stderr)
+        self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
+        text = (self.root / "calls.jsonl").read_text()
+        self.assertNotIn("--max-units", text)
+        self.assertNotIn("--after-submit", text)
+        self.env["SHIP_TEST_VERIFY_EXIT"] = "0"
+        result = self.run_ship([])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.phases(), ["preflight", "prepare", "publish", "verify"] * 2)
+        self.assertFalse((self.root / "outbox/test/c00001").exists())
+
+    def test_the_cpu_path_has_no_native_audit(self):
+        self.assertEqual(self.run_ship([], native=False).returncode, 0)
+        self.assertEqual(self.submit_calls(), [])
+
+    def test_a_held_page_audit_that_did_not_finish_goes_first_in_the_next_run(self):
+        (self.root / "outbox/test").mkdir(parents=True)
+        owed = self.root / "outbox/.qwen-verify-test.guard-v3"
+        args = ["--campaign", "guard-v3", "--prompt-version", "3"]
+
+        def ship(*extra, **env):
+            (self.root / "calls.jsonl").unlink(missing_ok=True)
+            (self.root / "calls.jsonl").touch()
+            return subprocess.run(
+                ["bash", str(HERE / "quality-ship.sh"), "--campaign", "test",
+                 "--engine-image", "sha256:" + "a" * 64, "--outbox", str(self.root / "outbox"),
+                 "--qwen-engine-plan", "/project/plan.json", "--qwen-models", "/project/models",
+                 *self.GUARDED, "--qwen-bundle-size", "32", *extra],
+                env={**self.env, "SHIP_TEST_HELD_EXIT": "0", **env}, capture_output=True, text=True, timeout=30)
+
+        # A publication that deferred submitted nothing, so it leaves nothing to audit.
+        self.assertEqual(ship(SHIP_TEST_PUBLISH_EXIT="75").returncode, 75)
+        self.assertEqual(self.phases(), ["prepare", "publish"])
+        self.assertFalse(owed.exists())
+        # One that stopped part of the way may have submitted some units.
+        self.assertEqual(ship(SHIP_TEST_PUBLISH_EXIT="255").returncode, 255)
+        self.assertEqual(self.phases(), ["prepare", "publish"])
+        self.assertTrue(owed.exists())
+        self.assertEqual(ship("--what-if").returncode, 0)
+        self.assertEqual(self.phases(), [])
+        result = ship(SHIP_TEST_VERIFY_EXIT="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("held pages: verification failed (1)", result.stderr)
+        self.assertEqual(self.phases(), ["verify"])
+        self.assertTrue(owed.exists())
+        # Neither a full pool nor an empty outbox with nothing held keeps it waiting.
+        self.assertEqual(ship(SHIP_TEST_POOL_FREE_BYTES="1").returncode, 75)
+        self.assertEqual(self.phases(), ["verify"])
+        self.assert_verify(self.submit_calls()[0], *args)
+        self.assertFalse(owed.exists())
+        self.assertEqual(ship().returncode, 0)
+        self.assertEqual(self.phases(), ["prepare", "publish", "verify"])
+        self.assert_verify(self.submit_calls()[-1], *args)
+        self.assertFalse(owed.exists())
 
     def test_a_deferred_staging_never_takes_the_step_lock(self):
         self.env["SHIP_TEST_PREPARE_EXIT"] = "75"

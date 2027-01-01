@@ -50,11 +50,18 @@
 #     project tree has less than --min-free-gb free. Native Qwen instead preflights strict
 #     fresh-pair capacity plus the whole READY reservation before transfer (exit 75 defers),
 #     above --min-free-gb or 50 GiB, whichever is more, on the share and on the container host's
-#     thin pool. Only this host can read the pool, so each native qwen_submit.py call gets its free
-#     bytes as --pool-free-bytes. Install order: first the server host's forced-command gate (it
+#     thin pool. Only this host can read the pool, so each native qwen_submit.py call that admits
+#     pages gets its free bytes as --pool-free-bytes. Install order: first the server host's forced-command gate (it
 #     must allow --pool-free-bytes on qwen_submit.py, with values of more than 9 digits), then
 #     qwen_submit.py, then this script. An older gate or an older qwen_submit.py refuses each
 #     of these calls, and the chunks stay READY.
+#     Each native publish is followed by qwen_submit.py --phase verify, outside the step lock: the
+#     audit of what was submitted. The same install order: the gate must allow --phase verify
+#     first, then qwen_submit.py, then this script. That qwen_submit.py no longer audits in its
+#     publish, so stop whatever starts this script (a timer or the Temporal worker), and let a run
+#     that is going end, before installing it, and start it again when this script is installed
+#     too. An older gate or an older qwen_submit.py refuses --phase verify, and the chunks stay
+#     READY.
 #  2. Copies the chunk into the BOINC server container's <share>/quality/<campaign>/incoming/<chunk>/ (tar over ssh).
 #  3. Runs quality_receive.py there: every file against SHA256SUMS, every page's scan present
 #     (so quality-stage never falls back to tile.loc.gov), then files the scans and texts.
@@ -204,6 +211,11 @@ prepare_on_server() {
     in_ct podman exec -i usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py "$@" --phase prepare
   )
 }
+# The audit after a native publication: reads every submitted unit of the root, minutes over the
+# share, so it takes no step lock. It writes the audit receipt only and needs no admission.
+verify_on_server() {
+  in_ct podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py "$@" --phase verify
+}
 # With --step-window-minutes N, native publication starts only in the first N minutes of an
 # hour, which leaves the rest of the hour to the priority controller. Sets LOCK_WAIT to the
 # seconds left to take the lock, so a queued step can't start after the window closes.
@@ -348,6 +360,21 @@ receive_ahead_done() {
 }
 trap 'receive_ahead_done; rm -f "$AHEAD_OUT" "$AHEAD_OUT.err"' EXIT
 
+# A held-page publication has no READY chunk to bring its verify back, so this file does. It is
+# made before the publication and removed after the verify. One that is still here is from a run
+# that stopped between the two: its verify goes first, as it needs no room and no step window.
+HELD_VERIFY="$OUTBOX/.qwen-verify-$CAMPAIGN.$QWEN_ROOT"
+verify_held() {
+  local rc=0
+  verify_on_server --campaign "$QWEN_ROOT" --prompt-version "$PROMPT" || rc=$?
+  [ "$rc" -eq 0 ] || { log "held pages: verification failed ($rc); the next run repeats it"; exit "$rc"; }
+  rm -f "$HELD_VERIFY"
+}
+if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ] && [ -e "$HELD_VERIFY" ]; then
+  log "held pages: an earlier publication has no verification yet; verifying"
+  verify_held
+fi
+
 shipped=0 last=""
 while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
   chunk=$(next_ready "$last")
@@ -464,6 +491,15 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
       [ "$rc" -ne 75 ] || log "$chunk: native publication deferred; READY retained; no acknowledgement"
       exit "$rc"
     fi
+    # A failure here keeps the chunk READY: the next run finds nothing unsent and verifies again.
+    log "$chunk: native verification, outside the step lock"
+    if verify_on_server --campaign "$target" --prompt-version "$version" --sample "$sample"; then
+      :
+    else
+      rc=$?
+      log "$chunk: native verification failed ($rc); READY retained"
+      exit "$rc"
+    fi
   fi
   # The receive ahead ends before the step lock is taken, so it never lengthens a hold, and
   # before this chunk frees its copies, so a page both chunks hold keeps its scan.
@@ -516,13 +552,17 @@ if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ] && [ -n "$QWEN_BUNDLE" ] && [ "
     exit "$rc"
   fi
   ready_to_publish 1 "held pages" || { log "held pages: publication deferred"; exit 75; }
+  : > "$HELD_VERIFY"
   if in_ct flock -w "$LOCK_WAIT" -E 75 /run/usnm-boinc-step.lock \
     podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py \
     "${held_args[@]}" --pool-free-bytes "$POOL_FREE" --phase publish; then
     :
   else
     rc=$?
-    [ "$rc" -ne 75 ] || log "held pages: publication deferred"
+    # Deferred: nothing was submitted, so there is nothing to verify.
+    [ "$rc" -ne 75 ] || { rm -f "$HELD_VERIFY"; log "held pages: publication deferred"; }
     exit "$rc"
   fi
+  log "held pages: verification, outside the step lock"
+  verify_held
 fi
