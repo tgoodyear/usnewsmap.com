@@ -1537,11 +1537,13 @@ class SourceRequestTest(unittest.TestCase):
                 old = {"doc_id": DOC, "batch": "xx_test", "batch_version": 1,
                        "bytes": 12, "sha256": "a" * 64, "damage_rate": 0.9}
                 fresh = {**old, "doc_id": "sn2_1900-01-02_ed-1_seq-3"}
-                for page in ([old, fresh] if later_request else [old]):
+                for age, page in enumerate([old, fresh] if later_request else [old]):
                     spec = source.specification(page["doc_id"], 1, "test")
-                    source.save(root / "requests" / (source.digest(spec) + ".json"),
-                                {"request_id": source.digest(spec), "spec": spec, "pages": [page],
-                                 "pages_sha256": source.digest([page])})
+                    path = root / "requests" / (source.digest(spec) + ".json")
+                    source.save(path, {"request_id": source.digest(spec), "spec": spec, "pages": [page],
+                                       "pages_sha256": source.digest([page])})
+                    # Requests go oldest first; two quick saves can get equal times.
+                    os.utime(path, (1_000_000 + age, 1_000_000 + age))
                 args = types.SimpleNamespace(
                     state=root, outbox=root, campaign="test", prep_ct=902, server_ct=903,
                     server_host="server", archive_host="archive", scan_server="http://scan",

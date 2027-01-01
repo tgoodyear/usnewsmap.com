@@ -290,6 +290,31 @@ free_space_for() {
     return 1
   fi
 }
+# Whether the container host's thin pool keeps the floor after 64 MiB for each of $1 pages of $2.
+# Only the host can read the pool, and the step lock is taken inside the container, so this is
+# never read under the lock here (qwen_shipment.py's locked_transaction does that for subsets).
+pool_room_for() {
+  local pool need
+  pool=$("${SSH[@]}" lvs --reportformat json --units b --nosuffix -o lv_size,data_percent pve/data |
+    python3 -c 'import json,sys; p=json.load(sys.stdin)["report"][0]["lv"][0]; print(int(float(p["lv_size"])*(1-float(p["data_percent"])/100)))') ||
+    die "couldn't read the thin pool's free space"
+  need=$((MIN_FREE * 1024**3 + $1 * 64 * 1024**2))
+  if [ "$pool" -lt "$need" ]; then
+    log "thin pool has $pool bytes free, needs $need including per-page reservation; $2 waits"
+    return 1
+  fi
+}
+# Waits for the step window, then reads the pool again, as staging or another writer may have
+# used it since the transfer. Fails if $1 pages of $2 no longer fit, or if the window closed
+# meanwhile. The read counts against LOCK_WAIT.
+ready_to_publish() {
+  local start
+  wait_for_step_window
+  start=$SECONDS
+  pool_room_for "$1" "$2" || return 1
+  LOCK_WAIT=$((LOCK_WAIT - (SECONDS - start)))
+  [ "$LOCK_WAIT" -gt 0 ] || { log "the step window closed; $2 waits"; return 1; }
+}
 # The next chunk's receive, run in the background while the current chunk stages.
 AHEAD="" AHEAD_PID="" AHEAD_OUT="$OUTBOX/.receive-$CAMPAIGN-$$"
 receive_ahead() {
@@ -347,13 +372,8 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
     free_space_for "$chunk" || break
   fi
   if [ -n "$QWEN_PLAN" ]; then
-    pool=$("${SSH[@]}" lvs --reportformat json --units b --nosuffix -o lv_size,data_percent pve/data |
-      python3 -c 'import json,sys; p=json.load(sys.stdin)["report"][0]["lv"][0]; print(int(float(p["lv_size"])*(1-float(p["data_percent"])/100)))')
-    need=$((MIN_FREE * 1024**3 + pages * 64 * 1024**2))
-    if [ "$pool" -lt "$need" ]; then
-      log "thin pool has $pool bytes free, needs $need including per-page reservation; $chunk waits"
-      break
-    fi
+    # Ends the run: the held-page pass below would publish what an earlier run staged of this chunk.
+    pool_room_for "$pages" "$chunk" || exit 0
     if in_ct podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py \
       --preflight --campaign "$target" --engine-plan "$QWEN_PLAN" --models "$QWEN_MODELS" \
       --max-pages "$pages" "${LIMITS[@]}" --prompt-version "$version" \
@@ -413,7 +433,8 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
       [ "$rc" -ne 75 ] || log "$chunk: native staging deferred; READY retained; no acknowledgement"
       exit "$rc"
     fi
-    wait_for_step_window
+    ready_to_publish "$pages" "$chunk" ||
+      { log "$chunk: native publication deferred; READY retained; no acknowledgement"; exit 75; }
     log "$chunk: native submission waiting for normal project mutex"
     if in_ct flock -w "$LOCK_WAIT" -E 75 /run/usnm-boinc-step.lock sh -c \
       'echo "quality-ship: native project mutex acquired" >&2; exec "$@"' sh \
@@ -478,7 +499,7 @@ if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ] && [ -n "$QWEN_BUNDLE" ] && [ "
     [ "$rc" -ne 75 ] || log "held pages: staging deferred"
     exit "$rc"
   fi
-  wait_for_step_window
+  ready_to_publish 1 "held pages" || { log "held pages: publication deferred"; exit 75; }
   if in_ct flock -w "$LOCK_WAIT" -E 75 /run/usnm-boinc-step.lock \
     podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py \
     "${held_args[@]}" --phase publish; then

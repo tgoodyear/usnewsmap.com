@@ -32,7 +32,7 @@ EOF
         self.stub("tar", "#!/bin/sh\nexit 0\n")
         self.stub("mktemp", "#!/bin/sh\necho \"$SHIP_TEST_ROOT/step.err\"\n")
         self.stub("ssh", """#!/usr/bin/env python3
-import json, os, shlex, sys
+import json, os, shlex, sys, time
 from pathlib import Path
 root = Path(os.environ["SHIP_TEST_ROOT"])
 args = sys.argv[1:]
@@ -58,8 +58,13 @@ if "df" in args:
 elif any("/pages/*/held" in arg for arg in args):
     sys.exit(int(os.environ.get("SHIP_TEST_HELD_EXIT", "1")))
 elif "lvs" in args:
-    print(json.dumps({"report": [{"lv": [{"lv_size": os.environ.get(
-        "SHIP_TEST_POOL_FREE_BYTES", str(100 * 1024**3)), "data_percent": "0"}]}]}))
+    # One size for each read in turn, the last one from then on.
+    sizes = os.environ.get("SHIP_TEST_POOL_FREE_BYTES", str(100 * 1024**3)).split(",")
+    reads = sum("lvs" in json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines())
+    time.sleep(float(os.environ.get("SHIP_TEST_POOL_SECONDS", "0")))
+    if sizes[min(reads, len(sizes)) - 1] == "unreadable":
+        sys.exit(5)
+    print(json.dumps({"report": [{"lv": [{"lv_size": sizes[min(reads, len(sizes)) - 1], "data_percent": "0"}]}]}))
 elif "/project/ops/qwen-feed/qwen_submit.py" in args:
     preflight = "--preflight" in args
     prepare = "--phase" in args and args[args.index("--phase") + 1] == "prepare"
@@ -575,7 +580,17 @@ sed -i.bak 1d {minutes}
         # At 14:30 of a 15-minute window, the lock wait ends with the window.
         calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
         submit = next(c for c in reversed(calls) if "/project/ops/qwen-feed/qwen_submit.py" in c)
-        self.assertEqual(submit[submit.index("-w") + 1], "30")
+        # The pool read before the lock counts against it.
+        self.assertIn(int(submit[submit.index("-w") + 1]), range(20, 31))
+
+    def test_a_window_that_closes_during_the_pool_read_defers(self):
+        self.stub("date", "#!/bin/bash\necho 14:59\n")
+        self.env["SHIP_TEST_POOL_SECONDS"] = "1.1"
+        result = self.run_ship(["--step-window-minutes", "15"])
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("the step window closed; c00001 waits", result.stderr)
+        self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
+        self.assertNotIn("/run/usnm-boinc-step.lock", (self.root / "calls.jsonl").read_text())
 
     def test_step_window_is_off_by_default_and_checked(self):
         self.stub("date", "#!/bin/bash\nexit 9\n")
@@ -704,6 +719,43 @@ sed -i.bak 1d {minutes}
         calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
         self.assertFalse(any("tar" in call or "/project/ops/qwen-feed/qwen_submit.py" in call
                              for call in calls))
+
+    def test_a_pool_that_shrinks_after_the_transfer_publishes_nothing(self):
+        short = str(50 * 1024**3 + 1024**2)
+        for second, code, message in ((short, 75, "native publication deferred; READY retained"),
+                                      ("unreadable", 1, "couldn't read the thin pool's free space")):
+            with self.subTest(second=second):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                self.env["SHIP_TEST_POOL_FREE_BYTES"] = f"{100 * 1024**3},{second}"
+                result = self.run_ship(["--min-free-gb", "50"])
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
+                calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
+                self.assertTrue(any("tar" in c for c in calls))
+                self.assertIn("prepare", self.native_calls()[-1])
+                self.assertFalse(any("publish" in c or "--max-units" in c or "--after-submit" in c
+                                     or "/run/usnm-boinc-step.lock" in c for c in calls))
+        # The next run stops at the first read, and its held-page pass doesn't publish the staged units.
+        (self.root / "calls.jsonl").unlink()
+        self.env.update(SHIP_TEST_POOL_FREE_BYTES=short, SHIP_TEST_HELD_EXIT="0")
+        result = self.run_ship(["--min-free-gb", "50", "--qwen-bundle-size", "32"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.native_calls(), [])
+        self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
+
+    def test_held_pages_wait_for_the_thin_pool(self):
+        (self.root / "outbox/test").mkdir(parents=True)
+        self.env.update(SHIP_TEST_POOL_FREE_BYTES=str(40 * 1024**3), SHIP_TEST_HELD_EXIT="0")
+        result = subprocess.run(
+            ["bash", str(HERE / "quality-ship.sh"), "--campaign", "test",
+             "--engine-image", "sha256:" + "a" * 64, "--outbox", str(self.root / "outbox"),
+             "--qwen-engine-plan", "/project/plan.json", "--qwen-models", "/project/models",
+             *self.GUARDED, "--qwen-bundle-size", "32"],
+            env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("held pages: publication deferred", result.stderr)
+        self.assertEqual([c[c.index("--phase") + 1] for c in self.native_calls()], ["prepare"])
 
     def test_native_shipping_does_not_wait_for_unrelated_global_replicas(self):
         self.env["SHIP_TEST_READY"] = "5000"
