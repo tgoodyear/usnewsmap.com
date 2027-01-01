@@ -55,10 +55,16 @@ fn logs_sql(results: &[u64]) -> String {
     )
 }
 
-/// Sets the limit unless the computer has reported anything else since `seen` was read. The
-/// isolation level keeps the check from locking the results that the scheduler writes.
+/// Sets the limit unless the computer has another report from the oldest second of `seen` on. BOINC
+/// stamps a report before it saves it, so one that wasn't there when `seen` was read can carry a
+/// time between theirs. The isolation level keeps the check from locking the results that the
+/// scheduler writes.
+///
+/// A scheduler request that read the quota before this statement and ends after it writes its own
+/// copy back. Nothing here remembers a limit, so the next run finds the pair again with the quota
+/// above 1 and sets it again.
 fn limit_sql(host: u64, version: u64, seen: &[Attempt]) -> String {
-    let newest = seen.iter().map(|a| a.received).max().unwrap_or(0);
+    let oldest = seen.iter().map(|a| a.received).min().unwrap_or(0);
     let ids: Vec<String> = seen.iter().map(|a| a.id.to_string()).collect();
     format!(
         "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED; \
@@ -66,7 +72,7 @@ fn limit_sql(host: u64, version: u64, seen: &[Attempt]) -> String {
          AND app_version_id={version} AND consecutive_valid=0 AND max_jobs_per_day>1 \
          AND NOT EXISTS (SELECT 1 FROM result r WHERE r.hostid={host} \
          AND r.app_version_id={version} AND r.server_state=5 \
-         AND r.outcome IN (1,{CLIENT_ERROR},6) AND r.received_time>={newest} \
+         AND r.outcome IN (1,{CLIENT_ERROR},6) AND r.received_time>={oldest} \
          AND r.id NOT IN ({})); \
          SELECT ROW_COUNT()",
         ids.join(",")
@@ -172,7 +178,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     /// An outcome, an exit status and a log.
     type Report = (u8, i64, &'static str);
@@ -356,9 +362,40 @@ mod tests {
     async fn a_report_during_the_run_keeps_the_whole_quota() {
         let rows = "7\t2\t3\t3\t-185\t52\n7\t2\t2\t3\t-185\t51\n7\t2\t1\t3\t-185\t50\n";
         let (lines, update) = run_rows(rows, 0).await;
-        assert!(update.contains("r.received_time>=52 AND r.id NOT IN (3,2,1)"));
+        // A success stamped at 51 can be saved after these three were read, so 50 is the start.
+        assert!(update.contains("r.received_time>=50 AND r.id NOT IN (3,2,1)"));
         assert_eq!(lines[0]["action"], "left");
         assert_eq!(lines[1]["limited"], 0);
+    }
+
+    /// The scheduler can write back a quota it read before the limit was set.
+    #[tokio::test]
+    async fn a_limit_that_the_scheduler_overwrote_is_set_again_without_a_new_report() {
+        let quota = Cell::new(49_997);
+        let hex: String = BLOCKED.2.bytes().map(|b| format!("{b:02X}")).collect();
+        let query = async |sql: String| {
+            Ok(if sql == newest_sql() {
+                assert!(sql.contains("AND h.max_jobs_per_day>1 "));
+                let rows = (1..=3).map(|id| format!("7\t2\t{id}\t3\t-185\t5{id}\n"));
+                rows.filter(|_| quota.get() > 1).collect()
+            } else if sql.contains("UPDATE host_app_version SET max_jobs_per_day=1 ") {
+                quota.set(1);
+                "1\n".to_owned()
+            } else {
+                (1..=3).map(|id| format!("{id}\t-185\t{hex}\n")).collect()
+            })
+        };
+        let limited = async || {
+            let mut lines = vec![];
+            run_with(true, &query, |line| lines.push(line))
+                .await
+                .unwrap();
+            lines.pop().unwrap()["limited"].as_u64().unwrap()
+        };
+        assert_eq!((limited().await, quota.get()), (1, 1));
+        assert_eq!(limited().await, 0, "the limit holds");
+        quota.set(49_997);
+        assert_eq!((limited().await, quota.get()), (1, 1));
     }
 
     #[tokio::test]

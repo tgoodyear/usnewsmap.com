@@ -651,6 +651,37 @@ fn the_line_a_worker_writes_about_its_failure_comes_first() {
             "",
             "start",
         ),
+        // A CPU or CUDA task finds out only when it starts the reader.
+        (
+            r#"{"outcome":"failed","program":"blocked"}"#,
+            "",
+            "program_blocked",
+        ),
+        (
+            r#"{"outcome":"failed","program":"missing","runtime_missing":true}"#,
+            "llama-server start failed",
+            "program_missing",
+        ),
+        (
+            r#"{"outcome":"unit_error","program":"missing"}"#,
+            "",
+            "program_missing",
+        ),
+        (
+            r#"{"outcome":"failed","program":"not_started"}"#,
+            "",
+            "start",
+        ),
+        (
+            r#"{"outcome":"failed","program":null}"#,
+            "",
+            "reader_failure",
+        ),
+        (
+            r#"{"outcome":"timeout","program":"missing"}"#,
+            "",
+            "timed_out",
+        ),
         (
             r#"{"outcome":"unit_error","model_pin_refused":true}"#,
             "",

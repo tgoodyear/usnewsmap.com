@@ -265,7 +265,8 @@ replaced it.
   device ends `no_gpu` at once. So does a probe that fails, for example because Windows blocked
   `llama-server` or one of its libraries. `diag.txt` then gives the exit status, or the error that
   kept the program from starting. The `USNM_QWEN_FAILURE` line has it as `program`: `blocked`,
-  `missing` or `not_started`, and null when the program ran. A probe that does not answer in time is a cold driver load, not a
+  `missing` or `not_started`, and null when the program ran. It covers the start for reading as well as the
+  GPU listing. A probe that does not answer in time is a cold driver load, not a
   missing GPU: on the RTX 2060 SUPER host the same signed listing took 242 s cold and 9.4 s warm
   under heavy disk load (#1252). The app then writes BOINC's `boinc_temporary_exit` file and
   exits without finishing, as `boinc_temporary_exit()` does. The client restarts the same task

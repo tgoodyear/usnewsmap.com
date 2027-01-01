@@ -232,17 +232,19 @@ fn worker_said(log: &str) -> Option<&'static str> {
         .next()?
         .ok()?;
     let is = |field: &str| report[field] == true;
+    // One of our programs did not run at all: the one that lists the GPUs, or the reader.
+    let program = match report["program"].as_str() {
+        Some("blocked") => Some("program_blocked"),
+        Some("missing") => Some("program_missing"),
+        Some("not_started") => Some("start"),
+        _ => None,
+    };
     Some(match report["outcome"].as_str()? {
         "timeout" => "timed_out",
-        // No GPU was found, but the program that looks for one may not have run at all.
-        "no_gpu" => match report["program"].as_str() {
-            Some("blocked") => "program_blocked",
-            Some("missing") => "program_missing",
-            Some("not_started") => "start",
-            _ => "no_usable_gpu",
-        },
+        "no_gpu" => program.unwrap_or("no_usable_gpu"),
         "failed" | "unit_error" if is("model_pin_refused") => "model_refused",
         "failed" | "unit_error" if is("out_of_memory") => "out_of_memory",
+        "failed" | "unit_error" => program.unwrap_or("reader_failure"),
         _ => "reader_failure",
     })
 }

@@ -178,16 +178,24 @@ const WINDOWS_LOADER_CODES: [u32; 7] = [
     0xC0E9_0002, // STATUS_SYSTEM_INTEGRITY_POLICY_VIOLATION
 ];
 
+/// Whether Windows ended the program before any of its own code ran. `code` is `status.code()`.
+pub(crate) fn windows_did_not_load(code: Option<i32>) -> bool {
+    code.is_some_and(|c| WINDOWS_LOADER_CODES.contains(&c.cast_unsigned()))
+}
+
 /// Why one of our own programs did not start, from the failure log in lower case: `blocked` by
 /// Windows, `missing` with one of its files, or `not_started` for any other cause. `None` when
 /// the log names no such program. The numbers count, since Windows words its messages in the
-/// computer's language.
+/// computer's language. A `llama-server` that ran and could not be restarted later in the task
+/// does not count: the computer can start it.
 pub(crate) fn program_not_started(log: &str) -> Option<&'static str> {
     // `find_llama_server` found no file to start.
     if log.contains("llama-server binary not found in slot") {
         return Some("missing");
     }
-    let line = log.lines().find(|line| line.contains(" did not start"))?;
+    let line = log
+        .lines()
+        .find(|line| line.contains(" did not start") && !line.contains(" did not restart"))?;
     let has = |signs: &[&str]| signs.iter().any(|sign| line.contains(sign));
     Some(
         // ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION (0x11c7), the same as an NTSTATUS code, and
@@ -212,8 +220,7 @@ fn probe_failure(
     status: impl std::fmt::Display,
     stderr: &str,
 ) -> String {
-    let not_started = code.is_some_and(|c| WINDOWS_LOADER_CODES.contains(&c.cast_unsigned()));
-    let ended = if not_started {
+    let ended = if windows_did_not_load(code) {
         format!("{program} did not start, {status}")
     } else {
         status.to_string()
@@ -826,6 +833,10 @@ mod tests {
             let log = format!("gpus: 0\nprobe: llama-server.exe did not start: {error}\nend");
             assert_eq!(program_not_started(&log), Some(expected), "{error}");
         }
+        // The program ran earlier in this task, so the computer can start it.
+        let log = "restart 1/2 after: llama-server did not restart: llama-server did not start: \
+                   spawning .../llama-server.exe: weg (os error 2)";
+        assert_eq!(program_not_started(log), None);
         // An access violation comes from a program that ran.
         assert_eq!(
             failure(0xC000_0005, "exit code: 0xc0000005", ""),
