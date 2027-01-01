@@ -189,7 +189,7 @@ def covered_files(spool, campaigns, recorded_paths=()):
     for root, table in campaigns:
         require(table is not None, f"{root}: no published table was given, so no coverage record can be read")
         try:
-            files, _, _, shared[str(root)] = counted.read_coverage(table, root, spool, recorded_paths)
+            files, _, _, shared[str(root)], _ = counted.read_coverage(table, root, spool, recorded_paths)
         except counted.NoRecord as missing:
             raise Refused(f"{root}: {missing}") from missing
         covered.update(files)

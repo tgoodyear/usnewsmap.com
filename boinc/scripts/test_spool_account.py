@@ -87,6 +87,8 @@ class SpoolAccount(unittest.TestCase):
                       "listed_at_unix": 1796083200, "qwen_root": str(root), "spools": [str(self.spool)],
                       "tables": {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                                  for path in sorted(table.parent.glob("*.parquet"))},
+                      "staged_sha256": hashlib.sha256("\n".join(sorted(
+                          f"usnm_qwen_{path.name}" for path in (root / "units").iterdir())).encode()).hexdigest(),
                       "counts": {}, "units": units, "shared_pages": []}
             record.update(changes)
             table.with_name("qwen-coverage.json").write_text(json.dumps(record))
@@ -142,7 +144,8 @@ class SpoolAccount(unittest.TestCase):
             "record": str(self.roots["first"][1].with_name("qwen-coverage.json")),
             "listed_at": "2026-12-01T00:00:00Z", "covered": 6,
             "not_listed": {"count": 0, "sample": []}, "changed_since": {"count": 0, "sample": []},
-            "unit_not_accounted": {"count": 0, "sample": []}, "shared_pages": {"count": 0, "sample": []}})
+            "unit_not_accounted": {"count": 0, "sample": []}, "staged_as_recorded": True,
+            "shared_pages": {"count": 0, "sample": []}})
         self.assertEqual(report["unstaged"]["count"], 0)
         self.assertEqual(report["quiet_days"], 40.0)
         self.assertEqual(report["blockers"], [])
@@ -377,6 +380,8 @@ class SpoolAccount(unittest.TestCase):
         bad_file = {**good, "units": [{**good["units"][0], "files": [{"name": "x", "bytes": "1", "mtime_ns": 1}]}]}
         for text in ("{", "[]", json.dumps({**good, "schema": 1}), json.dumps({**good, "schema": 3}),
                      json.dumps({key: value for key, value in good.items() if key != "shared_pages"}),
+                     json.dumps({key: value for key, value in good.items() if key != "staged_sha256"}),
+                     json.dumps({**good, "staged_sha256": None}),
                      *(json.dumps({**good, "shared_pages": [{**page, **wrong}]})
                        for wrong in ({"doc_id": 7}, {"staged": "2"}, {"results": "x"}, {"results": [7]})),
                      json.dumps({**good, "shared_pages": [{"doc_id": "a"}]}), json.dumps(no_tables),
@@ -391,6 +396,23 @@ class SpoolAccount(unittest.TestCase):
             self.assertIn(f"{root}: {record} ", report["blockers"][0], text)
             self.assertIn("can't be read as a coverage record", report["blockers"][0], text)
             self.assertEqual(self.coverage(report, "first")["record"], None, text)
+
+    def test_a_unit_staged_or_removed_after_the_collect_is_a_blocker(self):
+        # It has no file here, so every file is still covered, but it may read a page of this spool.
+        self.quiet_spool()
+        root, _ = self.roots["first"]
+        unit = root / "units" / job_id(7)
+        unit.mkdir()
+        (unit / "qwen.json").write_text(json.dumps({"v": 4, "id": job_id(7), "doc_id": "page-1"}))
+        for change in (lambda: None, lambda: (self.cover("first"), (unit / "qwen.json").unlink(), unit.rmdir())):
+            change()
+            _, report = self.run_tool()
+            coverage = self.coverage(report, "first")
+            self.assertEqual((coverage["covered"], coverage["staged_as_recorded"]), (6, False))
+            self.assertEqual(len(report["blockers"]), 1)
+            self.assertIn("collect this campaign again", report["blockers"][0])
+        self.cover("first")
+        self.assertEqual(self.run_tool()[1]["blockers"], [])
 
     def test_a_unit_cannot_cover_the_files_of_another(self):
         # One unit's files listed under another, with the sizes and times they have: no entry
@@ -441,7 +463,7 @@ class SpoolAccount(unittest.TestCase):
         self.assertIn(f'pub const FILE: &str = "{tool.COVERAGE_FILE}";', module)
         self.assertIn(f"pub const SCHEMA: u32 = {tool.COVERAGE_SCHEMA};", module)
         for field in ("schema", "qwen_root", "spools", "tables", "units", "listed_at", "workunit", "spool",
-                      "accounted", "files", "name", "bytes", "mtime_ns", "shared_pages", "doc_id", "staged",
+                      "accounted", "files", "name", "bytes", "mtime_ns", "shared_pages", "staged_sha256", "doc_id", "staged",
                       "results"):
             self.assertRegex(module, rf"pub {field}: ", field)
         collect = (REPO / "crates/usnm-boinc/src/quality/collect.rs").read_text()

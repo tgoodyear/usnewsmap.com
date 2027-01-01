@@ -25,7 +25,7 @@ use super::exclusions::Exclusions;
 
 /// The record's name beside the tables it describes.
 pub const FILE: &str = "qwen-coverage.json";
-/// 2 added `shared_pages`.
+/// 2 added `shared_pages` and `staged_sha256`.
 pub const SCHEMA: u32 = 2;
 /// What the assimilator leaves, after the workunit's name, for a unit BOINC gave up.
 const GAVE_UP: [&str; 2] = ["_error", "_no_output_files"];
@@ -108,6 +108,10 @@ pub struct Record {
     pub spools: Vec<String>,
     /// SHA-256 of each table published with this record.
     pub tables: BTreeMap<String, String>,
+    /// SHA-256 of the workunit names of every unit staged under the root, sorted and joined by
+    /// newlines. A job's name is made from all it says, its pages included, so with the same
+    /// digest `shared_pages` is of the units staged now.
+    pub staged_sha256: String,
     pub counts: Counts,
     pub units: Vec<Unit>,
     /// By doc id.
@@ -121,6 +125,7 @@ pub struct Listing {
     qwen_root: String,
     spools: Vec<String>,
     staged: usize,
+    staged_workunits: BTreeSet<String>,
     /// Each unit with the doc ids of its pages.
     units: Vec<(Unit, Vec<String>)>,
     /// How many staged units read each page, those without a file in a spool this run lists
@@ -203,6 +208,7 @@ fn list_units<'a>(
     let staged = unit_dirs.len();
     let mut units = Vec::new();
     let mut readers = BTreeMap::new();
+    let mut staged_workunits = BTreeSet::new();
     for unit in unit_dirs {
         let job: qwen::Job = serde_json::from_slice(&crate::read(
             &unit.join(crate::qwen::JOB_FILE),
@@ -218,6 +224,7 @@ fn list_units<'a>(
         for doc in docs.iter().collect::<BTreeSet<_>>() {
             *readers.entry(doc.clone()).or_insert(0) += 1;
         }
+        staged_workunits.insert(job.workunit());
         let Some(at) = spool_for(&job) else {
             continue;
         };
@@ -263,6 +270,7 @@ fn list_units<'a>(
         qwen_root: resolved(root),
         spools: spools.iter().map(|s| resolved(s)).collect(),
         staged,
+        staged_workunits,
         units,
         readers,
         joined: BTreeSet::new(),
@@ -333,6 +341,13 @@ impl Listing {
             qwen_root: self.qwen_root,
             spools: self.spools,
             tables,
+            staged_sha256: usnm_ocr_contract::boinc::sha256(
+                self.staged_workunits
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .as_bytes(),
+            ),
             counts,
             units,
             shared_pages: results
@@ -616,6 +631,9 @@ mod tests {
         run(&opts).await.unwrap();
         let record = published(&opts);
         assert_eq!(record.units.len(), 1);
+        let mut staged = [first.workunit(), other.workunit()];
+        staged.sort();
+        assert_eq!(record.staged_sha256, sha256(staged.join("\n").as_bytes()));
         assert_eq!(
             record.shared_pages,
             [SharedPage {

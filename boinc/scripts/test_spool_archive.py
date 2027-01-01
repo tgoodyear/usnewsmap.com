@@ -86,6 +86,8 @@ class SpoolArchive(unittest.TestCase):
                       "listed_at_unix": 1796083200, "qwen_root": str(root), "spools": [str(self.spool)],
                       "tables": {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                                  for path in sorted(table.parent.glob("*.parquet"))},
+                      "staged_sha256": hashlib.sha256("\n".join(sorted(
+                          f"usnm_qwen_{path.name}" for path in (root / "units").iterdir())).encode()).hexdigest(),
                       "counts": {}, "units": units, "shared_pages": shared.get(name, [])}
             table.with_name("qwen-coverage.json").write_text(json.dumps(record))
 
@@ -189,6 +191,20 @@ class SpoolArchive(unittest.TestCase):
         self.assertEqual(code, 0, report)
         self.assertEqual(self.tree(self.target / "files"), before)
         self.assertEqual(self.listed(), {str(self.roots["first"][0]): pages, str(self.roots["second"][0]): []})
+
+    def test_a_unit_staged_after_the_collect_keeps_the_spool(self):
+        self.quiet_spool()
+        unit = self.roots["first"][0] / "units" / job_id(7)
+        unit.mkdir()
+        (unit / "qwen.json").write_text(json.dumps({"v": 4, "id": job_id(7), "doc_id": "page-1"}))
+        before = self.tree(self.spool)
+        code, report = self.archive("--expect-files", "10", "--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("collect this campaign again", report["blockers"][0])
+        self.assertEqual(self.tree(self.spool), before)
+        self.assertFalse((self.target / tool.INTENT).exists())
+        self.cover("first")
+        self.assertEqual(self.archive("--expect-files", "10", "--apply")[0], 0)
 
     def test_the_list_of_shared_pages_is_there_before_the_first_removal(self):
         pages = self.shared_spool()
