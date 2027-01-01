@@ -301,8 +301,9 @@ class HeldArchive(unittest.TestCase):
         clock = self.root / "clock"
         clock.write_text(f"{start}\n")
         (self.root / "bin/sleep").write_text(
-            f'#!/bin/sh\nread -r now < "{clock}"\necho $((now + $1)) > "{clock}.$$"\n'
-            f'mv "{clock}.$$" "{clock}"\n')
+            # The run's own wait and a fake's can sleep at once: without the lock one's seconds are lost.
+            f'#!/bin/sh\nexec 9> "{clock}.lock"\nflock 9\nread -r now < "{clock}"\n'
+            f'echo $((now + $1)) > "{clock}.$$"\nmv "{clock}.$$" "{clock}"\n')
         (self.root / "bin/sleep").chmod(0o755)
         # Unset, SECONDS becomes a plain variable. The trap reads the clock before every command, in
         # functions and subshells too, so a fake that sleeps in a $(...) moves the run's clock.
