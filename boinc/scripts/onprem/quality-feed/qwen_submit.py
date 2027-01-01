@@ -838,16 +838,20 @@ echo json_encode($verified);
 def verify(a):
     """--phase verify: the whole root's check after a publication, with no step lock held. It
     audits every submitted unit, and with --sample checks that each page of the chunk has its
-    outcome. Units still unsent are the next publication's: another preparation may be staging."""
+    outcome. Units still unsent are the next publication's: another preparation may be staging.
+    It prints how many there are, because a publication that is still running may send them after
+    this has listed the submitted ones: the shipper then verifies the root once more."""
     root = a.share / "qwen" / a.campaign
     if not root.is_dir():
         raise RuntimeError(f"Root {a.campaign} does not exist; nothing to verify")
     _, batch = route(a.prompt_version, root_crop_res(root))
     verified, _ = read_receipt(root)  # before the units are listed, as in staged_units
+    # Counted before the submitted ones are listed, so a unit sent in between is counted here.
+    unsent = unsubmitted_units(root)
     found = submitted_jobs(root)
     check_units(a, root, found, verified)
-    print(json.dumps({"campaign": a.campaign, "phase": "verified", **audit(root, a.project, batch, found)},
-                     sort_keys=True))
+    print(json.dumps({"campaign": a.campaign, "phase": "verified", "unsent_units": unsent,
+                      **audit(root, a.project, batch, found)}, sort_keys=True))
     if a.sample:
         assert_processed(root, a.sample, found)
 

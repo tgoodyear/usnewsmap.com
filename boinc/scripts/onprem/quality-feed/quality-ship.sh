@@ -24,8 +24,9 @@
 #     [--qwen-submit-binary usnm-boinc] (native only: submit every request version with this
 #     binary, the image's own once it is from #1437 on. Without it, qwen_submit.py submits
 #     versions 3 and 4 with its stage binary, #1449)
-#     [--qwen-stage-binary PATH] (native only: qwen_submit.py's --stage-binary for every call, the
-#     binary that stages and checksums the models (--models-only). Without it, qwen_submit.py's
+#     [--qwen-stage-binary PATH] (native only: qwen_submit.py's --stage-binary for every call that
+#     admits pages (preflight, prepare and publish, not verify), the binary that stages and
+#     checksums the models (--models-only). Without it, qwen_submit.py's
 #     sibling usnm-boinc-stage. A Xiaomi-OCR-0 campaign needs one whose weights.lock lists the
 #     Xiaomi files: the image's usnm-boinc from #1776 on)
 #     [--qwen-crop-rule fixed-600|block-share-60] (native only: qwen stage's crop width rule,
@@ -51,17 +52,18 @@
 #     fresh-pair capacity plus the whole READY reservation before transfer (exit 75 defers),
 #     above --min-free-gb or 50 GiB, whichever is more, on the share and on the container host's
 #     thin pool. Only this host can read the pool, so each native qwen_submit.py call that admits
-#     pages gets its free bytes as --pool-free-bytes. Install order: first the server host's forced-command gate (it
-#     must allow --pool-free-bytes on qwen_submit.py, with values of more than 9 digits), then
-#     qwen_submit.py, then this script. An older gate or an older qwen_submit.py refuses each
-#     of these calls, and the chunks stay READY.
+#     pages gets its free bytes as --pool-free-bytes.
 #     Each native publish is followed by qwen_submit.py --phase verify, outside the step lock: the
-#     audit of what was submitted. The same install order: the gate must allow --phase verify
-#     first, then qwen_submit.py, then this script. That qwen_submit.py no longer audits in its
-#     publish, so stop whatever starts this script (a timer or the Temporal worker), and let a run
-#     that is going end, before installing it, and start it again when this script is installed
-#     too. An older gate or an older qwen_submit.py refuses --phase verify, and the chunks stay
-#     READY.
+#     audit of what was submitted. A file in the outbox, .qwen-verify-<campaign>.<root>.<request
+#     version>, says that a root still needs one. It is made before each publish, and a run starts
+#     with the verify of each such root, before any admission.
+#     Install order: first the server host's forced-command gate (it must allow --phase verify and
+#     --pool-free-bytes on qwen_submit.py, with values of more than 9 digits). Then stop whatever
+#     starts this script (a timer or the Temporal worker), let a run that is going end, install
+#     qwen_submit.py and this script, and start it again. Go back the same way, with both files
+#     together: that qwen_submit.py no longer audits in its publish, so an older shipper would
+#     remove chunks that nothing has verified. An older gate or an older qwen_submit.py refuses
+#     these calls, and the chunks stay READY.
 #  2. Copies the chunk into the BOINC server container's <share>/quality/<campaign>/incoming/<chunk>/ (tar over ssh).
 #  3. Runs quality_receive.py there: every file against SHA256SUMS, every page's scan present
 #     (so quality-stage never falls back to tile.loc.gov), then files the scans and texts.
@@ -358,21 +360,59 @@ receive_ahead_done() {
     AHEAD=""
   fi
 }
-trap 'receive_ahead_done; rm -f "$AHEAD_OUT" "$AHEAD_OUT.err"' EXIT
-
-# A held-page publication has no READY chunk to bring its verify back, so this file does. It is
-# made before the publication and removed after the verify. One that is still here is from a run
-# that stopped between the two: its verify goes first, as it needs no room and no step window.
-HELD_VERIFY="$OUTBOX/.qwen-verify-$CAMPAIGN.$QWEN_ROOT"
-verify_held() {
-  local rc=0
-  verify_on_server --campaign "$QWEN_ROOT" --prompt-version "$PROMPT" || rc=$?
-  [ "$rc" -eq 0 ] || { log "held pages: verification failed ($rc); the next run repeats it"; exit "$rc"; }
-  rm -f "$HELD_VERIFY"
+# A root whose owed verify failed (below) fails the run, also when the rest went well or deferred.
+OWED_RC=0 OWED_FAILED=" "
+finish() {
+  local rc=$?
+  receive_ahead_done
+  rm -f "$AHEAD_OUT" "$AHEAD_OUT.err"
+  [ "$OWED_RC" -eq 0 ] || { [ "$rc" -ne 0 ] && [ "$rc" -ne 75 ]; } || exit "$OWED_RC"
 }
-if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ] && [ -e "$HELD_VERIFY" ]; then
-  log "held pages: an earlier publication has no verification yet; verifying"
-  verify_held
+trap finish EXIT
+
+# Every publication owes its root a verify. A file says so from before the publication until a
+# verify finds the root in order with nothing unsent. While a unit is unsent the file stays: an
+# earlier run's publication may still be running on the server, or waiting there for the step lock,
+# and may send that unit after the verify listed the units.
+# What remains: that publication, still waiting once the file is gone, could send units that a
+# later run staged and then deferred. The root's next verify audits them.
+OWED_PREFIX="$OUTBOX/.qwen-verify-$CAMPAIGN."
+owe_verify() {
+  OWED="$OWED_PREFIX$1.$2" OWED_NEW=true
+  [ ! -e "$OWED" ] || OWED_NEW=false
+  : > "$OWED"
+}
+# A publication that deferred submitted nothing, so it owes nothing. An older file stays.
+owe_nothing_new() { [ "$OWED_NEW" = false ] || rm -f "$OWED"; }
+# verify_root ROOT VERSION [--sample PATH]
+verify_root() {
+  local out rc=0
+  out=$(verify_on_server --campaign "$1" --prompt-version "$2" "${@:3}") || rc=$?
+  [ -z "$out" ] || echo "$out"
+  [ "$rc" -eq 0 ] || return "$rc"
+  if [[ $out =~ \"unsent_units\":\ 0[,}] ]]; then
+    rm -f "$OWED_PREFIX$1.$2"
+  else
+    log "$1: verified, but not every unit is known to be sent; the next run verifies it again"
+  fi
+}
+# The verifies that earlier runs owe go first, as they need no room and no step window. One that
+# fails keeps its root's chunks and held pages back. The chunks of other roots still go.
+if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ]; then
+  for owed in "$OWED_PREFIX"*; do
+    [[ ${owed#"$OWED_PREFIX"} =~ ^([a-z0-9][a-z0-9-]{0,40})\.([1-5])$ ]] || continue
+    root=${BASH_REMATCH[1]} version=${BASH_REMATCH[2]}
+    log "$root: an earlier publication has no verification yet; verifying"
+    if verify_root "$root" "$version"; then
+      :
+    else
+      rc=$?
+      log "$root: verification failed ($rc); nothing ships to it, and the next run repeats it"
+      OWED_FAILED+="$root "
+      # 75 would say that the run only deferred.
+      [ "$OWED_RC" -ne 0 ] || OWED_RC=$((rc == 75 ? 1 : rc))
+    fi
+  done
 fi
 
 shipped=0 last=""
@@ -397,6 +437,10 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
         log "$chunk: languages '$route' have no root at this request version; READY retained"
         continue
       fi
+    fi
+    if [[ $OWED_FAILED == *" $target "* ]]; then
+      log "$chunk: $target has a verification that failed; READY retained"
+      continue
     fi
   fi
   # English is allowed only where the chunk goes at version 5; a Yiddish reroute never takes it.
@@ -477,6 +521,7 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
     ready_to_publish "$pages" "$chunk" ||
       { log "$chunk: native publication deferred; READY retained; no acknowledgement"; exit 75; }
     log "$chunk: native submission waiting for normal project mutex"
+    owe_verify "$target" "$version"
     if in_ct flock -w "$LOCK_WAIT" -E 75 /run/usnm-boinc-step.lock sh -c \
       'echo "quality-ship: native project mutex acquired" >&2; exec "$@"' sh \
       podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py \
@@ -488,12 +533,13 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
       :
     else
       rc=$?
-      [ "$rc" -ne 75 ] || log "$chunk: native publication deferred; READY retained; no acknowledgement"
+      [ "$rc" -ne 75 ] || { owe_nothing_new; log "$chunk: native publication deferred; READY retained; no acknowledgement"; }
       exit "$rc"
     fi
-    # A failure here keeps the chunk READY: the next run finds nothing unsent and verifies again.
+    # A failure here keeps the chunk READY. The next run verifies the root first, then the chunk
+    # takes its usual way: nothing is unsent, and this check of its pages runs again.
     log "$chunk: native verification, outside the step lock"
-    if verify_on_server --campaign "$target" --prompt-version "$version" --sample "$sample"; then
+    if verify_root "$target" "$version" --sample "$sample"; then
       :
     else
       rc=$?
@@ -534,7 +580,8 @@ in_window() {
   local now; now=$(date +%M:%S)
   [ "$((10#${now%:*}))" -lt "$STEP_WINDOW" ]
 }
-if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ] && [ -n "$QWEN_BUNDLE" ] && [ "$shipped" -eq 0 ] && in_window &&
+if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ] && [ -n "$QWEN_BUNDLE" ] && [ "$shipped" -eq 0 ] &&
+  [[ $OWED_FAILED != *" $QWEN_ROOT "* ]] && in_window &&
   in_ct sh -c 'for d in "$1"/units/*/; do [ -e "$d/qwen.json" ] && [ ! -e "$d/submitted" ] && exit 0; done
     ls "$1"/pages/*/held >/dev/null 2>&1' sh "/srv/usnm-boinc/project/qwen/$QWEN_ROOT"; then
   held_args=(--campaign "$QWEN_ROOT" --engine-plan "$QWEN_PLAN" --models "$QWEN_MODELS"
@@ -552,17 +599,22 @@ if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ] && [ -n "$QWEN_BUNDLE" ] && [ "
     exit "$rc"
   fi
   ready_to_publish 1 "held pages" || { log "held pages: publication deferred"; exit 75; }
-  : > "$HELD_VERIFY"
+  owe_verify "$QWEN_ROOT" "$PROMPT"
   if in_ct flock -w "$LOCK_WAIT" -E 75 /run/usnm-boinc-step.lock \
     podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py \
     "${held_args[@]}" --pool-free-bytes "$POOL_FREE" --phase publish; then
     :
   else
     rc=$?
-    # Deferred: nothing was submitted, so there is nothing to verify.
-    [ "$rc" -ne 75 ] || { rm -f "$HELD_VERIFY"; log "held pages: publication deferred"; }
+    [ "$rc" -ne 75 ] || { owe_nothing_new; log "held pages: publication deferred"; }
     exit "$rc"
   fi
   log "held pages: verification, outside the step lock"
-  verify_held
+  if verify_root "$QWEN_ROOT" "$PROMPT"; then
+    :
+  else
+    rc=$?
+    log "held pages: verification failed ($rc); the next run repeats it"
+    exit "$rc"
+  fi
 fi

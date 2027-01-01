@@ -582,15 +582,16 @@ class PublishReadsTest(unittest.TestCase):
         self.assertEqual((result["verified_new"], result["verified_total"]), (3, 5))
         self.assertEqual(qwen_submit.audit(self.root, self.root, 8), {"verified_new": 0, "verified_total": 5})
 
-    def run_phase(self, phase, *extra):
+    def run_phase(self, phase, *extra, unmarked=()):
         """main() in `phase` on the fixture's root, with a BOINC that has every submitted unit: what
-        it printed, the units it submitted and the units it sent to the database check."""
+        it printed, the units it submitted and the units it sent to the database check. The submit
+        ends well but leaves the `unmarked` units without their marker."""
         submitted, asked = [], []
 
         def submit(cmd, **kw):
             self.assertEqual(cmd[1:3], ["qwen", "submit"])
             for path in sorted((self.root / "units").glob("*/qwen.json")):
-                if not (path.parent / "submitted").exists():
+                if not (path.parent / "submitted").exists() and path.parent.name not in unmarked:
                     (path.parent / "submitted").write_text("")
                     submitted.append(path.parent.name)
 
@@ -636,8 +637,8 @@ class PublishReadsTest(unittest.TestCase):
         self.assertEqual((submitted, asked), ([], ["bundle-00004-d", "bundle-00005-e"]))
         units = sorted((self.root / "units").glob("*/qwen.json"))
         self.assertEqual(reads[:5], units)  # the rest is the database check's stand-in
-        self.assertEqual(out, [{"campaign": "camp", "phase": "verified", "verified_new": 2, "verified_total": 5,
-                                "workunit_ids": [7, 7]}])
+        self.assertEqual(out, [{"campaign": "camp", "phase": "verified", "unsent_units": 0, "verified_new": 2,
+                                "verified_total": 5, "workunit_ids": [7, 7]}])
         rows = json.loads(receipt.read_text())
         self.assertEqual(rows["c" * 64]["audited_at"], 1.0)
         self.assertEqual(rows["d" * 64]["workunit_id"], 7)
@@ -649,7 +650,7 @@ class PublishReadsTest(unittest.TestCase):
         with mock.patch.object(qwen_submit, "admission", side_effect=AssertionError("admitted")):
             out, submitted, asked = self.run_phase("verify")
         self.assertEqual((submitted, asked), ([], ["bundle-00003-c"]))
-        self.assertEqual(out[0]["verified_total"], 3)
+        self.assertEqual((out[0]["verified_total"], out[0]["unsent_units"]), (3, 2))
         after = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
         self.assertEqual({p.name for p in after if files.get(p) != after[p]}, {"audit.json", ".audit.lock"})
         self.assertEqual(files.keys() - after.keys(), set())
@@ -704,6 +705,99 @@ class PublishReadsTest(unittest.TestCase):
                 self.run_phase("verify", *extra)
             self.assertEqual(stop.exception.code, 2)
             self.assertIn("--phase verify", err.getvalue())
+
+    def test_a_publication_that_leaves_a_unit_without_its_marker_fails(self):
+        self.fixture()
+        self.receipt("bundle-00003-c")
+        with self.assertRaisesRegex(RuntimeError, "submission incomplete: 0 uncertain, 1 without receipts"):
+            self.run_phase(*self.PUBLISH, unmarked=["bundle-00005-e"])
+        self.assertTrue((self.root / "units/bundle-00004-d/submitted").exists())
+
+    def test_verify_audits_the_batch_of_the_roots_version_and_resolution(self):
+        for version, crop_res, batch in (("3", None, 8), ("3", "half", 8), ("3", "full", 9), ("5", None, 108)):
+            with self.subTest(version=version, crop_res=crop_res), \
+                    mock.patch.object(qwen_submit, "audit", return_value={}) as audit:
+                shutil.rmtree(self.root, ignore_errors=True)
+                self.put("units", "bundle-00001-a", "a" * 64, version=int(version), submitted=True)
+                if crop_res:
+                    (self.root / "crop-res").write_text(crop_res + "\n")
+                self.run_phase("verify", "--prompt-version", version)
+                self.assertEqual(audit.call_args.args[2], batch)
+
+    @contextlib.contextmanager
+    def after_the_first_of(self, names, event):
+        """Runs `event` once, as another process would, right after the first call of any of the
+        functions `names`."""
+        left = [event]
+
+        def then(real):
+            def call(*args, **kw):
+                result = real(*args, **kw)
+                if left:
+                    left.pop()()
+                return result
+            return call
+
+        with contextlib.ExitStack() as stack:
+            for name in names:
+                stack.enter_context(mock.patch.object(qwen_submit, name, then(getattr(qwen_submit, name))))
+            yield
+        self.assertEqual(left, [])
+
+    def test_a_unit_sent_and_audited_while_a_verify_starts_is_not_a_missing_one(self):
+        self.fixture()
+        unit = self.root / "units/bundle-00004-d"
+
+        def sent_and_audited():
+            (unit / "submitted").touch()
+            raw = (unit / "qwen.json").read_bytes()
+            qwen_submit.add_receipts(self.root, {"d" * 64: {
+                "job_sha256": hashlib.sha256(raw).hexdigest(), "workunit_id": 7, "audited_at": 1.0}})
+
+        # The receipt must be read before the units are listed.
+        with self.after_the_first_of(["read_receipt", "submitted_jobs"], sent_and_audited):
+            out, _, _ = self.run_phase("verify")
+        self.assertEqual(out[0]["verified_total"], 4)
+
+    def test_a_unit_staged_sent_and_audited_while_a_preparation_starts_is_not_a_missing_one(self):
+        self.fixture()
+
+        def staged_sent_and_audited():
+            self.put("units", "bundle-00006-g", "8" * 64, submitted=True)
+            self.receipt("bundle-00006-g")
+
+        for phase in ("all", "prepare"):
+            with self.subTest(phase=phase):
+                shutil.rmtree(self.root)
+                self.fixture()
+                self.a.phase = phase
+                with self.after_the_first_of(["read_receipt", "jobs_once"], staged_sent_and_audited):
+                    pending, _, _ = qwen_submit.staged_units(self.a, self.root)
+                self.assertEqual([p.name for p in pending], ["bundle-00004-d", "bundle-00005-e"])
+
+    def test_a_unit_sent_while_a_verify_runs_is_audited_or_counted_as_unsent(self):
+        self.fixture()
+        shutil.rmtree(self.root / "units/bundle-00005-e")
+        with self.after_the_first_of(["unsubmitted_units", "submitted_jobs"],
+                                     (self.root / "units/bundle-00004-d/submitted").touch):
+            out, _, asked = self.run_phase("verify")
+        self.assertTrue(out[0]["unsent_units"] or "bundle-00004-d" in asked, out)
+        self.assertEqual(self.run_phase("verify")[0][0]["unsent_units"], 0)
+
+    def test_the_receipt_is_replaced_whole(self):
+        self.fixture()
+        receipt = self.root / "audit.json"
+        before = receipt.read_bytes()
+        row = {"job_sha256": "9", "workunit_id": 9}
+        # A write that fails part of the way leaves the receipt as it was.
+        with self.assertRaises(TypeError):
+            qwen_submit.add_receipts(self.root, {"9" * 64: {**row, "audited_at": object()}})
+        self.assertEqual(receipt.read_bytes(), before)
+        # A reader that has the old file open still reads all of it.
+        with receipt.open("rb") as reader:
+            qwen_submit.add_receipts(self.root, {"9" * 64: row})
+            self.assertEqual(reader.read(), before)
+        self.assertEqual(len(json.loads(receipt.read_text())), 3)
 
     def test_two_audits_at_once_keep_each_others_receipts(self):
         self.fixture()
