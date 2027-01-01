@@ -2,7 +2,7 @@
 
 **Status:** measured on cut-out text blocks only, not yet on whole pages, not shipped · **Date:** January 2027 · **Measured on:** 7,200 English text blocks, one block per page, from 1,006 newspaper titles, read with Tesseract · **Code:** kept outside the repository, checksums [below](#where-the-numbers-come-from) · **Issues:** none
 
-**Read this first.** Every figure here comes from single text blocks that were cut out before Tesseract saw them. Volunteers' computers and our own read whole pages, where Tesseract has to find the columns itself. We have not yet tested whether any of these results hold there.
+**Read this first.** Every accuracy figure here comes from single text blocks that were cut out before Tesseract saw them. Only the timings near the end come from full pages. Volunteers' computers and our own read whole pages, where Tesseract has to find the columns itself. We have not yet tested whether any of these results hold there.
 
 ## The question
 
