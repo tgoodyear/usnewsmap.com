@@ -662,6 +662,29 @@ sed -i.bak 1d {minutes}
                 self.assertIn("--qwen-max-ready: a positive integer", result.stderr)
                 self.assertFalse((self.root / "calls.jsonl").exists())
 
+    def test_the_unresolved_limit_and_the_floor_reach_every_admission(self):
+        # The server's floor never goes under its own default of 50, whatever this shipper's is.
+        for extra, unresolved, floor in (
+                ([], "2000", "50"), (["--min-free-gb", "0"], "2000", "50"),
+                (["--max-unresolved", "10000", "--qwen-max-ready", "10000", "--min-free-gb", "80"], "10000", "80")):
+            with self.subTest(extra=extra):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                result = self.run_ship(extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = self.native_calls()
+                self.assertEqual(len(calls), 3)
+                for call in calls:
+                    self.assertEqual(call[call.index("--max-unresolved") + 1], unresolved)
+                    self.assertEqual(call[call.index("--min-free-gb") + 1], floor)
+
+    def test_the_unresolved_limit_is_checked_before_anything_runs(self):
+        for value in ("0", "-1", "1.5", "oops", "", "10001", "100000", None):
+            with self.subTest(value=value):
+                result = self.run_ship(["--max-unresolved"] + ([value] if value is not None else []))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--max-unresolved: 1 to 10000", result.stderr)
+                self.assertFalse((self.root / "calls.jsonl").exists())
+
     def test_bulk_mount_floor_blocks_even_when_project_root_has_space(self):
         self.env["SHIP_TEST_BULK_FREE"] = "39"
         result = self.run_ship(["--min-free-gb", "50"])

@@ -92,7 +92,11 @@ class DaemonConfig(unittest.TestCase):
                          ["usnm_gold_native", "usnm_ocr_native"])
         # 30 October: 1788-1798 unsent replicas exceeded the former 666-slot Qwen share.
         qwen_ready_results = 1800
-        self.assertGreaterEqual(budgets["usnm_qwen"], 4 * qwen_ready_results)
+        # The feeder must read past the deepest queue a subset feed may ask for.
+        shipment = (root.parent / "scripts/onprem/quality-feed/qwen_shipment.py").read_text()
+        unresolved = int(re.search(r"^UNRESOLVED_CEILING = (\d+)$", shipment, re.M)[1])
+        self.assertRegex(shipment, r"(?m)^READY_CEILING = 2 \* UNRESOLVED_CEILING$")
+        self.assertGreaterEqual(budgets["usnm_qwen"], 4 * 2 * unresolved)
 
         # Pinned feeder.cpp weighted_interleave(): purge_stale rotation alone cannot expose
         # a backlog larger than the app's static cache share to an eligible host request.

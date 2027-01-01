@@ -12,6 +12,8 @@
 #     [--bundle-size 500] [--max-unsent 300] [--max-chunks 1] [--min-free-gb 40] [--what-if]
 #     [--qwen-engine-plan /project/.../plan.json --qwen-models /project/.../models]
 #     [--qwen-max-ready 1000] (fresh native original replicas, not retry replicas)
+#     [--max-unresolved 2000] (native units without a result yet, running ones included, at most
+#     10000. Each is two replicas, so a --qwen-max-ready above 4000 needs more than the default)
 #     [--qwen-subsets] (explicit frozen subset transactions; existing Temporal owner only)
 #     [--step-window-minutes 15] (native publication only; 0, the default, is no window)
 #     [--prompt-version 1] [--qwen-root NAME] (native only: the campaign root and the request
@@ -46,7 +48,8 @@
 #  1. Stops while usnm_quality has more than --max-unsent results ready to send (the public
 #     server_status.php?xml=1), or while the BOINC server container's
 #     project tree has less than --min-free-gb free. Native Qwen instead preflights strict
-#     fresh-pair capacity plus the whole READY reservation before transfer (exit 75 defers).
+#     fresh-pair capacity plus the whole READY reservation before transfer (exit 75 defers),
+#     above --min-free-gb or 50 GiB, whichever is more.
 #  2. Copies the chunk into the BOINC server container's <share>/quality/<campaign>/incoming/<chunk>/ (tar over ssh).
 #  3. Runs quality_receive.py there: every file against SHA256SUMS, every page's scan present
 #     (so quality-stage never falls back to tile.loc.gov), then files the scans and texts.
@@ -83,7 +86,7 @@ CAMPAIGN="" ENGINE="" OUTBOX=/var/lib/usnm-quality-feed/outbox SERVER=${SERVER_H
 READERS=loc-hist,as,ours-ndlocr,ours-paddle,ours-surya,ours-tesseract
 BUNDLE=500 MAX_UNSENT=300 MAX_CHUNKS=1 MIN_FREE=40 WHAT_IF=false
 SHARE=/srv/usnm-boinc/project STEP=/usr/local/sbin/usnm-boinc-step
-QWEN_PLAN="" QWEN_MODELS="" QWEN_MAX_READY=1000 STEP_WINDOW=0
+QWEN_PLAN="" QWEN_MODELS="" QWEN_MAX_READY=1000 MAX_UNRESOLVED=2000 STEP_WINDOW=0
 PROMPT=1 QWEN_ROOT="" YIDDISH_ROOT="" YIDDISH_PROMPT=4 SUBMIT_BINARY="" STAGE_BINARY="" CROP_RULE="" CROP_RES="" REREAD="" QWEN_BUNDLE="" PAGE_RECORDS=""
 ENGLISH=()
 STATUS_URL="https://boinc.usnewsmap.com/server_status.php?xml=1"
@@ -106,6 +109,9 @@ while [ $# -gt 0 ]; do
     --qwen-max-ready)
       [ $# -ge 2 ] || die "--qwen-max-ready: a positive integer"
       QWEN_MAX_READY=$2; shift 2 ;;
+    --max-unresolved)
+      [ $# -ge 2 ] || die "--max-unresolved: 1 to 10000"
+      MAX_UNRESOLVED=$2; shift 2 ;;
     --prompt-version) PROMPT=${2:-}; shift 2 ;;
     --qwen-root) QWEN_ROOT=${2:-}; shift 2 ;;
     --qwen-yiddish-root) YIDDISH_ROOT=${2:-}; shift 2 ;;
@@ -131,6 +137,7 @@ done
   die "--bundle-size, --max-unsent, --max-chunks, --min-free-gb and --server-ct: numbers"
 [[ $SERVER =~ ^[a-z0-9][a-z0-9.-]*$ ]] || die "--server-host: a host name"
 [[ $QWEN_MAX_READY =~ ^[1-9][0-9]*$ ]] || die "--qwen-max-ready: a positive integer"
+[[ $MAX_UNRESOLVED =~ ^[1-9][0-9]{0,4}$ && $MAX_UNRESOLVED -le 10000 ]] || die "--max-unresolved: 1 to 10000"
 [[ $STEP_WINDOW =~ ^[0-9]{1,2}$ && $((10#$STEP_WINDOW)) -lt 60 ]] || die "--step-window-minutes: 0 to 59"
 STEP_WINDOW=$((10#$STEP_WINDOW))
 if [ -n "$QWEN_PLAN$QWEN_MODELS" ]; then
@@ -164,6 +171,10 @@ if [ -n "$QWEN_PLAN" ]; then
   exec 9>"$OUTBOX/.qwen-ship-$CAMPAIGN.lock"
   flock -n 9 || exit 75
 fi
+# The same queue limits and floor go to every admission. The server's floor is never under its
+# own default of 50 GiB, and it counts the chunk's reservation on top, which free_space_for doesn't.
+LIMITS=(--max-ready "$QWEN_MAX_READY" --max-unresolved "$MAX_UNRESOLVED"
+  --min-free-gb "$((10#$MIN_FREE > 50 ? 10#$MIN_FREE : 50))")
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15 "root@$SERVER")
 in_ct() {
   local quoted
@@ -345,7 +356,7 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
     fi
     if in_ct podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py \
       --preflight --campaign "$target" --engine-plan "$QWEN_PLAN" --models "$QWEN_MODELS" \
-      --max-pages "$pages" --max-ready "$QWEN_MAX_READY" --prompt-version "$version" \
+      --max-pages "$pages" "${LIMITS[@]}" --prompt-version "$version" \
       ${bundle:+--bundle-size "$bundle"} ${STAGE_BINARY:+--stage-binary "$STAGE_BINARY"} ${CROP_RULE:+--crop-rule "$CROP_RULE"} ${CROP_RES:+--crop-res "$CROP_RES"} ${REREAD:+--reread-half} ${eng[@]+"${eng[@]}"}; then
       :
     else
@@ -393,7 +404,7 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
     log "$chunk: native staging, outside the step lock"
     if prepare_on_server \
       --campaign "$target" --engine-plan "$QWEN_PLAN" --models "$QWEN_MODELS" \
-      --sample "$sample" --max-pages "$n" --max-ready "$QWEN_MAX_READY" --prompt-version "$version" \
+      --sample "$sample" --max-pages "$n" "${LIMITS[@]}" --prompt-version "$version" \
       ${bundle:+--bundle-size "$bundle"} ${bundle:+${PAGE_RECORDS:+--page-records "$PAGE_RECORDS"}} \
       ${STAGE_BINARY:+--stage-binary "$STAGE_BINARY"} ${CROP_RULE:+--crop-rule "$CROP_RULE"} ${CROP_RES:+--crop-res "$CROP_RES"} ${REREAD:+--reread-half} ${eng[@]+"${eng[@]}"}; then
       :
@@ -408,7 +419,7 @@ while [ "$shipped" -lt "$MAX_CHUNKS" ]; do
       'echo "quality-ship: native project mutex acquired" >&2; exec "$@"' sh \
       podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py \
       --campaign "$target" --engine-plan "$QWEN_PLAN" --models "$QWEN_MODELS" \
-      --sample "$sample" --max-pages "$n" --max-ready "$QWEN_MAX_READY" --prompt-version "$version" \
+      --sample "$sample" --max-pages "$n" "${LIMITS[@]}" --prompt-version "$version" \
       ${bundle:+--bundle-size "$bundle"} ${bundle:+${PAGE_RECORDS:+--page-records "$PAGE_RECORDS"}} \
       ${SUBMIT_BINARY:+--submit-binary "$SUBMIT_BINARY"} ${STAGE_BINARY:+--stage-binary "$STAGE_BINARY"} ${CROP_RULE:+--crop-rule "$CROP_RULE"} ${CROP_RES:+--crop-res "$CROP_RES"} ${REREAD:+--reread-half} \
       ${eng[@]+"${eng[@]}"} --phase publish; then
@@ -456,7 +467,7 @@ if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ] && [ -n "$QWEN_BUNDLE" ] && [ "
   in_ct sh -c 'for d in "$1"/units/*/; do [ -e "$d/qwen.json" ] && [ ! -e "$d/submitted" ] && exit 0; done
     ls "$1"/pages/*/held >/dev/null 2>&1' sh "/srv/usnm-boinc/project/qwen/$QWEN_ROOT"; then
   held_args=(--campaign "$QWEN_ROOT" --engine-plan "$QWEN_PLAN" --models "$QWEN_MODELS"
-    --max-pages 1 --max-ready "$QWEN_MAX_READY" --prompt-version "$PROMPT"
+    --max-pages 1 "${LIMITS[@]}" --prompt-version "$PROMPT"
     --bundle-size "$QWEN_BUNDLE" ${PAGE_RECORDS:+--page-records "$PAGE_RECORDS"}
     ${SUBMIT_BINARY:+--submit-binary "$SUBMIT_BINARY"} ${STAGE_BINARY:+--stage-binary "$STAGE_BINARY"} ${CROP_RULE:+--crop-rule "$CROP_RULE"} ${CROP_RES:+--crop-res "$CROP_RES"} ${REREAD:+--reread-half}
     ${ENGLISH[@]+"${ENGLISH[@]}"} --held-only)

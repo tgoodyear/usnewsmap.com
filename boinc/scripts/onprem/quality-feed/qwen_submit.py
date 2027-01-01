@@ -359,10 +359,11 @@ chdir(%s);
 require_once("boinc_db.inc");
 $app = BoincApp::lookup("name='usnm_qwen'");
 if (!$app) throw new RuntimeException("Qwen app missing");
-$ready = BoincResult::enum("appid=".intval($app->id)." AND server_state=2");
-$running = BoincResult::enum("appid=".intval($app->id)." AND server_state=4");
 $native = "appid=".intval($app->id)." AND batch=%d AND canonical_resultid=0 AND error_mask=0";
 $db = BoincDb::get();
+// Counted, not loaded: this runs under the step lock, and the queue can be thousands of results deep.
+$ready = $db->count("result", "appid=".intval($app->id)." AND server_state=2");
+$running = $db->count("result", "appid=".intval($app->id)." AND server_state=4");
 $unresolved = $db->count("workunit", $native);
 $fresh = $db->count("workunit", $native." AND min_quorum=2 AND target_nresults=2"
     ." AND (SELECT COUNT(*) FROM result r WHERE r.workunitid=workunit.id)=2"
@@ -374,7 +375,7 @@ $versions = [];
 foreach (BoincAppVersion::enum("appid=".intval($app->id)." AND deprecated=0") as $v)
     $versions[] = ["plan_class"=>$v->plan_class, "platformid"=>intval($v->platformid),
                    "version_num"=>intval($v->version_num)];
-echo json_encode(["ready"=>count($ready), "dispatched"=>count($running),
+echo json_encode(["ready"=>intval($ready), "dispatched"=>intval($running),
     "fresh_pairs"=>intval($fresh), "unresolved_native"=>intval($unresolved),
     "app_versions"=>$versions, "min_version"=>intval($app->min_version)]);
 """ % (json.dumps(str(project / "html/inc")), batch)
@@ -1549,8 +1550,11 @@ def main():
             ap.error("subset transactions stage one page per unit")
         if a.submit_binary:
             ap.error("transactions submit with --stage-binary")
-        if a.max_ready > 1000 or a.max_unresolved > 2000 or a.min_free_gb < 50:
-            ap.error("subset transactions retain the 1000/2000 watermarks and 50 GiB floor")
+        import qwen_shipment as shipment
+        if (a.max_ready > shipment.READY_CEILING or a.max_unresolved > shipment.UNRESOLVED_CEILING
+                or a.min_free_gb < 50):
+            ap.error(f"subset transactions take at most {shipment.READY_CEILING} ready results and "
+                     f"{shipment.UNRESOLVED_CEILING} unresolved units, and keep the 50 GiB floor")
         try:
             with stage_roots_lock(a.share, wait_secs=30):
                 run_transaction(a)

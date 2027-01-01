@@ -9,6 +9,13 @@ import shutil
 SOURCE_KEYS = ("doc_id", "batch", "batch_version", "bytes", "sha256")
 DOC = r"[a-z0-9]{1,16}_\d{4}-\d{2}-\d{2}_ed-\d+_seq-\d+"
 NAME = r"[a-z0-9][a-z0-9-]{0,40}"
+# The most a subset feed may ask for; the defaults stay 1000 and 2000. A fresh pair is two ready
+# results and one unresolved unit, so READY_CEILING is what UNRESOLVED_CEILING units can hold.
+# It fits the feeder's queue read for this app several times over (boinc/project/test_config.py).
+# Neither makes a shipment larger: SHIPMENT_PAGES bounds each one, so a deep queue fills over many.
+UNRESOLVED_CEILING = 10000
+READY_CEILING = 2 * UNRESOLVED_CEILING
+SHIPMENT_PAGES = 500
 
 
 def encoded(value):
@@ -206,7 +213,7 @@ def chunk_snapshot(chunk, campaign):
 
 def capacity(state, free_bytes, *, max_ready=1000, max_unresolved=2000,
              min_free_gb=50, reserve_mib=64):
-    return max(0, min(500, max_ready // 2 - state["fresh_pairs"],
+    return max(0, min(SHIPMENT_PAGES, max_ready // 2 - state["fresh_pairs"],
                       max_unresolved - state["unresolved_native"],
                       (min(state["free_bytes"], free_bytes) - min_free_gb * 1024**3)
                       // (reserve_mib * 1024**2)))

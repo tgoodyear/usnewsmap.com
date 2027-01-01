@@ -560,7 +560,8 @@ def ship_main():
                    for path in (a.qwen_engine_plan, a.qwen_models))
             or not re.fullmatch(r"[a-z0-9_,-]+", a.readers)
             or not 1 <= a.bundle_size <= 500 or a.max_chunks < 1 or a.server_ct < 1
-            or not 2 <= a.qwen_max_ready <= 1000 or not 1 <= a.max_unresolved <= 2000
+            or not 2 <= a.qwen_max_ready <= shipment.READY_CEILING
+            or not 1 <= a.max_unresolved <= shipment.UNRESOLVED_CEILING
             or a.min_free_gb < 50 or (a.min_producer_free_gb is not None and a.min_producer_free_gb < 1)
             or not 0 <= a.step_window_minutes < 60
             or (a.allow_english and a.prompt_version != 5)):
