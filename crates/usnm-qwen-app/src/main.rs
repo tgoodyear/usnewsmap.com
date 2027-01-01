@@ -40,9 +40,11 @@ use crate::{
     gpu::{amd_plan, detect_gpu, gpu_used_mib, vulkan_refusal, GpuState},
     locks::{check_engine, resolve_model_logged},
     report::{diag_block, failure_report, redacted_tail, report_failure},
-    retry::{exit_budget, run_crop, write_temporary_exit, CropEnd, MAX_TEMPORARY_EXITS},
+    retry::{
+        crop_time_limit, exit_budget, run_crop, write_temporary_exit, CropEnd, MAX_TEMPORARY_EXITS,
+    },
     server::{
-        chat_completion_for, classify, find_llama_server, FailureClass, Launch, Llama,
+        chat_completion_for, classify, find_llama_server, transport, FailureClass, Launch, Llama,
         LOAD_DEADLINE,
     },
 };
@@ -57,9 +59,9 @@ use usnm_ocr_contract::{
     boinc::sha256,
     quality::{MAX_BUNDLE_SCAN, MAX_SCAN},
     qwen::{
-        context_size, image_min_tokens, loop_guard, Crop, Engine, Job, Outcome, Reading, Readings,
-        ResultManifest, MAX_ERROR, MAX_JOB_JSON, PROMPT_VERSION, SUPPORTED_PROMPT_VERSIONS,
-        VERSION,
+        context_size, crops_left_out_allowed, image_min_tokens, loop_guard, Crop, Engine, Job,
+        Outcome, Reading, Readings, ResultManifest, MAX_ERROR, MAX_JOB_JSON, PROMPT_VERSION,
+        SUPPORTED_PROMPT_VERSIONS, VERSION,
     },
     surya::Host,
 };
@@ -566,6 +568,57 @@ fn give_up(
     GaveUp::Unit
 }
 
+/// How the note on a temporary exit for a server that would not start begins.
+const SERVER_START_NOTE: &str = "server start: ";
+
+/// `llama-server` did not start (`e`). A task that has read crops before asks the BOINC client to
+/// restart it later and keeps its checkpoint, at most [`MAX_TEMPORARY_EXITS`] times in a row and
+/// within the unit's budget. Returns whether it asked; if not, the unit fails.
+fn start_failed(
+    work: &Path,
+    cp: Option<QwenCheckpoint>,
+    diag: &mut Diag,
+    e: &anyhow::Error,
+    budget: u32,
+) -> bool {
+    let Some(mut cp) = cp.filter(|cp| !cp.readings.is_empty()) else {
+        return false;
+    };
+    let in_a_row = (cp.restart_log.iter().rev())
+        .take_while(|n| n.starts_with(SERVER_START_NOTE))
+        .count();
+    if in_a_row >= MAX_TEMPORARY_EXITS as usize || cp.temporary_exits >= budget {
+        diag.section(
+            "temporary exit",
+            &format!(
+                "no more for a server that does not start: {in_a_row} in a row, {} of {budget} used",
+                cp.temporary_exits
+            ),
+            256,
+        );
+        return false;
+    }
+    cp.temporary_exits += 1;
+    let n = cp.temporary_exits;
+    cp.log_note(&format!("{SERVER_START_NOTE}temporary exit {n}"));
+    let msg = format!("server start: {e:#}");
+    if cp.save(work).is_ok() && write_temporary_exit(work, n, budget, &msg).is_ok() {
+        diag.section(
+            "boinc control",
+            &format!(
+                "llama-server did not start with {} crops read; asked the client to restart the \
+                 task (temporary exit {n}/{budget}), exiting without boinc_finish_called",
+                cp.readings.len()
+            ),
+            512,
+        );
+        return true;
+    }
+    let _ = std::fs::remove_file(work.join(TEMPORARY_EXIT_FILE));
+    diag.section("temporary exit", "could not save the exit count", 256);
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_crops(
     work: &Path,
@@ -705,6 +758,22 @@ fn run_crops(
                 Ok(ms_loaded) => load_ms = ms_loaded,
                 Err(e) => {
                     diag.section("llama-server start failed", &format!("{e:#}"), 2048);
+                    if control.should_exit().is_none() {
+                        let budget = if l.job.page_mode.is_some() {
+                            MAX_TEMPORARY_EXITS
+                        } else {
+                            exit_budget(l.job.crops.len())
+                        };
+                        let cp = QwenCheckpoint::load_valid(
+                            work,
+                            &l.job,
+                            &model.name,
+                            &gpu.device_label,
+                        );
+                        if start_failed(work, cp, diag, &e, budget) {
+                            return None;
+                        }
+                    }
                     return Some(empty_result(
                         l.job.id.clone(),
                         l.job.engine.clone(),
@@ -724,6 +793,10 @@ fn run_crops(
         Some(mut existing) => {
             // The last run's GPU time, as far as it was saved, joins the earlier runs'.
             existing.gpu_ms += std::mem::take(&mut existing.run_ms);
+            if (existing.restart_log.last()).is_some_and(|n| n.starts_with(SERVER_START_NOTE)) {
+                // It has started now: a later failure to start counts from one again.
+                existing.log_note("the server started");
+            }
             if !existing.readings.is_empty() {
                 diag.section(
                     "checkpoint",
@@ -826,10 +899,14 @@ fn run_crops(
         let min_tokens = image_min_tokens(l.job.prompt_version);
         let guard = loop_guard(l.job.prompt_version);
         let mut restarts_this_run = 0u32;
+        // How often the server took a long unit's limit for one crop without answering.
+        let hangs = std::cell::Cell::new(0u32);
         let end = run_crop(
             &mut llama,
             |srv| loop {
                 let suspended = control.suspended_for();
+                let left = deadline.saturating_sub(clock());
+                let limit = crop_time_limit(l.job.crops.len()).map_or(left, |t| t.min(left));
                 let read = chat_completion_for(
                     srv.port,
                     &png,
@@ -837,18 +914,25 @@ fn run_crops(
                     max_tokens,
                     min_tokens,
                     guard,
-                    deadline.saturating_sub(clock()),
+                    limit,
                 );
                 // The request's own timer runs on while BOINC has the task suspended. One that
                 // ran out that way is asked again once the task may go on.
-                let overslept = read
+                let timed_out = read
                     .as_ref()
-                    .is_err_and(|e| classify(e) == FailureClass::Deadline)
-                    && control.suspended_for() > suspended;
+                    .is_err_and(|e| classify(e) == FailureClass::Deadline);
+                let overslept = timed_out && control.suspended_for() > suspended;
                 if !overslept
                     || control.wait_if_suspended_or_should_exit().is_break()
                     || clock() >= deadline
                 {
+                    if timed_out && !overslept && limit < left {
+                        // The server, not the unit, ran out of time: one more try, on a new one.
+                        hangs.set(hangs.get() + 1);
+                        if hangs.get() == 1 {
+                            break Err(transport(&format!("no answer in {} s", limit.as_secs())));
+                        }
+                    }
                     break read;
                 }
             },
@@ -879,6 +963,16 @@ fn run_crops(
                 }
             },
         );
+        let hung = hangs.get() > 1;
+        let end = match end {
+            // No room for another crop left out: the task restarts for it, as for a crash.
+            CropEnd::Failed(e)
+                if hung && cp.crop_errors.len() >= crops_left_out_allowed(l.job.crops.len()) =>
+            {
+                CropEnd::GiveUp(e)
+            }
+            end => end,
+        };
         match end {
             CropEnd::Done((text, tokens, metadata)) => {
                 cp.generation_metadata.insert(crop.id.clone(), metadata);
@@ -917,12 +1011,14 @@ fn run_crops(
             CropEnd::Failed(e)
                 if control.should_exit().is_none()
                     && clock() < deadline
-                    && refused_by_server(&e) =>
+                    && (hung || refused_by_server(&e)) =>
             {
                 // The live server refused this one request (a 4xx, such as a crop past the
-                // context): the crop fails alone, and the unit goes on with the next.
+                // context), or twice gave no answer to it: the crop fails alone, and the unit
+                // goes on with the next.
                 if diag_room(diag) {
-                    diag.section("crop refused", &format!("{}: {e:#}", crop.id), 1024);
+                    let title = if hung { "crop hung" } else { "crop refused" };
+                    diag.section(title, &format!("{}: {e:#}", crop.id), 1024);
                 }
                 cp.elapsed_ms = clock_ms();
                 crop_failed_alone(work, &mut cp, &mut saver, idx, l.job.crops.len(), &crop.id);
@@ -941,6 +1037,12 @@ fn run_crops(
                 };
                 break;
             }
+        }
+        if hung {
+            // The next crop must not wait behind this one. A server that does not come back is
+            // started again by that crop's own retries.
+            let left = deadline.saturating_sub(clock());
+            let _ = llama.restart(&launch, LOAD_DEADLINE.min(left));
         }
     }
     // Whatever ended the loop (the last crop, the time limit, a stop), nothing read is left out

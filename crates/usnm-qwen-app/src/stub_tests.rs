@@ -292,11 +292,177 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 "#;
 
+/// Makes `stub` the slot's server, and the crop `wide`, 41 px wide, the one it does not survive.
+fn poison(slot: &Path, state: &Path, wide: &Crop, stub: &str) {
+    use base64::Engine as _;
+    // The start of the crop's PNG, which holds its width.
+    let png = crop_png(
+        &image::DynamicImage::new_luma8(41, 24),
+        &Crop {
+            rect: [0, 0, 41, 24],
+            ..wide.clone()
+        },
+    )
+    .unwrap();
+    let start = base64::engine::general_purpose::STANDARD.encode(&png[..24]);
+    std::fs::write(state.join("poison"), start).unwrap();
+    std::fs::write(
+        slot.join("llama-server"),
+        stub.replace("__STATE__", &state.to_string_lossy()),
+    )
+    .unwrap();
+}
+
+fn read_result(slot: &Path) -> (ResultManifest, Readings, String) {
+    let result: ResultManifest =
+        serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+    let diag = std::fs::read(slot.join(DIAG_FILE)).unwrap();
+    let readings = result
+        .check(&std::fs::read(slot.join(READINGS_FILE)).unwrap(), &diag)
+        .unwrap();
+    (result, readings, String::from_utf8(diag).unwrap())
+}
+
+/// A server that never answers one crop costs a long unit that crop's two tries, not the rest of
+/// its time and every reading.
+#[test]
+fn a_long_unit_goes_on_without_a_crop_the_server_hangs_at() {
+    const WIDE: usize = 100;
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged("text");
+    let job = crate::test_support::write_precut_unit(&slot, 9, WIDE);
+    assert_eq!(job.crops.len(), 288);
+    let hang = POISON_STUB
+        .replace("os._exit(1)", "time.sleep(600)")
+        .replace("json, os, sys", "json, os, sys, time");
+    poison(&slot, &state, &job.crops[WIDE], &hang);
+    crate::retry::TEST_CROP_TIME_LIMIT.set(Some(Duration::from_secs(5)));
+    let clock = Instant::now();
+    run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();
+    assert!(clock.elapsed() < Duration::from_secs(300));
+    assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+    let (result, readings, diag) = read_result(&slot);
+    assert_eq!(result.outcome, Outcome::Ok);
+    assert_eq!(readings.readings.len(), 287);
+    assert_eq!(readings.refused, [job.crops[WIDE].id.clone()]);
+    assert!(diag.contains("no answer in 5 s"), "{diag}");
+    assert!(diag.contains("== crop hung"), "{diag}");
+    // The first server, one for the second try, and one for the crops that follow.
+    let log = std::fs::read_to_string(state.join("log")).unwrap();
+    assert_eq!(log.matches("launch").count(), 3);
+    assert_eq!(log.matches("request").count(), 287 + 2);
+
+    // With as many crops left out as the unit may have, the task restarts for it instead.
+    let left_out = QwenCheckpoint {
+        v: VERSION,
+        job_id: job.id.clone(),
+        engine: job.engine.clone(),
+        model: "qwen3-vl-2b-q8".into(),
+        device: "cpu".into(),
+        readings: readings.readings[2..WIDE].to_vec(),
+        generation_metadata: BTreeMap::new(),
+        temporary_exits: 0,
+        llama_restarts: 0,
+        gpu_ms: 0,
+        run_ms: 0,
+        elapsed_ms: 0,
+        restart_log: vec![],
+        crop_errors: vec![job.crops[0].id.clone(), job.crops[1].id.clone()],
+        discarded_tokens: BTreeMap::new(),
+    };
+    left_out.save(&slot).unwrap();
+    std::fs::remove_file(slot.join(RESULT_FILE)).unwrap();
+    run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();
+    crate::retry::TEST_CROP_TIME_LIMIT.set(None);
+    let t = std::fs::read_to_string(slot.join(TEMPORARY_EXIT_FILE)).unwrap();
+    assert!(t.contains("(1/6)"), "{t}");
+    assert!(!slot.join(RESULT_FILE).exists());
+}
+
+/// A resumed task whose server does not start asks to be restarted and keeps what it has read,
+/// three times in a row. One that has read nothing fails at once, as before.
+#[test]
+fn a_resumed_task_whose_server_does_not_start_keeps_its_readings() {
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged("text");
+    let job = write_qwen_unit(&slot);
+    let good = std::fs::read(slot.join("llama-server")).unwrap();
+    let broken = "#!/bin/sh\necho no device >&2\nexit 1\n";
+    let run = || run_slot_with(&slot, None, Some(Duration::from_secs(120))).unwrap();
+    let load = || QwenCheckpoint::load_valid(&slot, &job, "qwen3-vl-2b-q8", "cpu").unwrap();
+    std::fs::write(slot.join("llama-server"), broken).unwrap();
+    run();
+    assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+    assert_eq!(read_result(&slot).0.outcome, Outcome::Failed);
+
+    let clean = || {
+        for f in [RESULT_FILE, FINISH_FILE, TEMPORARY_EXIT_FILE] {
+            let _ = std::fs::remove_file(slot.join(f));
+        }
+    };
+    let cp = QwenCheckpoint {
+        v: VERSION,
+        job_id: job.id.clone(),
+        engine: job.engine.clone(),
+        model: "qwen3-vl-2b-q8".into(),
+        device: "cpu".into(),
+        readings: vec![Reading {
+            id: job.crops[0].id.clone(),
+            ms: 1,
+            text: "kept reading".into(),
+            tokens: 2,
+        }],
+        generation_metadata: BTreeMap::new(),
+        temporary_exits: 0,
+        llama_restarts: 0,
+        gpu_ms: 0,
+        run_ms: 0,
+        elapsed_ms: 0,
+        restart_log: vec![],
+        crop_errors: vec![],
+        discarded_tokens: BTreeMap::new(),
+    };
+    cp.save(&slot).unwrap();
+    for exit in 1..=MAX_TEMPORARY_EXITS {
+        clean();
+        run();
+        let t = std::fs::read_to_string(slot.join(TEMPORARY_EXIT_FILE)).unwrap();
+        assert!(t.contains(&format!("({exit}/3)")), "{t}");
+        assert!(!slot.join(RESULT_FILE).exists() && !slot.join(FINISH_FILE).exists());
+        assert_eq!(load().readings[0].text, "kept reading");
+    }
+    clean();
+    run();
+    assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+    assert_eq!(read_result(&slot).0.outcome, Outcome::Failed);
+
+    // One that starts in time goes on from the checkpoint.
+    clean();
+    cp.save(&slot).unwrap();
+    run();
+    clean();
+    // The stub counts this launch as a restarted one, which answers every crop.
+    std::fs::write(state.join("launches"), "1").unwrap();
+    std::fs::write(slot.join("llama-server"), good).unwrap();
+    run();
+    let (result, readings, diag) = read_result(&slot);
+    assert_eq!(result.outcome, Outcome::Ok);
+    let texts: Vec<_> = readings.readings.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(texts, ["kept reading", "real text"]);
+    assert!(diag.contains("server start: temporary exit 1"), "{diag}");
+    assert!(diag.contains("the server started"), "{diag}");
+}
+
 /// 1,920 crops, of which the 1,901st kills the server each time it is sent: the crops before it
 /// are read once, the task restarts three times for it, and the unit then ends without it.
 #[test]
 fn a_unit_of_1920_crops_loses_only_the_crop_that_keeps_killing_the_server() {
-    use base64::Engine as _;
     const WIDE: usize = 1900;
     if !python_available() {
         eprintln!("skipped: no python3");
@@ -305,22 +471,7 @@ fn a_unit_of_1920_crops_loses_only_the_crop_that_keeps_killing_the_server() {
     let (_tmp, slot, state) = staged("text");
     let job = crate::test_support::write_precut_unit(&slot, 60, WIDE);
     assert_eq!(job.crops.len(), 1920);
-    // The start of the wide crop's PNG, which holds its width.
-    let png = crop_png(
-        &image::DynamicImage::new_luma8(41, 24),
-        &Crop {
-            rect: [0, 0, 41, 24],
-            ..job.crops[WIDE].clone()
-        },
-    )
-    .unwrap();
-    let start = base64::engine::general_purpose::STANDARD.encode(&png[..24]);
-    std::fs::write(state.join("poison"), start).unwrap();
-    std::fs::write(
-        slot.join("llama-server"),
-        POISON_STUB.replace("__STATE__", &state.to_string_lossy()),
-    )
-    .unwrap();
+    poison(&slot, &state, &job.crops[WIDE], POISON_STUB);
 
     for exit in 1..=MAX_TEMPORARY_EXITS {
         run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();

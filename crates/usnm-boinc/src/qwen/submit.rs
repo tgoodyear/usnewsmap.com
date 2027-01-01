@@ -312,6 +312,9 @@ pub struct Options {
     pub model_dir: Option<PathBuf>,
     /// Whether the shared model files are read again here (see [`Models`]).
     pub models: Models,
+    /// Whether a unit that app versions up to 1.23 refuse may be submitted (see
+    /// [`needs_a_later_app`]).
+    pub large_units: bool,
 }
 
 /// What a submission does about the shared model files in the download hierarchy.
@@ -326,6 +329,24 @@ pub enum Models {
     /// is missing or wrong is an error, never a copy: a submission that holds the bridge step lock
     /// must not spend minutes on it.
     Prechecked,
+}
+
+/// What in this unit app versions up to 1.23 refuse, if anything does: they took no more crops,
+/// job bytes or time than the `STAGE_MAX_` limits, which one-page units are still staged to.
+fn needs_a_later_app(job: &Job, job_bytes: usize) -> Option<String> {
+    use usnm_ocr_contract::qwen::{
+        STAGE_MAX_BUNDLE_CROPS, STAGE_MAX_DEADLINE_SECS, STAGE_MAX_JOB_JSON,
+    };
+    let seconds = job.cpu_timeout_secs.max(job.gpu_timeout_secs);
+    if job.crops.len() > STAGE_MAX_BUNDLE_CROPS {
+        Some(format!("{} crops", job.crops.len()))
+    } else if job_bytes > STAGE_MAX_JOB_JSON {
+        Some(format!("{job_bytes} bytes of {JOB_FILE}"))
+    } else if seconds > STAGE_MAX_DEADLINE_SECS {
+        Some(format!("a time limit of {seconds} s"))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -947,8 +968,17 @@ async fn run_selected_with_lock(
             summary.uncertain += 1;
             continue;
         }
-        let job: Job = serde_json::from_slice(&read(&unit.join(JOB_FILE), MAX_JOB_JSON)?)?;
+        let job_json = read(&unit.join(JOB_FILE), MAX_JOB_JSON)?;
+        let job: Job = serde_json::from_slice(&job_json)?;
         job.validate()?;
+        if let Some(over) = needs_a_later_app(&job, job_json.len()) {
+            ensure!(
+                opts.large_units,
+                "{} has {over}: app versions up to 1.23 refuse it. Pass --large-units once every \
+                 version that takes the target's batch is newer",
+                job.workunit()
+            );
+        }
         let max_scan = if job.pages.is_empty() {
             MAX_SCAN
         } else {
@@ -1134,6 +1164,7 @@ mod tests {
             target: Target::Container,
             model_dir: None,
             models: Models::Verify,
+            large_units: false,
         };
         assert_eq!(
             run_selected(&opts, Some(&members)).await.unwrap().submitted,
@@ -1153,6 +1184,75 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// The released versions refuse such a unit on every computer it reaches, so it is not
+    /// submitted unless the operator says a later one takes it, and nothing is written for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_unit_the_released_versions_refuse_needs_the_large_units_option() {
+        let tmp = tempfile::tempdir().unwrap();
+        let quality = tmp.path().join("quality");
+        crate::quality::work::tests::unit(&quality);
+        let root = tmp.path().join("qwen");
+        let unit = units(&root).join("sn1_1900-01-01_ed-1_seq-1");
+        let small = super::super::stage::local_unit(
+            &quality.join("page.jpg"),
+            &quality.join("loc.xml"),
+            &unit,
+            super::super::stage::tests::engine(),
+            1,
+            4,
+            600,
+            4,
+        )
+        .unwrap();
+        assert_eq!(needs_a_later_app(&small, 512 * 1024), None);
+        assert_eq!(
+            needs_a_later_app(&small, 512 * 1024 + 1).as_deref(),
+            Some("524289 bytes of qwen.json")
+        );
+        let mut many = small.clone();
+        many.crops = vec![small.crops[0].clone(); 257];
+        assert_eq!(needs_a_later_app(&many, 1).as_deref(), Some("257 crops"));
+        many.crops.pop();
+        assert_eq!(needs_a_later_app(&many, 1), None);
+
+        let mut slow = small;
+        slow.gpu_timeout_secs = 14_402;
+        assert_eq!(
+            needs_a_later_app(&slow, 1).as_deref(),
+            Some("a time limit of 14402 s")
+        );
+        slow.gpu_timeout_secs = 1_800;
+        slow.cpu_timeout_secs = 14_401;
+        slow.id = slow.identity().unwrap();
+        atomic(&unit.join(JOB_FILE), &serde_json::to_vec(&slow).unwrap()).unwrap();
+        let project = tmp.path().join("project");
+        crate::bundle::submit::tests::executable(
+            &project.join("bin/dir_hier_path"),
+            "#!/bin/sh\nprintf 'download/%s\\n' \"$1\"\n",
+        );
+        crate::bundle::submit::tests::executable(
+            &project.join("bin/create_work"),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> args\n",
+        );
+        let mut opts = Options {
+            root,
+            project: project.clone(),
+            max_units: 1,
+            target: Target::Container,
+            model_dir: None,
+            models: Models::Verify,
+            large_units: false,
+        };
+        let refused = run(&opts).await.unwrap_err().to_string();
+        assert!(refused.contains("a time limit of 14401 s"), "{refused}");
+        assert!(refused.contains("--large-units"), "{refused}");
+        assert!(!unit.join("submitting").exists() && !project.join("args").exists());
+        opts.large_units = true;
+        assert_eq!(run(&opts).await.unwrap().submitted, 1);
+        assert!(unit.join("submitted").is_file() && project.join("args").is_file());
     }
 
     #[test]
@@ -1690,6 +1790,7 @@ mod tests {
             target: Target::Native2b,
             model_dir: Some(tmp.join("models")),
             models: Models::Verify,
+            large_units: false,
         };
         std::fs::create_dir_all(&opts.root).unwrap();
         std::fs::create_dir_all(opts.project.join("bin")).unwrap();
@@ -1988,6 +2089,7 @@ mod tests {
                 target: Target::Native8b,
                 model_dir: Some(tmp.path().join("nonexistent-models")),
                 models: Models::Verify,
+                large_units: false,
             },
             &lock,
         )
@@ -2216,6 +2318,7 @@ mod tests {
             target: Target::Native2b,
             model_dir: None,
             models: Models::Prechecked,
+            large_units: false,
         };
         let good = std::fs::read(&staged[0]).unwrap();
         std::fs::write(&staged[0], vec![b'x'; good.len()]).unwrap();

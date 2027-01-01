@@ -214,6 +214,11 @@ pub enum QwenCommands {
         /// that has, and fail on one that is missing or wrong.
         #[arg(long)]
         models_prechecked: bool,
+        /// Submit units that app versions up to 1.23 refuse: over 256 crops, 512 KiB of qwen.json
+        /// or a time limit of 14,400 s. Without it such a unit stops the submission. Pass it once
+        /// every version that takes the target's batch is newer.
+        #[arg(long)]
+        large_units: bool,
     },
     /// Write a unit from a local page and ALTO, to check a host or the image without LoC or BOINC.
     /// Inside the worker image the engine values default to the image's own.
@@ -560,6 +565,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
             model_dir,
             models_only,
             models_prechecked,
+            large_units,
         } => {
             let opts = x::submit::Options {
                 root,
@@ -572,6 +578,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
                 } else {
                     x::submit::Models::Verify
                 },
+                large_units,
             };
             if models_only {
                 x::submit::stage_shared_models(&opts).await?;

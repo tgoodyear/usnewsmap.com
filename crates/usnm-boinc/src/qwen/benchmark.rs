@@ -24,7 +24,12 @@ use usnm_ocr_survey::score;
 
 const MANIFEST: &str = "benchmark.json";
 pub const NOTICE_FILE: &str = "NOTICE.txt";
-pub const MAX_NOTICE: usize = 64 * 1024;
+/// The longest `NOTICE.txt` of any unit. A pre-cut unit of [`MAX_BUNDLE_CROPS`] crops, each with
+/// a source of its own at about 500 bytes, needs about 1 MiB.
+pub const MAX_NOTICE: usize = 2 * 1024 * 1024;
+/// The longest notice of one crop, and of a unit that is not pre-cut, which packs as it always
+/// has.
+const MAX_PLAIN_NOTICE: usize = 64 * 1024;
 /// What a pre-cut benchmark unit's `page.jpg` holds: the dataset's own crop files, not
 /// re-encoded, so a model reads the pixels it would read in a one-crop unit.
 const PRECUT_SOURCE: &str = "precut:original";
@@ -70,7 +75,7 @@ fn notice(provenance: &Value) -> anyhow::Result<Vec<u8>> {
     )
     .into_bytes();
     ensure!(
-        bytes.len() <= MAX_NOTICE,
+        bytes.len() <= MAX_PLAIN_NOTICE,
         "source notices exceed size limit"
     );
     Ok(bytes)
@@ -186,9 +191,22 @@ fn merge_notices<'a>(notices: impl IntoIterator<Item = &'a Vec<u8>>) -> Vec<u8> 
     out
 }
 
+fn notice_limit(precut: bool) -> usize {
+    if precut {
+        MAX_NOTICE
+    } else {
+        MAX_PLAIN_NOTICE
+    }
+}
+
+/// What ended a unit or a page that no limit ended.
+const END_OF_CROPS: &str = "no more crops";
+
 /// A bundle with its `page.jpg` and `NOTICE.txt` bytes.
 struct Packed {
     bundle: Bundle,
+    /// Why it holds no more pages, for the staging report.
+    ended_by: &'static str,
     image: Vec<u8>,
     notice: Vec<u8>,
 }
@@ -196,6 +214,8 @@ struct Packed {
 /// One bundle page: a crop, or with `--crops-per-page` several whose images are sent pre-cut.
 struct Group {
     job: Job,
+    /// Why it holds no more crops, for the staging report.
+    ended_by: &'static str,
     image: Vec<u8>,
     /// Each crop's own notice, so that a unit repeats none its pages share.
     notices: Vec<Vec<u8>>,
@@ -221,15 +241,21 @@ fn group(
     while start < entries.len() {
         let mut end = start + 1;
         let mut bytes = images[start].len();
-        while end < entries.len()
-            && end - start < per_page
-            && same(&entries[start], &entries[end])
-            && bytes + images[end].len() <= MAX_SCAN
-            && merge_notices(&notices[start..=end]).len() <= MAX_NOTICE
-        {
+        let ended_by = loop {
+            if end == entries.len() {
+                break END_OF_CROPS;
+            } else if end - start == per_page {
+                break "--crops-per-page";
+            } else if !same(&entries[start], &entries[end]) {
+                break "another language, group or dataset";
+            } else if bytes + images[end].len() > MAX_SCAN {
+                break "image bytes";
+            } else if merge_notices(&notices[start..=end]).len() > notice_limit(per_page > 1) {
+                break "NOTICE.txt bytes";
+            }
             bytes += images[end].len();
             end += 1;
-        }
+        };
         let image = images[start..end].concat();
         let mut job = entries[start].job.clone();
         if end - start > 1 {
@@ -244,6 +270,7 @@ fn group(
         }
         out.push(Group {
             job,
+            ended_by,
             image,
             notices: notices[start..end].to_vec(),
             files: entries[start..end]
@@ -305,17 +332,20 @@ fn unit_job(pages: &[Group], blob: Input, precut: bool) -> anyhow::Result<Job> {
     })
 }
 
-/// Whether `pages` make a unit the workers accept: its crops, its images, its notices, its
-/// `qwen.json` and its longest `readings.json` are each within their limits.
-fn fits(pages: &[Group], precut: bool) -> anyhow::Result<bool> {
+/// The limit `pages` pass as one unit, or `None` when the workers accept it: its crops, its
+/// images, its notices, its `qwen.json` and its longest `readings.json` each have one.
+fn limit_passed(pages: &[Group], precut: bool) -> anyhow::Result<Option<&'static str>> {
     let jobs: Vec<Job> = pages.iter().map(|p| p.job.clone()).collect();
     let crops: usize = jobs.iter().map(|j| j.crops.len()).sum();
     let bytes: usize = pages.iter().map(|p| p.image.len()).sum();
-    if crops > MAX_BUNDLE_CROPS || bytes > usnm_ocr_contract::quality::MAX_BUNDLE_SCAN {
-        return Ok(false);
+    if crops > MAX_BUNDLE_CROPS {
+        return Ok(Some("crops"));
     }
-    if merge_notices(pages.iter().flat_map(|p| &p.notices)).len() > MAX_NOTICE {
-        return Ok(false);
+    if bytes > usnm_ocr_contract::quality::MAX_BUNDLE_SCAN {
+        return Ok(Some("image bytes"));
+    }
+    if merge_notices(pages.iter().flat_map(|p| &p.notices)).len() > notice_limit(precut) {
+        return Ok(Some("NOTICE.txt bytes"));
     }
     let json = if precut {
         // Placeholder checksums, as long as the real ones.
@@ -328,7 +358,13 @@ fn fits(pages: &[Group], precut: bool) -> anyhow::Result<bool> {
     } else {
         super::stage::bundle_json_len(&jobs)?
     };
-    Ok(json <= MAX_JOB_JSON && super::stage::longest_readings_len(&jobs)? <= MAX_READINGS)
+    if json > MAX_JOB_JSON {
+        return Ok(Some("qwen.json bytes"));
+    }
+    if super::stage::longest_readings_len(&jobs)? > MAX_READINGS {
+        return Ok(Some("readings.json bytes"));
+    }
+    Ok(None)
 }
 
 /// Packs `pages` into bundles of up to `size` consecutive pages, splitting early where a
@@ -337,15 +373,26 @@ fn pack(pages: &[Group], size: usize, precut: bool) -> anyhow::Result<Vec<Packed
     let mut out = Vec::new();
     let mut start = 0;
     while start < pages.len() {
-        ensure!(
-            !precut || fits(&pages[start..=start], precut)?,
-            "{}: one page's crops pass a unit's limits; use a smaller --crops-per-page",
-            pages[start].job.doc_id
-        );
-        let mut end = start + 1;
-        while end < pages.len() && end - start < size && fits(&pages[start..=end], precut)? {
-            end += 1;
+        if precut {
+            if let Some(limit) = limit_passed(&pages[start..=start], precut)? {
+                anyhow::bail!(
+                    "{}: one page's crops pass a unit's limit on {limit}; use a smaller \
+                     --crops-per-page",
+                    pages[start].job.doc_id
+                );
+            }
         }
+        let mut end = start + 1;
+        let ended_by = loop {
+            if end == pages.len() {
+                break END_OF_CROPS;
+            } else if end - start == size {
+                break "--bundle-size";
+            } else if let Some(limit) = limit_passed(&pages[start..=end], precut)? {
+                break limit;
+            }
+            end += 1;
+        };
         let unit = &pages[start..end];
         let mut image = Vec::with_capacity(unit.iter().map(|p| p.image.len()).sum());
         for p in unit {
@@ -361,6 +408,7 @@ fn pack(pages: &[Group], size: usize, precut: bool) -> anyhow::Result<Vec<Packed
             .collect();
         out.push(Packed {
             bundle: Bundle { job, crops },
+            ended_by,
             image,
             notice,
         });
@@ -369,8 +417,45 @@ fn pack(pages: &[Group], size: usize, precut: bool) -> anyhow::Result<Vec<Packed
     Ok(out)
 }
 
+/// How many crops the units hold, and what ended each unit and, pre-cut, each page: a unit far
+/// smaller than asked for is a job far shorter than planned.
+fn packing_report(units: &[Packed], pages: &[Group], precut: bool) -> String {
+    let counts = |ends: &mut dyn Iterator<Item = &'static str>| {
+        let mut n: BTreeMap<&str, usize> = BTreeMap::new();
+        for end in ends {
+            *n.entry(end).or_default() += 1;
+        }
+        let list: Vec<String> = n.iter().map(|(end, n)| format!("{end} ({n})")).collect();
+        list.join(", ")
+    };
+    let sizes = || units.iter().map(|u| u.bundle.crops.len());
+    let mut out = format!(
+        "{} units of {} to {} crops; units ended by: {}",
+        units.len(),
+        sizes().min().unwrap_or(0),
+        sizes().max().unwrap_or(0),
+        counts(&mut units.iter().map(|u| u.ended_by))
+    );
+    if precut {
+        out += &format!(
+            "; pages ended by: {}",
+            counts(&mut pages.iter().map(|p| p.ended_by))
+        );
+    }
+    out
+}
+
 /// One model per campaign prevents a hardware-dependent fallback from confounding a comparison.
 pub fn stage(opts: &Options) -> anyhow::Result<usize> {
+    let (count, report) = stage_reporting(opts)?;
+    if let Some(report) = report {
+        eprintln!("benchmark staging: {report}");
+    }
+    Ok(count)
+}
+
+/// [`stage`], with its [`packing_report`] when it packs bundles.
+fn stage_reporting(opts: &Options) -> anyhow::Result<(usize, Option<String>)> {
     super::check_no_hold(&opts.root)?;
     ensure!(opts.max_crops > 0, "--max-crops must be positive");
     ensure!(
@@ -525,11 +610,14 @@ pub fn stage(opts: &Options) -> anyhow::Result<usize> {
         images.push(bytes);
         notices.push(notice);
     }
-    let packed = if opts.bundle_size > 1 {
+    let (packed, report) = if opts.bundle_size > 1 {
+        let precut = opts.crops_per_page > 1;
         let pages = group(&entries, &images, &notices, opts.crops_per_page)?;
-        pack(&pages, opts.bundle_size, opts.crops_per_page > 1)?
+        let packed = pack(&pages, opts.bundle_size, precut)?;
+        let report = packing_report(&packed, &pages, precut);
+        (packed, Some(report))
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     let mut bundles = Vec::with_capacity(packed.len());
     let mut bundle_files = Vec::with_capacity(packed.len());
@@ -613,7 +701,7 @@ pub fn stage(opts: &Options) -> anyhow::Result<usize> {
             atomic(&dir.join(JOB_FILE), &serde_json::to_vec_pretty(job)?)?;
         }
     }
-    Ok(count)
+    Ok((count, report))
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -995,9 +1083,20 @@ mod tests {
 
     /// Writes a unit's three outputs to `spool` with `readings` as the host read them.
     fn spool_result(spool: &Path, job: &Job, outcome: Outcome, texts: &[(String, String)]) {
+        spool_refusing(spool, job, outcome, texts, &[]);
+    }
+
+    /// [`spool_result`], with the crops the host lists as refused.
+    fn spool_refusing(
+        spool: &Path,
+        job: &Job,
+        outcome: Outcome,
+        texts: &[(String, String)],
+        refused: &[String],
+    ) {
         use usnm_ocr_contract::qwen::{Reading, Readings, ResultManifest};
         let readings = Readings {
-            refused: Vec::new(),
+            refused: refused.to_vec(),
             v: VERSION,
             job_id: job.id.clone(),
             device: "vulkan".into(),
@@ -1386,13 +1485,83 @@ mod tests {
         }
     }
 
-    /// Stages one crop per letter of `sources`, each letter a source with its own 20,000-byte
-    /// attribution, and returns each unit's sources in crop order with its `NOTICE.txt`.
-    fn units_by_source(sources: &str, crops_per_page: usize) -> Vec<(String, String)> {
+    /// A crop that kept failing on one host's card does not fail a long unit's pair, and nothing
+    /// else about the crops may differ.
+    #[test]
+    fn a_long_unit_settles_when_one_host_left_out_a_crop_the_other_read() {
+        use crate::qwen::validate::{compare_with, BundleVerdict, Compare, Rule};
+        const CROPS: usize = 300;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = fixture_n(tmp.path(), CROPS);
+        opts.bundle_size = MAX_BUNDLE_PAGES;
+        opts.crops_per_page = 60;
+        let long = staged(&opts).bundles.remove(0).job;
+        opts.root = tmp.path().join("short");
+        opts.max_crops = STAGE_MAX_BUNDLE_CROPS;
+        let short = staged(&opts).bundles.remove(0).job;
+        assert_eq!(
+            (long.crops.len(), short.crops.len()),
+            (CROPS, STAGE_MAX_BUNDLE_CROPS)
+        );
+
+        // `left_out` are refused, `unlisted` are missing without a word.
+        let host = |job: &Job, name: &str, left_out: &[usize], unlisted: &[usize]| {
+            let spool = tmp.path().join(format!("{name}-{}", job.crops.len()));
+            std::fs::create_dir(&spool).unwrap();
+            let texts: Vec<(String, String)> = (job.crops.iter().enumerate())
+                .filter(|(i, _)| !left_out.contains(i) && !unlisted.contains(i))
+                .map(|(i, c)| (c.id.clone(), format!("READ text {i}")))
+                .collect();
+            let refused: Vec<String> = left_out.iter().map(|i| job.crops[*i].id.clone()).collect();
+            spool_refusing(&spool, job, Outcome::Ok, &texts, &refused);
+            outputs().map(|n| spool.join(format!("{}__file_{n}", job.workunit())))
+        };
+        let judge = |a: &[PathBuf], b: &[PathBuf], bundle_verdict| {
+            [(a, b), (b, a)].map(|(a, b)| {
+                compare_with(
+                    a,
+                    b,
+                    Compare {
+                        min_dice: 0.7,
+                        rule: Rule::StrictV1,
+                        bundle_verdict,
+                        log: None,
+                        pages: Some(&tmp.path().join("pages")),
+                        crop_states: None,
+                        guard_job: None,
+                    },
+                )
+                .is_ok()
+            })
+        };
+        let whole = host(&long, "whole", &[], &[]);
+        let one = host(&long, "one", &[7], &[]);
+        assert_eq!(judge(&whole, &one, BundleVerdict::Unit), [false; 2]);
+        assert_eq!(judge(&whole, &one, BundleVerdict::PageV1), [true; 2]);
+        // Two of 300 may be left out on each side, not necessarily the same ones.
+        let two = host(&long, "two", &[8, 9], &[]);
+        assert_eq!(judge(&two, &one, BundleVerdict::PageV1), [true; 2]);
+        let three = host(&long, "three", &[7, 8, 9], &[]);
+        assert_eq!(judge(&whole, &three, BundleVerdict::PageV1), [false; 2]);
+        assert_eq!(judge(&one, &three, BundleVerdict::PageV1), [true; 2]);
+        // A crop that is missing and not listed still fails the pair.
+        let silent = host(&long, "silent", &[], &[7]);
+        assert_eq!(judge(&whole, &silent, BundleVerdict::PageV1), [false; 2]);
+
+        // A unit within the released versions' limits is judged as before.
+        let whole = host(&short, "whole", &[], &[]);
+        let one = host(&short, "one", &[7], &[]);
+        assert_eq!(judge(&whole, &whole, BundleVerdict::PageV1), [true; 2]);
+        assert_eq!(judge(&whole, &one, BundleVerdict::PageV1), [false; 2]);
+    }
+
+    /// Stages one crop per letter of `sources`, each letter a source with its own attribution of
+    /// `len` bytes, and returns each unit's sources in crop order with its `NOTICE.txt`.
+    fn units_by_source(sources: &str, per_page: usize, len: usize) -> Vec<(String, String)> {
         let tmp = tempfile::tempdir().unwrap();
         let mut opts = fixture_n(tmp.path(), sources.len());
         opts.bundle_size = MAX_BUNDLE_PAGES;
-        opts.crops_per_page = crops_per_page;
+        opts.crops_per_page = per_page;
         let path = opts.crops.parent().unwrap().join("manifest.jsonl");
         let mut source_of = HashMap::new();
         let rows: Vec<String> = score::read_jsonl(&path)
@@ -1401,7 +1570,7 @@ mod tests {
             .zip(sources.chars())
             .map(|(mut row, source)| {
                 source_of.insert(row["crop_id"].as_str().unwrap().to_string(), source);
-                row["source_attribution"] = source.to_string().repeat(20_000).into();
+                row["source_attribution"] = source.to_string().repeat(len).into();
                 row.to_string()
             })
             .collect();
@@ -1412,7 +1581,7 @@ mod tests {
             .map(|b| {
                 let dir = units(&opts.root).join(&b.job.id);
                 let notice = std::fs::read_to_string(dir.join(NOTICE_FILE)).unwrap();
-                assert!(notice.len() <= MAX_NOTICE);
+                assert!(notice.len() <= notice_limit(per_page > 1));
                 assert_eq!(
                     b.job.input.source,
                     format!("benchmark:{}", sha256(notice.as_bytes()))
@@ -1424,23 +1593,80 @@ mod tests {
 
     #[test]
     fn a_unit_names_each_source_once_and_ends_before_its_notices_pass_their_limit() {
-        // Three sources fit a notice. The pages [A, B] and [B, C] share B, which counts once.
-        let shared = units_by_source("ABBC", 2);
+        // The pages [A, B] and [B, C] share B, which counts once.
+        let shared = units_by_source("ABBC", 2, 20_000);
         assert_eq!(shared.len(), 1);
         for source in ["A", "B", "C"] {
             assert_eq!(shared[0].1.matches(&source.repeat(20_000)).count(), 1);
         }
-        let sources = |crops, per_page| -> Vec<String> {
-            units_by_source(crops, per_page)
-                .into_iter()
-                .map(|(s, _)| s)
-                .collect()
+        let sizes = |crops: &str, per_page, len| -> Vec<usize> {
+            let units = units_by_source(crops, per_page, len);
+            let all: String = units.iter().map(|(s, _)| s.as_str()).collect();
+            assert_eq!(all, crops);
+            units.iter().map(|(s, _)| s.len()).collect()
         };
-        // A fourth source starts another unit, with one crop a page, several, or a page that
-        // would itself hold too many.
-        assert_eq!(sources("ABCDE", 1), ["ABC", "DE"]);
-        assert_eq!(sources("ABCDE", 2), ["AB", "CDE"]);
-        assert_eq!(sources("ABCDE", 5), ["ABC", "DE"]);
+        // With one crop a page a fourth source of this length starts another unit, as it always
+        // has.
+        assert_eq!(sizes("ABCDE", 1, 20_000), [3, 2]);
+        assert_eq!(sizes("ABCDE", 2, 20_000), [5]);
+        // Pre-cut, 34 notices of about 60,300 bytes fit, with several crops a page or a page
+        // that would itself hold too many.
+        let many: String = ('!'..='~')
+            .filter(|c| *c != '"' && *c != '\\')
+            .take(40)
+            .collect();
+        assert_eq!(sizes(&many, 2, 60_000), [34, 6]);
+        assert_eq!(sizes(&many, 40, 60_000), [34, 6]);
+    }
+
+    /// Crops from as many pages as there are crops: each notice names its own scan.
+    #[test]
+    fn a_full_unit_may_name_a_source_for_every_crop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = fixture_n(tmp.path(), MAX_BUNDLE_CROPS + 1);
+        opts.bundle_size = MAX_BUNDLE_PAGES;
+        opts.crops_per_page = MAX_CROPS;
+        let path = tmp.path().join("manifest.jsonl");
+        let url = |i: usize| {
+            format!("https://example.invalid/lccn/sn85055101/1917-04-03/ed-1/seq-{i:04}/image.jp2")
+        };
+        let rows: Vec<String> = (score::read_jsonl(&path).unwrap().into_iter().enumerate())
+            .map(|(i, mut row)| {
+                row["source_url"] = url(i).into();
+                row.to_string()
+            })
+            .collect();
+        std::fs::write(&path, rows.join("\n")).unwrap();
+        let (count, report) = stage_reporting(&opts).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            report.unwrap(),
+            "2 units of 1 to 2048 crops; units ended by: --bundle-size (1), no more crops (1); \
+             pages ended by: --crops-per-page (32), no more crops (1)"
+        );
+        let manifest = staged(&opts);
+        let dir = units(&opts.root).join(&manifest.bundles[0].job.id);
+        let notice = std::fs::read_to_string(dir.join(NOTICE_FILE)).unwrap();
+        assert!(notice.len() > 8 * MAX_PLAIN_NOTICE, "{}", notice.len());
+        assert!((0..MAX_BUNDLE_CROPS).all(|i| notice.contains(&url(i))));
+
+        // The report names the limit that ended a unit early.
+        let rows: Vec<String> = (score::read_jsonl(&path).unwrap().into_iter())
+            .map(|mut row| {
+                let id = row["crop_id"].as_str().unwrap().to_string();
+                row["source_attribution"] = format!("{id}{}", "x".repeat(2000)).into();
+                row.to_string()
+            })
+            .collect();
+        std::fs::write(&path, rows.join("\n")).unwrap();
+        opts.root = tmp.path().join("long-notices");
+        let (count, report) = stage_reporting(&opts).unwrap();
+        assert_eq!(count, 3);
+        let report = report.unwrap();
+        assert!(
+            report.contains("units ended by: NOTICE.txt bytes (2), no more crops (1);"),
+            "{report}"
+        );
     }
 
     #[test]
@@ -1844,6 +2070,7 @@ mod tests {
             target: super::super::submit::Target::Container,
             model_dir: None,
             models: super::super::submit::Models::Verify,
+            large_units: false,
         };
         std::fs::write(&path, "changed notices").unwrap();
         assert!(super::super::submit::run(&submit).await.is_err());

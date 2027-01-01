@@ -45,6 +45,20 @@ pub const STAGE_MAX_JOB_JSON: usize = 512 * 1024;
 pub const STAGE_MAX_READINGS: usize = 4 * 1024 * 1024;
 /// See [`STAGE_MAX_JOB_JSON`]: crops a staged bundle may hold.
 pub const STAGE_MAX_BUNDLE_CROPS: usize = 256;
+/// A unit longer than this many crops may go on without the few crops that keep failing on its
+/// host, one for each part of this many crops.
+pub const CROPS_PER_LEFT_OUT: usize = 256;
+
+/// How many crops the worker may leave out of a unit of `crops` because each kept failing on its
+/// host, rather than fail the unit: none in a unit of [`CROPS_PER_LEFT_OUT`] crops or fewer.
+/// Crops the server refuses outright are not counted here.
+pub fn crops_left_out_allowed(crops: usize) -> usize {
+    if crops <= CROPS_PER_LEFT_OUT {
+        0
+    } else {
+        crops.div_ceil(CROPS_PER_LEFT_OUT)
+    }
+}
 /// See [`STAGE_MAX_JOB_JSON`]: the longest deadline a staged unit may have.
 pub const STAGE_MAX_DEADLINE_SECS: u32 = 14_400;
 pub const MAX_MODELS: usize = 4;

@@ -30,7 +30,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use usnm_ocr_contract::qwen::{
-    self, Readings, ResultManifest, MAX_DIAG, MAX_READINGS, MAX_RESULT_JSON,
+    self, crops_left_out_allowed, Readings, ResultManifest, MAX_DIAG, MAX_READINGS, MAX_RESULT_JSON,
 };
 
 pub struct Loaded {
@@ -477,7 +477,7 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
         && bundle_verdict == BundleVerdict::PageV1
         && verdict.is_err()
         && !page_verdicts.is_empty()
-        && same_crops(&la, &lb)
+        && (same_crops(&la, &lb) || same_crops_but_few_left_out(&la, &lb))
         && pages_settle(
             agreeing_crops(&crops, worded.as_ref(), min_dice),
             crops.len(),
@@ -663,6 +663,31 @@ fn same_crops(a: &Loaded, b: &Loaded) -> bool {
         && refused(a) == refused(b)
         && a.result.crops == b.result.crops
         && x.len() + a.readings.refused.len() == a.result.crops as usize
+}
+
+/// Whether both results account for the same crops, each once as read or as refused, where a host
+/// may have left out the few that [`crops_left_out_allowed`] grants a long unit because each kept
+/// failing on its card. For benchmark units only: another pair would meet the same crop on the
+/// same card again, and the crop scores as empty. A crop one side left out still counts as one
+/// that does not agree (see [`agreeing_crops`]). Units the worker leaves no crop out of are held
+/// to [`same_crops`].
+fn same_crops_but_few_left_out(a: &Loaded, b: &Loaded) -> bool {
+    use std::collections::BTreeSet;
+    /// The refused crops and all crops, if each is named once and they are as many as the
+    /// result says.
+    fn named(l: &Loaded) -> Option<(BTreeSet<&str>, BTreeSet<&str>)> {
+        let refused: BTreeSet<&str> = l.readings.refused.iter().map(String::as_str).collect();
+        let all: BTreeSet<&str> = (l.readings.readings.iter().map(|r| r.id.as_str()))
+            .chain(refused.iter().copied())
+            .collect();
+        let count = l.readings.readings.len() + l.readings.refused.len();
+        (all.len() == count && count == l.result.crops as usize).then_some((refused, all))
+    }
+    let (Some((ra, xa)), Some((rb, xb))) = (named(a), named(b)) else {
+        return false;
+    };
+    let allowed = crops_left_out_allowed(xa.len());
+    xa == xb && ra.difference(&rb).count() <= allowed && rb.difference(&ra).count() <= allowed
 }
 
 /// Writes `<pages>/<job_id>/unit-verdict.json` for a bundle pair that
