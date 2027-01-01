@@ -408,6 +408,7 @@ if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ]; then
     else
       rc=$?
       log "$root: verification failed ($rc); nothing ships to it, and the next run repeats it"
+      log "$root: if this root is retired, check its units by hand, then delete $owed"
       OWED_FAILED+="$root "
       # 75 would say that the run only deferred.
       [ "$OWED_RC" -ne 0 ] || OWED_RC=$((rc == 75 ? 1 : rc))

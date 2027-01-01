@@ -762,7 +762,9 @@ sed -i.bak 1d {minutes}
 
     def test_a_root_whose_owed_verify_fails_does_not_block_the_chunks_of_another_root(self):
         owed = self.root / "outbox/.qwen-verify-test.guard-v3.3"
-        for failure, code, extra in (("3", 3, {}), ("75", 1, {}), ("3", 3, {"SHIP_TEST_PREFLIGHT_EXIT": "75"})):
+        for failure, code, extra in (("3", 3, {}), ("75", 1, {}), ("3", 3, {"SHIP_TEST_PREFLIGHT_EXIT": "75"}),
+                                     # The run's own error is the one it reports.
+                                     ("3", 1, {"SHIP_TEST_PREFLIGHT_EXIT": "1"})):
             with self.subTest(failure=failure, extra=extra):
                 self.add_chunk("c00001", "rus\n")
                 self.add_chunk("c00002", "yid\n")
@@ -792,6 +794,8 @@ sed -i.bak 1d {minutes}
         owed.rename(self.root / "outbox/.qwen-verify-test.guard-v4.4")
         self.assertEqual(self.ship_held(SHIP_TEST_VERIFY_FAIL_ROOT="guard-v4").returncode, 3)
         self.assertEqual(self.phases(), ["verify", "prepare", "publish", "verify"])
+        # The request version comes from the file's name, not from the run's default.
+        self.assert_verify(self.submit_calls()[0], "--campaign", "guard-v4", "--prompt-version", "4")
 
     def test_the_cpu_path_has_no_native_audit(self):
         self.assertEqual(self.run_ship([], native=False).returncode, 0)
