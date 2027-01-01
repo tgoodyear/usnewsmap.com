@@ -3,15 +3,19 @@
 The BOINC MySQL in the BOINC server container (on the Proxmox host, [onprem.md](onprem.md)) has three copies
 besides its own data directory:
 
-| Copy                                                   | Where                                                       | How far behind  | Kept                               |
-| ------------------------------------------------------ | ----------------------------------------------------------- | --------------- | ---------------------------------- |
-| Nightly Proxmox snapshot of the BOINC server container | the backup server on the storage host                       | up to a day     | as the backup job keeps it         |
-| Live replica                                           | The BOINC database replica ([db-replica.md](db-replica.md)) | seconds         | current only                       |
-| Dump and binlogs                                       | R2 bucket `usnm-boinc-db-backup` (off site)                 | about 5 minutes | 30 nightly dumps, binlogs to match |
+| Copy                                              | Where                                                       | How far behind   | Kept                                  |
+| ------------------------------------------------- | ----------------------------------------------------------- | ---------------- | ------------------------------------- |
+| Standby copy of the BOINC server container's disk | another server in the house                                 | about 15 minutes | the last 12 copies, about three hours |
+| Live replica                                      | The BOINC database replica ([db-replica.md](db-replica.md)) | seconds          | current only                          |
+| Dump and binlogs                                  | R2 bucket `usnm-boinc-db-backup` (off site)                 | about 5 minutes  | 30 nightly dumps, binlogs to match    |
 
-The replica protects against losing the BOINC server container or its host, and the R2 copy against losing the house.
-Neither protects against a bad change that replicates: for that, restore from R2 to just before
-it (below).
+The replica and the standby copy protect against losing the BOINC server container or its host, and the R2 copy against losing the house.
+Only R2 protects against a bad change found later than about three hours after it: for that, restore from R2 to just before
+it (below). The nightly Proxmox backup of the whole container has been off since 8 December 2026. The disk had
+grown too large for it to finish.
+
+The standby copy's schedule and the number of copies kept are set on the servers, not in this
+repository. They were read there on 31 December 2026.
 
 The scripts are in `boinc/scripts/onprem/db-backup/`.
 
@@ -25,15 +29,16 @@ On the BOINC server container (installed by `install.sh`):
   `dump/<year>/<UTC time>.sql.gz`, then writes `<same name>.json`: server UUID, `gtid_mode`, the
   binlog file and position the dump starts from, the image digest, the dump's sha256 and size.
   mysqldump holds `FLUSH TABLES WITH READ LOCK` for a moment to read those coordinates; a query
-  that runs long at that moment makes everything wait behind it, hence the quiet hour. A dump is
-  about 95 MB and takes about 2 minutes.
+  that runs long at that moment makes everything wait behind it, hence the quiet hour. On 29, 30 and
+  31 December 2026 the dumps were 308, 374 and 450 MB, and took 138, 258 and 174 seconds.
 - `usnm-boinc-db-binlog-ship.timer`, 5 minutes after each run ends:
   `db-backup.sh --ship-binlogs` runs `FLUSH BINARY LOGS` and copies every closed binlog not yet in the bucket to
   `binlog/<server UUID>/<file>.gz`. The primary keeps binlogs for 3 days
   (`binlog_expire_logs_seconds`, `mysql-setup.sh`), so shipping can be down for up to 3 days
   before a gap opens; a run that finds a gap fails.
 
-Each run logs one `boinc_db_backup` JSON line, and a failed run fails its unit.
+Each run logs one `boinc_db_backup` JSON line, and a failed run fails its unit. The sizes and times on
+this page come from those lines. The last command of the install section below shows them.
 
 The MySQL clients run from the server's own image (`podman run --log-driver none`, so the dump
 never lands in the journal), as the user `usnmbackup@127.0.0.1` (TLS only; `SELECT`, `SHOW VIEW`,
@@ -55,8 +60,9 @@ never lands in the journal), as the user `usnmbackup@127.0.0.1` (TLS only; `SELE
     `usnm-boinc-db-backup-r2-reader-secret-access-key`
   - endpoint: `usnm-boinc-db-backup-r2-endpoint`
 
-At about 100 MB of dump a night and 150 MB of compressed binlogs a day, the bucket holds about
-8 GB, inside R2's free 10 GB, and its operations stay inside the free tier.
+Both are growing. From 29 to 31 December 2026 the dumps were 308 to 450 MB a night. The compressed
+binlogs were 310 MB on 30 December and 783 MB on 31 December. At 450 MB of dump and 500 MB of binlogs
+a day, a month is about 30 GB, which is more than R2's free 10 GB.
 
 ## Install or reinstall on the BOINC server container
 
