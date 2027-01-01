@@ -47,29 +47,33 @@ export async function failOpen(token, zone, script, { attempts = 6, delayMs = 20
     }
     return gone;
   };
-  // Right after a deploy the routes list can still show the routes it replaced. Those may fail open,
-  // or fail closed and answer an update with 404. So read on for 30 s, until every route that the
-  // list shows as failing closed has been updated.
+  const list = async () => (await call(token, "GET", routesPath)).filter((r) => r.script === script);
+  const failClosed = (r) => r.request_limit_fail_open !== true;
+  // A deploy replaces the routes, and the new ones fail closed. Right after it the list can still
+  // show the old ones, some or all, or none. So read on for 30 s, until this run has updated every
+  // route in the list.
   for (let read = 1; read <= settleReads; read++) {
-    const mine = (await call(token, "GET", routesPath)).filter((r) => r.script === script);
-    if (mine.length === 0) throw new Error(`no routes for ${script} in ${zone}`);
-    const toOpen = mine.filter((r) => r.request_limit_fail_open !== true);
-    const gone = await open(toOpen);
-    log(`routes list, read ${read}: ${toOpen.length} of ${mine.length} fail closed, ${gone} no longer exist`);
-    if (toOpen.length > 0 && gone === 0) break;
+    const mine = await list();
+    const closedNow = mine.filter(failClosed);
+    const gone = await open(closedNow);
+    log(`routes list, read ${read}: ${closedNow.length} of ${mine.length} fail closed, ${gone} no longer exist`);
+    if (mine.length > 0 && mine.every((r) => updated.has(r.id))) break;
     if (read < settleReads) await sleep(settleMs);
   }
-  // The routes list can lag behind a successful PUT, so read back a few times
-  // with a growing wait before calling the update lost.
+  // The routes list can lag behind a successful PUT, so read back a few times with a growing wait
+  // before calling the update lost. A route first updated here starts the count again.
   let after = [];
-  let closed = [];
   for (let attempt = 1; attempt <= attempts; attempt++) {
-    after = (await call(token, "GET", routesPath)).filter((r) => r.script === script);
-    closed = after.filter((r) => r.request_limit_fail_open !== true);
-    if (closed.length === 0) break;
-    await open(closed);
+    after = await list();
+    const closedNow = after.filter(failClosed);
+    if (after.length > 0 && closedNow.length === 0) break;
+    const before = updated.size;
+    await open(closedNow);
+    if (updated.size > before) attempt = 1;
     if (attempt < attempts) await sleep(delayMs * 2 ** (attempt - 1));
   }
+  if (after.length === 0) throw new Error(`no routes for ${script} in ${zone}`);
+  const closed = after.filter(failClosed);
   if (closed.length) {
     const seen = closed.map((r) => `${r.pattern} (request_limit_fail_open=${r.request_limit_fail_open})`);
     throw new Error(`still fail closed after the update and ${attempts} read-backs: ${seen.join(", ")}`);
