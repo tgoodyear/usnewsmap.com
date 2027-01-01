@@ -43,7 +43,8 @@ mod unit;
 
 pub use inputs::{places_txt, read_places, read_words, write_function_words};
 pub use texts_export::{texts_export, TextsExportOptions, TextsExportSummary};
-use unit::{bundle_names, bundled, damage, first_doc, pack_bundles};
+pub(super) use unit::first_doc;
+use unit::{bundle_names, bundled, damage, pack_bundles};
 pub use unit::{local_unit, write_bundle, write_unit, LocalUnit, WriteUnit};
 
 pub const MIN_GAP: Duration = crate::scans::MIN_GAP;

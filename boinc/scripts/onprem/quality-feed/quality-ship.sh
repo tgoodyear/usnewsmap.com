@@ -55,8 +55,10 @@
 #  4. usnm-boinc-step quality-stage with QUALITY_SCANS_DIR, then in the server container
 #     `usnm-boinc quality submit --files-only`, which checks the jobs' files and copies them into
 #     the download tree with no lock, then `quality submit --files-prechecked` under the step
-#     lock, which makes sure nothing changed and creates the jobs. A server image without these
-#     flags does it all in one `quality submit` under the lock.
+#     lock, which makes sure nothing changed and creates the jobs. Both take only the units that
+#     hold the chunk's pages (--sample), the ones its staging checks and repairs, so a damaged unit
+#     of another chunk never stops it. A server image without these flags does it all in one
+#     `quality submit` of the whole campaign under the lock, one chunk at a time.
 #  5. quality_receive.py --after-submit frees the server's copies it no longer needs (the
 #     received scans and texts, the per-page units' images), then the chunk leaves the
 #     outbox, so the feeder makes the next one.
@@ -67,8 +69,9 @@
 # With --submit-chunks N, a staged chunk waits a minute for the step lock while another is READY.
 # If the lock stays held, the next chunk is staged too, and one hold then submits them all; with N
 # staged, or nothing more to stage, it waits as long as ever. Staged chunks count towards
-# --max-unsent, two results a job. Another chunk's failure never holds back the staged ones: they
-# are submitted before the run ends with that failure.
+# --max-unsent, two results a job. A later chunk that fails to be received, staged or copied never
+# holds back the staged ones: they are submitted before the run ends with that failure. If a
+# submission itself fails, all its chunks stay READY and the next run stages them again first.
 # A step that fails leaves the chunk in the outbox for the next run; staging and submitting
 # skip what is already done, and staging checks what it staged before against its hashes, so
 # a chunk a crash left half-received or half-staged is received and staged again, never
@@ -324,17 +327,18 @@ receive_ahead_done() {
 trap 'receive_ahead_done; rm -f "$AHEAD_OUT" "$AHEAD_OUT.err"' EXIT
 
 # The chunks staged in this run and not submitted yet, and about how many jobs they make.
-STAGED=() STAGED_JOBS=0
-# Checks the staged jobs' files and copies them into the download tree, with no lock held. Nothing
-# is submitted, so a run that stops here goes on from what was copied. $1: at most so many jobs.
+STAGED=() STAGED_JOBS=0 STAGED_SAMPLES=()
+# Checks the files of chunk $chunk's jobs and copies them into the download tree, with no lock held.
+# Nothing is submitted, so a run that stops here goes on from what was copied. $1: at most so many
+# jobs. Status 64: the server image can't, and copies the files while it submits.
 copy_files() {
   # shellcheck disable=SC2016  # expanded in the container
   in_ct podman exec usnm-boinc-server timeout --signal=TERM --kill-after=30s 30m sh -c \
     'case "$(usnm-boinc quality submit --help)" in
       *--files-only*) exec usnm-boinc quality submit "$@" --files-only ;;
-      *) echo "this server image copies the files while it submits" >&2 ;;
+      *) exit 64 ;;
     esac' sh \
-    --root "/project/quality/$target" --project /project/usnmocr --max-units "$1"
+    --root "/project/quality/$target" --project /project/usnmocr --max-units "$1" --sample "$sample"
 }
 # Submits every staged chunk in one hold of the step lock, waiting up to $1 seconds for it, then
 # frees their copies and takes them out of the outbox. Status 75: the lock stayed held.
@@ -347,15 +351,19 @@ submit_staged() {
   log "${STAGED[*]}: submission waiting for the step lock"
   # The status page caches its counts for a minute; the controller's next tick reads the queue
   # these units joined, as after the bridge step. --help reads nothing, so asking for it here
-  # costs no time and can't disagree with the image that submits.
+  # costs no time and can't disagree with the image that submits. The samples' paths hold no
+  # spaces (checked when the chunk was received), so they go as one argument.
   # shellcheck disable=SC2016  # expanded in the container
   in_ct flock -w "$1" -E 75 /run/usnm-boinc-step.lock podman exec usnm-boinc-server \
     timeout --signal=TERM --kill-after=30s 30m sh -c \
-    'case "$(usnm-boinc quality submit --help)" in
-      *--files-prechecked*) set -- "$@" --files-prechecked ;;
+    'samples=$1; shift
+    case "$(usnm-boinc quality submit --help)" in
+      *--files-prechecked*)
+        for s in $samples; do set -- "$@" --sample "$s"; done
+        set -- "$@" --files-prechecked ;;
     esac
     usnm-boinc quality submit "$@" && rm -f /project/usnmocr/html/cache/f2/server_status.php_job_status' sh \
-    --root "/project/quality/$target" --project /project/usnmocr \
+    "${STAGED_SAMPLES[*]}" --root "/project/quality/$target" --project /project/usnmocr \
     --max-units "$((STAGED_JOBS + 5 * ${#STAGED[@]}))" || rc=$?
   [ "$rc" -eq 0 ] || return "$rc"
   for c in "${STAGED[@]}"; do
@@ -365,7 +373,7 @@ submit_staged() {
     log "$c: submitted, $freed on the server, and removed from the outbox"
     shipped=$((shipped + 1))
   done
-  STAGED=() STAGED_JOBS=0
+  STAGED=() STAGED_JOBS=0 STAGED_SAMPLES=()
 }
 # As submit_staged, with the long wait; ends the run if it can't submit.
 submit_or_exit() {
@@ -507,11 +515,19 @@ while [ "$((shipped + ${#STAGED[@]}))" -lt "$MAX_CHUNKS" ]; do
   jobs=$(((n + BUNDLE - 1) / BUNDLE))
   if [ -z "$QWEN_PLAN" ]; then
     log "$chunk: copying its files to the download tree, outside the step lock"
-    copy_files "$((jobs + 5))" || stop "$?"
+    copy_files "$((jobs + 5))" || rc=$?
+    if [ "$rc" -eq 64 ]; then
+      # Such an image submits the whole campaign, so no other chunk may be staged before it does.
+      log "this server image copies the files while it submits; one chunk a submission"
+      SUBMIT_CHUNKS=1
+    elif [ "$rc" -ne 0 ]; then
+      stop "$rc"
+    fi
   fi
-  STAGED+=("$chunk") STAGED_JOBS=$((STAGED_JOBS + jobs))
+  STAGED+=("$chunk") STAGED_JOBS=$((STAGED_JOBS + jobs)) STAGED_SAMPLES+=("$sample")
   if [ "${#STAGED[@]}" -lt "$SUBMIT_CHUNKS" ] && [ $((shipped + ${#STAGED[@]})) -lt "$MAX_CHUNKS" ] &&
     [ -n "$(next_ready "$chunk")" ]; then
+    rc=0
     submit_staged 60 || rc=$?
     [ "$rc" -eq 0 ] || [ "$rc" -eq 75 ] || exit "$rc"
     [ "$rc" -ne 75 ] || log "the step lock is held; ${STAGED[*]}: submitted with the next chunk"

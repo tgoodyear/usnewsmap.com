@@ -1,6 +1,7 @@
 """Exercise the shipper's Qwen admission forwarding without network or live state."""
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 import shutil
@@ -54,6 +55,12 @@ if "--max-units" in args:
     codes = codes.split(",")
     with counter.open("a") as f:
         f.write(".")
+    # A chunk with a damaged unit that staging it repairs: a call that names it, or names no chunk
+    # and so takes the whole campaign, fails until then.
+    damaged = os.environ.get("SHIP_TEST_DAMAGED_CHUNK")
+    if damaged and not (root / "repaired").exists() and (
+            any(f"/{damaged}/" in arg for arg in args) or not any("/incoming/" in arg for arg in args)):
+        sys.exit(1)
     sys.exit(int(codes[min(counter.stat().st_size, len(codes)) - 1]))
 locked = os.environ.get("SHIP_TEST_LOCKED_STEP")
 only = os.environ.get("SHIP_TEST_LOCKED_CHUNK", "")
@@ -61,6 +68,9 @@ if locked and locked in args and any(only in arg for arg in args):
     print(os.environ.get("SHIP_TEST_LOCKED_MESSAGE",
                          "error: another bridge step is running on this host"), file=sys.stderr)
     sys.exit(1)
+if "quality-stage" in args and not os.environ.get("SHIP_TEST_UNREPAIRABLE") and any(
+        f"/{os.environ.get('SHIP_TEST_DAMAGED_CHUNK')}/" in arg for arg in args):
+    (root / "repaired").touch()
 if "df" in args:
     print("Avail\\n100")
     if "/srv/usnm-boinc/project/quality" in args:
@@ -588,15 +598,53 @@ esac
         calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
         copy, submit = (c for c in calls if "--max-units" in c)
         plain = "quality submit --root /project/quality/test --project /project/usnmocr --max-units 6"
+        mine = plain + " --sample /project/quality/test/incoming/c00001/sample.jsonl"
         new = "--files-only --files-prechecked"
-        self.assertEqual(self.server_script(copy, new), (0, [plain + " --files-only"]))
-        self.assertEqual(self.server_script(submit, new), (0, [plain + " --files-prechecked"]))
+        self.assertEqual(self.server_script(copy, new), (0, [mine + " --files-only"]))
+        self.assertEqual(self.server_script(submit, new), (0, [mine + " --files-prechecked"]))
         # An image from before the flags submits as it always did, and is never asked to copy.
-        self.assertEqual(self.server_script(copy, ""), (0, []))
+        self.assertEqual(self.server_script(copy, ""), (64, []))
         self.assertEqual(self.server_script(submit, ""), (0, [plain]))
         # Either one's failure reaches the shipper.
         self.assertEqual(self.server_script(copy, new, submit_exit=3)[0], 3)
         self.assertEqual(self.server_script(submit, new, submit_exit=3)[0], 3)
+
+    def test_an_image_without_the_flags_submits_one_chunk_at_a_time(self):
+        self.env.update(SHIP_TEST_COPY_EXIT="64", SHIP_TEST_SUBMIT_EXIT="0")
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "2", "--submit-chunks", "2"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.submits(), [("1800", "6"), ("1800", "6")])
+        self.assertEqual(self.left(), [])
+
+    def chunks_of(self, kind):
+        """The chunks each `copy` or `submit` call names, in order."""
+        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
+        return [re.findall(r"/incoming/(c\d{5})/", " ".join(c)) for c in calls
+                if "--max-units" in c and ("flock" in c) == (kind == "submit")]
+
+    def test_a_damaged_unit_of_a_later_chunk_waits_for_that_chunk(self):
+        # Both chunks were staged by a run whose lock stayed held, then a crash damaged a unit of the
+        # second. Its bundles are there before this run stages it.
+        self.env["SHIP_TEST_DAMAGED_CHUNK"] = "c00002"
+        for codes, submits in (("0", [["c00001"], ["c00002"]]), ("75,0", [["c00001"], ["c00001", "c00002"]])):
+            with self.subTest(codes=codes):
+                for name in ("calls.jsonl", "submits", "copies", "repaired"):
+                    (self.root / name).unlink(missing_ok=True)
+                self.env["SHIP_TEST_SUBMIT_EXIT"] = codes
+                result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3", "--submit-chunks", "3"])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.chunks_of("copy"), [["c00001"], ["c00002"]])
+                self.assertEqual(self.chunks_of("submit"), submits)
+                self.assertEqual(self.left(), [])
+
+    def test_a_unit_that_cannot_be_copied_never_holds_back_an_earlier_chunk(self):
+        self.env.update(SHIP_TEST_DAMAGED_CHUNK="c00002", SHIP_TEST_UNREPAIRABLE="1",
+                        SHIP_TEST_SUBMIT_EXIT="75,0")
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3", "--submit-chunks", "3"])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.chunks_of("submit"), [["c00001"], ["c00001"]])
+        self.assertEqual([s for s in self.steps() if s[0] == "free"], [("free", "c00001")])
+        self.assertEqual(self.left(), ["c00002"])
 
     def submits(self):
         calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]

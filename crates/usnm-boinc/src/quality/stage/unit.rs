@@ -29,7 +29,7 @@ pub(super) fn bundle_names(units_dir: &Path) -> anyhow::Result<Vec<String>> {
 }
 
 /// The page a bundle's name starts with: `bundle-<n>-<doc_id>`.
-pub(super) fn first_doc(name: &str) -> Option<&str> {
+pub(in crate::quality) fn first_doc(name: &str) -> Option<&str> {
     name.strip_prefix("bundle-")?
         .split_once('-')
         .map(|(_, d)| d)

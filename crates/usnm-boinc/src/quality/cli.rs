@@ -114,6 +114,11 @@ pub enum QualityCommands {
         /// Ordered JSON array of source doc_ids; never publish unrelated pending jobs.
         #[arg(long)]
         members: Option<PathBuf>,
+        /// Only the units that hold pages of this staging sample (JSONL), which are the ones
+        /// staging it checks and repairs. Give it again for each further sample. Without it, every
+        /// staged unit of the root.
+        #[arg(long, conflicts_with = "members")]
+        sample: Vec<PathBuf>,
         #[arg(long)]
         root: PathBuf,
         #[arg(long)]
@@ -568,6 +573,7 @@ pub async fn run(command: QualityCommands) -> anyhow::Result<()> {
             root,
             project,
             max_units,
+            sample,
             files_only,
             files_prechecked,
         } => {
@@ -576,6 +582,7 @@ pub async fn run(command: QualityCommands) -> anyhow::Result<()> {
                     root,
                     project,
                     max_units,
+                    samples: sample,
                     files: match (files_only, files_prechecked) {
                         (true, _) => x::submit::Files::Only,
                         (false, true) => x::submit::Files::Prechecked,
