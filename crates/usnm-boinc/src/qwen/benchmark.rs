@@ -2199,6 +2199,7 @@ mod tests {
             target: super::super::submit::Target::Container,
             model_dir: None,
             models: super::super::submit::Models::Verify,
+            before_opening: false,
             large_units: false,
         };
         std::fs::write(&path, "changed notices").unwrap();

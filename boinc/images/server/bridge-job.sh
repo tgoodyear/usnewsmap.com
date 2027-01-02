@@ -129,6 +129,8 @@
 #                               [QWEN_MODELS_PRECHECKED=1] (a qwen-models step has just run, so
 #                               model files that have not changed since are not read again;
 #                               onprem-step.sh runs that step before it takes the step lock)
+#                               [QWEN_BEFORE_OPENING=1] (send although every plan class for the
+#                               target is closed; only for a set whose range is opened next)
 #                               [QWEN_LARGE_UNITS=1] (--large-units: also submit units that app
 #                               versions up to 1.23 refuse; without it, or with a container
 #                               target, such a unit stops the step)
@@ -1398,6 +1400,11 @@ case "$step" in
       0) ;;
       1) submit_args+=(--models-prechecked) ;;
       *) fail "QWEN_MODELS_PRECHECKED must be 0 or 1" ;;
+    esac
+    case "${QWEN_BEFORE_OPENING:-0}" in
+      0) ;;
+      1) submit_args+=(--before-opening) ;;
+      *) fail "QWEN_BEFORE_OPENING must be 0 or 1" ;;
     esac
     case "${QWEN_LARGE_UNITS:-0}" in
       0) ;;

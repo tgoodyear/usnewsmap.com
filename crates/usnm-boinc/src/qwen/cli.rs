@@ -214,6 +214,10 @@ pub enum QwenCommands {
         /// that has, and fail on one that is missing or wrong.
         #[arg(long)]
         models_prechecked: bool,
+        /// Submit although every plan class that could take these units is closed. Only for a set
+        /// whose range is opened straight after: until then nobody is given its work.
+        #[arg(long)]
+        before_opening: bool,
         /// Submit units that app versions up to 1.23 refuse: a sample bundle over 256 crops,
         /// or any unit over 512 KiB of qwen.json or 14,400 s. Without it such a unit stops the submission. Pass it once
         /// every version that takes the target's batch is newer. The container targets refuse such
@@ -566,6 +570,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
             model_dir,
             models_only,
             models_prechecked,
+            before_opening,
             large_units,
         } => {
             let opts = x::submit::Options {
@@ -579,6 +584,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
                 } else {
                     x::submit::Models::Verify
                 },
+                before_opening,
                 large_units,
             };
             if models_only {

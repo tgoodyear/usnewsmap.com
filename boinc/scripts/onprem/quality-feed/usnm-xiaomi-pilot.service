@@ -13,6 +13,7 @@ Type=oneshot
 #   PILOT_ARGS="--state ... --pilot-dir ... --root ... --quality-root ... --project ...
 #     --spool ... --crop-states ... --held ... --seen ... --engine-image sha256:...
 #     --engine-llama ... --engine-weights ... --dsn-file ... --log ..."
+#   with --before-opening added while the page classes are closed and wait for the first chunk,
 # and, to name a collector other than usnm-boinc on the PATH, PILOT_BINARY.
 EnvironmentFile=/etc/usnm/xiaomi-pilot.env
 Environment=PILOT_BINARY=usnm-boinc

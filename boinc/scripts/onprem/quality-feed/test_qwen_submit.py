@@ -168,6 +168,16 @@ class PhaseTest(unittest.TestCase):
         # Under the step lock, admission takes counts only and never walks the roots' jobs.
         self.assertEqual(self.walks, [False])
 
+    def test_only_a_submission_passes_on_that_its_range_is_opened_later(self):
+        for phase, passed in (("publish", True), ("prepare", False)):
+            with self.subTest(phase=phase):
+                self.calls.clear()
+                self.run_main("--phase", phase, "--prompt-version", "3", "--before-opening")
+                self.assertEqual("--before-opening" in self.calls[-1], passed)
+        self.calls.clear()
+        self.run_main("--phase", "publish", "--prompt-version", "3")
+        self.assertNotIn("--before-opening", self.calls[-1])
+
     def test_publish_counts_the_staged_units_when_bundling(self):
         admitted, _ = self.run_main("--phase", "publish", "--prompt-version", "3", bundle=4, unsent=3)
         (submit,) = self.calls

@@ -71,6 +71,15 @@ class BoincResult {static function enum($where){if(getenv('FIXTURE_DB_DELAY'))sl
 class BoincDb {
  static function get(){return new self();}function count($table,$where){return 0;}
  function do_query($sql){
+  // The helper's report of unsent work, read in a process of its own.
+  if(str_starts_with($sql,'SELECT /*+ MAX_EXECUTION_TIME')){
+   if(!getenv('FIXTURE_UNSENT'))throw new RuntimeException('no inventory');
+   if(getenv('FIXTURE_UNSENT')==='slow')sleep(60);
+   $set=json_decode(getenv('FIXTURE_UNSENT'),true);
+   return new class($set[str_contains($sql,'app_version av')?'versions':'units']) {
+    function __construct(private $rows){}function fetch_assoc(){return array_shift($this->rows);}
+   };
+  }
   file_put_contents(__DIR__.'/../../guard-queries.jsonl',json_encode($sql)."\\n",FILE_APPEND);
   if(getenv('FIXTURE_LOCK_FAILURE')&&str_starts_with($sql,'LOCK TABLES'))
    throw new RuntimeException('fixture database lock refused');
@@ -657,6 +666,37 @@ class BoincDb {
         self.assertEqual(preview.returncode, 0, preview.stderr)
         self.assertFalse((self.project / "guard-queries.jsonl").exists())
         self.assertEqual(self.policy.read_bytes(), before)
+
+    @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
+    def test_unsent_work_left_behind_is_reported_and_never_stops_the_controller(self):
+        versions = [{"version_num": "115", "plan_class": name, "platformid": "1", "min_version": "0"}
+                    for name in ("intel_vulkan_8b", "nvidia_vulkan_8b")]
+        unsent = [{"id": str(number), "batch": "8", "app_version_num": "0", "unsent": "2"}
+                  for number in (90, 100, 101)]
+        known = json.dumps({"versions": versions, "units": unsent})
+        unknown = {"status": "unknown", "workunits": None, "results": None, "ids": []}
+        # One read a tick: the whole tick has 20 seconds, so --apply doesn't read again.
+        not_read = unknown | {"status": "not_read"}
+        closed, text = self.policy.read_bytes(), HELPER.read_text()
+        limit = "const STRANDED_READ_SECONDS = 3;"
+        self.assertEqual(text.count(limit), 1)
+        self.args.helper = self.root / "helper.php"
+        # The time limit is set so a busy runner can't reach it, or so a slow read does at once.
+        for value, seconds, report in ((known, 60, {"status": "ok", "workunits": 1, "results": 2, "ids": [90]}),
+                                       ("", 60, unknown), ("slow", 1, unknown)):
+            with self.subTest(value=value[:5]):
+                self.args.helper.write_text(text.replace(limit, limit.replace("3", str(seconds))))
+                self.args.helper_sha256 = R.sha(self.args.helper.read_bytes())
+                shutil.rmtree(self.project / "ops-issue-559", ignore_errors=True)
+                self.policy.write_bytes(closed)
+                with patch.object(R, "read_database", return_value=self.database), \
+                        patch.dict(os.environ, {"FIXTURE_UNSENT": value}):
+                    receipt = R.run(self.args)
+                self.assertEqual(receipt["status"], "refilled-finite-window")
+                self.assertEqual(receipt["preview"]["stranded_unsent_workunits"], report)
+                self.assertEqual(receipt["applied"]["stranded_unsent_workunits"], not_read)
+                journal = json.loads(Path(receipt["applied"]["journal"]).read_text())
+                self.assertEqual(journal["stranded_unsent_workunits"], not_read)
 
     @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
     def test_drained_window_advances_with_cumulative_budget_then_closes(self):

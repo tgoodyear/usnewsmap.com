@@ -462,6 +462,7 @@ def _ship_subsets(a):
                       "--engine-plan", a.qwen_engine_plan, "--models", a.qwen_models,
                       "--prompt-version", str(version),
                       *(["--allow-english"] if getattr(a, "allow_english", False) and version == 5 else []),
+                      *(["--before-opening"] if getattr(a, "before_opening", False) else []),
                       "--max-ready", str(a.qwen_max_ready),
                       "--max-unresolved", str(a.max_unresolved), "--min-free-gb", str(a.min_free_gb)]
             script = (inspect.getsource(shipment.locked_transaction)
@@ -539,6 +540,8 @@ def ship_main():
     ap.add_argument("--prompt-version", type=int, choices=(1, 2, 3, 4, 5), default=1)
     ap.add_argument("--qwen-allow-english", dest="allow_english", action="store_true",
                     help="With --prompt-version 5: a Xiaomi-OCR-0 root may take English pages (#1867)")
+    ap.add_argument("--qwen-before-opening", dest="before_opening", action="store_true",
+                    help="submit although every plan class for the units is closed; open the range straight after")
     ap.add_argument("--yiddish-prompt-version", type=int, choices=(1, 2, 3, 4), default=4)
     ap.add_argument("--readers", default="loc-hist,as,ours-ndlocr,ours-paddle,ours-surya,ours-tesseract")
     ap.add_argument("--bundle-size", type=int, default=200)

@@ -16,7 +16,9 @@ One run does, in order:
               reason is in the state file.
   4. submit   when fewer than --max-in-flight pages are staged and unsettled, stages the next
               members chunk (`qwen stage --page-mode`) and submits it, two results a unit
-              (`qwen submit --target native-xiaomi-page`, the create_work quorum of 2).
+              (`qwen submit --target native-xiaomi-page`, the create_work quorum of 2). Submit
+              refuses while every page class is closed or missing; --before-opening sends the
+              chunk anyway, for a range opened over it straight after.
   5. log      one JSON line on stdout and in --log.
 
 Stop conditions (the first that holds is written to the state as `stopped`):
@@ -25,7 +27,9 @@ Stop conditions (the first that holds is written to the state as `stopped`):
   invalid-share  once --min-returned units have come back, more than --max-invalid-share of
                  them are invalid (the canonical result unfinished or no agreeing pair, BOINC
                  gave the unit up, or a page of it was refused at assembly).
-  no-return      no page has come back for --stall-hours (default 48) while some are out.
+  no-return      no page has come back for --stall-hours (default 48) while some are out,
+                 counted from the last return or the last submission, whichever is later. A
+                 chunk's staged units that were never submitted are not out.
 
 Nothing here writes ocr-local, ocr-out or the search index: the pages are held, and the
 collector refuses a held root under any of them. Loading the rows into usnm_quality is
@@ -39,6 +43,7 @@ without reserving its capacity again).
 """
 import argparse
 import datetime
+import glob
 import json
 import os
 import subprocess
@@ -86,9 +91,31 @@ def chunks(pilot_dir):
     return sorted(n for n in os.listdir(pilot_dir) if n.startswith("members-") and n.endswith(".json"))
 
 
+def chunk_pages_staged(a, name):
+    """(never submitted, submitted or perhaps submitted) pages of a members chunk's staged units,
+    read from the units themselves: the chunk may be staged in part, or not at all. page-collect
+    counts both as pending. `qwen submit` leaves `submitting` in a unit before create_work and
+    `submitted` after it."""
+    with open(os.path.join(a.pilot_dir, name), encoding="utf-8") as f:
+        members = set(json.load(f))
+    unsent = sent = 0
+    for path in glob.glob(os.path.join(glob.escape(a.root), "units", "*", "qwen.json")):
+        with open(path, encoding="utf-8") as f:
+            job = json.load(f)
+        if job.get("page_mode") is None:
+            continue
+        pages = sum(page["doc_id"] in members for page in job.get("pages") or [job])
+        if any(os.path.lexists(os.path.join(os.path.dirname(path), m)) for m in ("submitting", "submitted")):
+            sent += pages
+        else:
+            unsent += pages
+    return unsent, sent
+
+
 def decide(summary, state, total, now, min_returned=MIN_RETURNED,
-           max_invalid_share=MAX_INVALID_SHARE, stall_hours=STALL_HOURS, staged_all=False):
-    """The stop reason, or None. `summary` is page-collect's."""
+           max_invalid_share=MAX_INVALID_SHARE, stall_hours=STALL_HOURS, staged_all=False, unsent=0):
+    """The stop reason, or None. `summary` is page-collect's. `unsent` pages are staged but were
+    never submitted: page-collect counts them as pending, and no result can come back for them."""
     pages = summary.get("pages", 0)
     pending = summary.get("pages_pending", 0)
     returned = pages - pending
@@ -100,8 +127,9 @@ def decide(summary, state, total, now, min_returned=MIN_RETURNED,
         return "all-settled"
     if units_returned >= min_returned and units_invalid > max_invalid_share * units_returned:
         return "invalid-share"
-    since = parse_time(state.get("last_return_at") or state.get("started_at"))
-    if pending > 0 and returned <= state.get("last_returned", 0) \
+    since = max(parse_time(state[key]) for key in ("started_at", "last_return_at", "last_submitted_at")
+                if state.get(key))
+    if pending > unsent and returned <= state.get("last_returned", 0) \
             and (now - since).total_seconds() > stall_hours * 3600:
         return "no-return"
     return None
@@ -134,7 +162,8 @@ def submit_chunk(a, name, run=run_cmd):
          "--engine-llama", a.engine_llama, "--engine-weights", a.engine_weights,
          "--max-pages", str(a.chunk_pages), "--flush-short"])
     out = run([a.binary, "qwen", "submit", "--target", "native-xiaomi-page", "--members", members,
-               "--root", a.root, "--project", a.project, "--max-units", str(a.chunk_pages)])
+               "--root", a.root, "--project", a.project, "--max-units", str(a.chunk_pages),
+               *(["--before-opening"] if a.before_opening else [])])
     return submit_summary(out)
 
 
@@ -173,10 +202,14 @@ def step(a, now=None, run=run_cmd):
     in_flight = summary.get("pages_pending", 0)
     staged_all = state["next_chunk"] >= len(names)
     if "stopped" not in state:
+        # An active chunk's submit was refused or failed, so some or all of its units never went out.
+        unsent = chunk_pages_staged(a, state["active_chunk"])[0] if "active_chunk" in state else 0
         reason = decide(summary, state, a.total, now, a.min_returned, a.max_invalid_share,
-                        a.stall_hours, staged_all)
+                        a.stall_hours, staged_all, unsent)
         if reason:
             state["stopped"] = {"reason": reason, "at": now.isoformat(), "returned": returned}
+    # Saved with the chunk below too: a submit that fails must not make the next run see this return again.
+    state["last_returned"] = returned
     action = "none"
     if "stopped" in state:
         action = "stopped"
@@ -196,7 +229,18 @@ def step(a, now=None, run=run_cmd):
         # does not reserve the allowance a second time.
         state["active_chunk"] = name
         save_state(a.state, state)
-        got = submit_chunk(a, name, run)
+        sent = chunk_pages_staged(a, name)[1]
+        try:
+            got = submit_chunk(a, name, run)
+        except BaseException:
+            # A submit that failed partway may have sent units, and their 48 hours start now.
+            if chunk_pages_staged(a, name)[1] > sent:
+                state["last_submitted_at"] = now.isoformat()
+                save_state(a.state, state)
+            raise
+        # A retry that finds nothing left to send must not set the clock again.
+        if got.get("submitted", 0) > 0 or chunk_pages_staged(a, name)[1] > sent:
+            state["last_submitted_at"] = now.isoformat()
         if got.get("uncertain", 0) != 0:
             # Not every unit has a `submitted` receipt: keep the chunk active and say which.
             state["unresolved"] = {"chunk": name, "uncertain": got.get("uncertain"), "at": now.isoformat()}
@@ -205,7 +249,6 @@ def step(a, now=None, run=run_cmd):
             state["next_chunk"] += 1
             state.pop("active_chunk", None)
             action = f"submitted {name}"
-    state["last_returned"] = returned
     save_state(a.state, state)
     return {"at": now.isoformat(), "action": action, "chunk": state["next_chunk"], "chunks": len(names),
             "returned": returned, "in_flight": in_flight, "held": summary.get("held", 0),
@@ -237,6 +280,8 @@ def parser():
     ap.add_argument("--engine-llama", required=True)
     ap.add_argument("--engine-weights", required=True)
     ap.add_argument("--chunk-pages", type=int, default=500, help="pages a run stages and submits at most")
+    ap.add_argument("--before-opening", action="store_true",
+                    help="submit although every page class is closed or missing; open the range straight after")
     ap.add_argument("--max-in-flight", type=int, default=1500, help="staged pages waiting for a result, at most")
     ap.add_argument("--min-returned", type=int, default=MIN_RETURNED)
     ap.add_argument("--max-invalid-share", type=float, default=MAX_INVALID_SHARE)

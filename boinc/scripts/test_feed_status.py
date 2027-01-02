@@ -475,6 +475,43 @@ class DurationTest(unittest.TestCase):
             self.assertEqual((checks["wrapper_stops"]["state"], checks["wrapper_stops"]["reason"]), (state, reason))
         self.assertNotEqual(checks["collection"]["state"], "healthy")
 
+    def test_unsendable_work_is_opt_in_and_fires_after_its_hold(self):
+        # 121 workunits sat outside every workunit range for weeks while the totals counted them.
+        self.assertNotIn("unsendable_work", self.tick(0))
+        self.state = {}
+        clean = {"status": "ok", "reason": None, "workunits": 0, "results": 0, "oldest_created_at": None,
+                 "groups": [], "sendable": {"usnm_ocr": 40, "usnm_qwen": 2}}
+        self.facts["unsendable_work"] = clean
+        found = self.tick(0)["unsendable_work"]
+        self.assertEqual((found["state"], found["workunits"], found["sendable"]), ("healthy", 0, 42))
+        self.facts["unsendable_work"] = clean | {
+            "workunits": 121, "results": 130, "oldest_created_at": NOW - 35 * 86400, "groups": [
+                {"app": "usnm_qwen", "batch": 108, "workunits": 121, "results": 130,
+                 "oldest_created_at": NOW - 35 * 86400}]}
+        for at in range(60, 60 + F.UNSENDABLE_HOLD_S, 60):
+            self.assertEqual(self.tick(at)["unsendable_work"]["state"], "pending")
+        at = 60 + F.UNSENDABLE_HOLD_S
+        found = self.tick(at)["unsendable_work"]
+        self.assertEqual({key: found[key] for key in ("state", "reason", "workunits", "results", "seconds", "batches",
+                                                      "sendable", "sendable_by_app")},
+                         {"state": "firing", "reason": "no_version_takes_it", "workunits": 121, "results": 130,
+                          "seconds": 35 * 86400 + at, "batches": ["usnm_qwen batch 108: 121"], "sendable": 42,
+                          "sendable_by_app": {"usnm_ocr": 40, "usnm_qwen": 2}})
+        metrics = F.metrics(self.document)
+        self.assertIn('boinc_feed_workunits{check="unsendable_work"} 121', metrics)
+        self.assertIn('boinc_feed_sendable{check="unsendable_work"} 42', metrics)
+        for reason in ("not_reported", "server_unavailable", "policy_unsupported"):
+            self.facts["unsendable_work"] = clean | {"status": "unknown", "reason": reason, "sendable": None}
+            at += 60
+            found = self.tick(at)["unsendable_work"]
+            self.assertEqual((found["state"], found["reason"]), ("unknown", reason))
+        self.assertIn("unsendable_work", F.MAINTENANCE_NAMES)
+
+    def test_main_timer_stopped_shows_the_sendable_number_when_the_source_has_it(self):
+        self.facts["main_timer_stopped"] = {"timer_active": True, "unsent": 5, "sendable": 3}
+        found = self.tick(0)["main_timer_stopped"]
+        self.assertEqual((found["state"], found["unsent"], found["sendable"]), ("healthy", 5, 3))
+
     def test_gpu_unusable_is_opt_in_and_fires_after_its_hold(self):
         # #1698: a client that found no GPU at its start left it idle until someone looked.
         self.assertNotIn("gpu_unusable", self.tick(0))

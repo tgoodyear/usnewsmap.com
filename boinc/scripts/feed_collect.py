@@ -84,6 +84,12 @@ WRAPPER_STOPS_WINDOW_S, WRAPPER_STOPS_MAX_WINDOW_S = 86400, 7 * 86400
 WRAPPER_STOPS_SETTLE_S = 300
 WRAPPER_STOPS_TIMEOUT = 1500
 WRAPPER_VERSION = re.compile(r"[a-z0-9_]{1,60} [0-9]{1,6}")
+# Unsent work that no live app version can take, whatever the computer. 121 workunits sat unsent for
+# up to five weeks outside every workunit range while the queue totals counted them. A range is opened
+# after the submit, which can take about an hour, so a workunit counts only once it is this old.
+UNSENDABLE_GRACE_S = 6 * 3600
+UNSENDABLE_STATUSES = ("ok", "unknown")
+MAX_UNSENDABLE_GROUPS = 16
 GUARD_UNAVAILABLE = {"status": "unknown", "reason": "guard_unavailable", "app_ids": []}
 # The plan policy against the newest native cohort journal (#1715): native-qwen-cohort.php writes a
 # record to <project>/ops-issue-559/native-cohort before each policy change, with the classes the
@@ -752,6 +758,8 @@ def valid(document, now, kind):
                 raise ValueError("root disk free space over its size")
         if "wrapper_stops" in document:
             validate_wrapper_stops(document["wrapper_stops"], now)
+        if "unsendable_work" in document:
+            validate_unsendable(document["unsendable_work"], now)
         if "general_admission" in document:
             record = document["general_admission"]
             if (not isinstance(record, dict) or set(record) != {"status", "reason", "plan_classes"}
@@ -880,7 +888,7 @@ $apps = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ a.name,a.id,a.min_version,
 $versions = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ a.name AS app,
     av.id,av.version_num,av.plan_class,p.name AS platform
     FROM app_version av JOIN app a ON a.id=av.appid JOIN platform p ON p.id=av.platformid
-    WHERE av.deprecated=0 AND a.name IN ('usnm_ocr','usnm_qwen')");
+    WHERE av.deprecated=0 AND a.deprecated=0 AND p.deprecated=0 AND a.name IN ('usnm_ocr','usnm_qwen')");
 $preferences = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ h.id,h.venue,u.project_prefs
     FROM host h JOIN user u ON u.id=h.userid LIMIT 8001");
 // assignment has no index on workunitid, so its rows are counted in one pass and joined. A
@@ -889,7 +897,7 @@ $preferences = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ h.id,h.venue,u.proje
 // The join read 4,175 unsent workunits and 11,049 assignments in 0.05 s on the production
 // database (three runs, 8 Dec 2026), so the 24,000-row ceiling is far inside the 5 s limit.
 $units = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ a.name AS app,w.id,w.batch,
-    w.app_version_num,w.hr_class,w.rsc_memory_bound,w.rsc_disk_bound,
+    w.create_time,w.app_version_num,w.hr_class,w.rsc_memory_bound,w.rsc_disk_bound,
     COUNT(*) AS unsent,
     IFNULL(MAX(x.n),0) AS assignments,
     (SELECT JSON_ARRAYAGG(r2.hostid) FROM result r2 WHERE r2.workunitid=w.id
@@ -1293,6 +1301,108 @@ def validate_wrapper_stops(record, now):
         raise ValueError("wrapper stops from the future")
 
 
+def batch_ranges(name, plan):
+    """The batches a plan class takes, as (first, last) ranges. A class that sets neither bound follows
+    the patched scheduler's own table (patch-server-apple-gpu.py), which never refuses batch 0.
+    batch-rule-cases.json tests it here and in every other copy."""
+    first, last = int(plan.get("min_batch") or 0), int(plan.get("max_batch") or 0)
+    if not first and not last:
+        if plan.get("docker", "0").strip() in ("", "1"):
+            expected = {"docker_mt_2b": 12, "docker_nvidia_cuda_8b": 18, "docker_intel_opencl_4b": 104}.get(name, 1)
+        else:
+            expected = 8 if "_8b" in name else 2 if "_2b" in name or name == "mt" else 0
+        if expected:
+            # The plain class also takes the trial readings' batch.
+            return ((0, 0), (expected, expected)) + (((7301, 7301),) if name == "docker" and expected == 1 else ())
+    return (first, last or 2**63),
+
+
+def version_windows(database):
+    """What each loaded app version takes by workunit: {app: {(version number, first and last
+    workunit, first and last batch)}}. Loaded as host_profile reads it: every live version at or above
+    the app's min_version when that is set, otherwise the highest of each platform and plan class."""
+    loaded, windows = {}, {}
+    for version in database["versions"]:
+        key = version["app"], version["platform"], version["plan_class"]
+        loaded.setdefault(key, set()).add(version["version_num"])
+    for (app, _, name), numbers in loaded.items():
+        if name and name not in database["plans"]:
+            continue  # the scheduler sends nothing for a class the policy doesn't have
+        plan = database["plans"][name] if name else {}
+        low, high = (int(plan.get(key) or 0) for key in ("min_wu_id", "max_wu_id"))
+        minimum = database["minimum_versions"][app]
+        for number in (n for n in numbers if n >= minimum) if minimum else (max(numbers),):
+            windows.setdefault(app, set()).update(
+                (number, low, high or 2**63, first, last) for first, last in batch_ranges(name, plan))
+    return windows
+
+
+def unsendable_work(database, created, now):
+    """Unsent workunits that no loaded app version can take, whatever the computer: outside every
+    version's workunit and batch range, or pinned to a version number that isn't loaded. Targeted
+    (assigned) work is in neither count. Only workunits older than UNSENDABLE_GRACE_S are counted as the fault.
+    `sendable` is each app's unsent results without the ones that can't be sent, of any age."""
+    record = {"status": "ok", "reason": None, "workunits": 0, "results": 0, "oldest_created_at": None,
+              "groups": [], "sendable": {app: 0 for app in APP_NAMES}}
+    try:
+        windows = version_windows(database)
+    except (ValueError, KeyError, TypeError):
+        return record | {"status": "unknown", "reason": "policy_unsupported", "sendable": None}
+    groups = {}
+    for unit in database["units"]:
+        app, number = unit["app"], unit["app_version_num"]
+        if unit["assignments"]:
+            continue
+        if any(
+                number in (0, version) and low <= unit["id"] <= high and first <= unit["batch"] <= last
+                for version, low, high, first, last in windows.get(app, ())):
+            record["sendable"][app] += unit["unsent"]
+        elif now - created[unit["id"]] > UNSENDABLE_GRACE_S:
+            group = groups.setdefault((app, unit["batch"]), {
+                "app": app, "batch": unit["batch"], "workunits": 0, "results": 0,
+                "oldest_created_at": created[unit["id"]]})
+            group["workunits"] += 1
+            group["results"] += unit["unsent"]
+            group["oldest_created_at"] = min(group["oldest_created_at"], created[unit["id"]])
+    if groups:
+        record["workunits"] = sum(g["workunits"] for g in groups.values())
+        record["results"] = sum(g["results"] for g in groups.values())
+        record["oldest_created_at"] = min(g["oldest_created_at"] for g in groups.values())
+        record["groups"] = sorted(groups.values(), key=lambda g: (-g["workunits"], g["app"], g["batch"]))[
+            :MAX_UNSENDABLE_GROUPS]
+    return record
+
+
+def validate_unsendable(record, now):
+    if (not isinstance(record, dict) or set(record) != {
+            "status", "reason", "workunits", "results", "oldest_created_at", "groups", "sendable"}
+            or record["status"] not in UNSENDABLE_STATUSES
+            or not isinstance(record["groups"], list) or len(record["groups"]) > MAX_UNSENDABLE_GROUPS
+            or any(not isinstance(group, dict) or group.get("app") not in APP_NAMES or set(group) != {
+                "app", "batch", "workunits", "results", "oldest_created_at"} for group in record["groups"])):
+        raise ValueError("invalid unsendable work")
+    if record["status"] == "unknown":
+        if (not isinstance(record["reason"], str) or not NAME.fullmatch(record["reason"])
+                or record["sendable"] is not None or record["groups"]):
+            raise ValueError("invalid unsendable work")
+        return
+    if (record["reason"] is not None or not isinstance(record["sendable"], dict)
+            or set(record["sendable"]) != set(APP_NAMES)
+            or (natural(record["workunits"]) > 0) != bool(record["groups"])
+            or (record["oldest_created_at"] is None) != (record["workunits"] == 0)
+            or natural(record["results"]) < record["workunits"]
+            or sum(natural(group["workunits"]) for group in record["groups"]) > record["workunits"]):
+        raise ValueError("invalid unsendable work counts")
+    for value in record["sendable"].values():
+        natural(value)
+    for group in record["groups"]:
+        natural(group["batch"])
+        natural(group["results"])
+    if any(natural(row["oldest_created_at"]) > now for row in (record, *record["groups"])
+           if row["oldest_created_at"] is not None):
+        raise ValueError("unsendable work from the future")
+
+
 def server(project, env_file, container=None, container_project="/project/usnmocr", feeder_guard=None,
            cohort_unit=None, cohort_timer=None, handoff_r2_status=None, handoff_r2_timer_unit=None,
            admission_journal=False, root_disk_path=None, wrapper_stops_file=None):
@@ -1314,11 +1424,13 @@ def server(project, env_file, container=None, container_project="/project/usnmoc
             plans[name] = {child.tag: child.text or "" for child in node}
             if len(plans[name]) != len(node) or any(len(child) for child in node):
                 raise ValueError("ambiguous or unsupported policy")
+    created = {}
     with stage("inventory_invalid"):
         for row in data["units"]:
             row["hosts"] = list(set(map(int, json.loads(row["hosts"])))) if row["hosts"] else []
             for field in ("id", "batch", "app_version_num", "hr_class", "unsent", "assignments"):
                 row[field] = int(row[field])
+            created[row["id"]] = int(row.pop("create_time"))  # not exported: the document is near its limit
             for field in ("rsc_memory_bound", "rsc_disk_bound"):
                 row[field] = float(row[field])
         for row in data["versions"]:
@@ -1332,6 +1444,9 @@ def server(project, env_file, container=None, container_project="/project/usnmoc
     with stage("window_invalid"):
         enabled_until = window(env_file)
     data |= {"plans": plans, "enabled_until": enabled_until}
+    data["unsendable_work"] = unsendable_work(data, created, int(time.time()))
+    # Such a version can be sent to nobody, and fresh() refuses a document that has one.
+    data["versions"] = [v for v in data["versions"] if not v["plan_class"] or v["plan_class"] in plans]
     if feeder_guard:
         data["feeder_allocation"] = feeder_allocation(feeder_guard, project, container, container_project)
     if admission_journal:
@@ -2987,6 +3102,11 @@ def collect(config):
     stops_check = config.get("wrapper_stops", False)
     if type(stops_check) is not bool:
         raise ValueError("wrapper_stops must be true or false")
+    # Opt-in: old unsent work that no live app version can take, from the server source's
+    # unsendable_work record. Set it only once the dashboard accepts the check.
+    unsendable_check = config.get("unsendable_work", False)
+    if type(unsendable_check) is not bool:
+        raise ValueError("unsendable_work must be true or false")
     interval = config.get("handoff_r2_interval_s", HANDOFF_R2_INTERVAL_S)
     if type(interval) is not int or not 60 <= interval <= 86400:
         raise ValueError("handoff_r2_interval_s must be a number of seconds from 60 to 86400")
@@ -3162,6 +3282,11 @@ def collect(config):
         facts["wrapper_stops"] = documents.get("server", {}).get(
             "wrapper_stops", {"status": "unknown", "reason": reason, "until": None, "results": 0, "hosts": 0,
                               "versions": []})
+    if unsendable_check:
+        reason = "not_reported" if "server" in documents else "server_unavailable"
+        facts["unsendable_work"] = documents.get("server", {}).get(
+            "unsendable_work", {"status": "unknown", "reason": reason, "workunits": 0, "results": 0,
+                                "oldest_created_at": None, "groups": [], "sendable": None})
     if gpus_check is not None:
         facts["gpu_unusable"] = unusable_gpus(gpus_check, documents)
     if timer_check:
@@ -3173,6 +3298,10 @@ def collect(config):
             "timer_active": active,
             "unsent": sum(unit["unsent"] for unit in documents["server"]["units"] if unit["app"] == "usnm_ocr")
             if "server" in documents else None}
+        # Beside that total, how much of it some live version can take. Absent from an older source.
+        sendable = documents.get("server", {}).get("unsendable_work", {}).get("sendable")
+        if sendable is not None:
+            facts["main_timer_stopped"]["sendable"] = sendable["usnm_ocr"]
     if archive_timer_check:
         # None when the source does not report it, or is down for more than a missing tick.
         facts["archive_timer_stopped"] = {

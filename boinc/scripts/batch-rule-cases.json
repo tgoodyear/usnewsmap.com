@@ -1,0 +1,28 @@
+{
+  "about": "Which batches a plan class takes. The patched scheduler, feed_collect.py, native-qwen-cohort.php and usnm-boinc are all tested against this table. A bound of 0 is not set; `takes` lists every one of `batches` the class takes.",
+  "batches": [0, 1, 2, 7, 8, 9, 12, 18, 104, 108, 109, 7301],
+  "cases": [
+    { "name": "docker", "docker": true, "min_batch": 0, "max_batch": 0, "takes": [0, 1, 7301] },
+    { "name": "docker_mt", "docker": true, "min_batch": 0, "max_batch": 0, "takes": [0, 1] },
+    { "name": "docker_other_8b", "docker": true, "min_batch": 0, "max_batch": 0, "takes": [0, 1] },
+    { "name": "docker_mt_2b", "docker": true, "min_batch": 0, "max_batch": 0, "takes": [0, 12] },
+    { "name": "docker_nvidia_cuda_8b", "docker": true, "min_batch": 0, "max_batch": 0, "takes": [0, 18] },
+    { "name": "docker_intel_opencl_4b", "docker": true, "min_batch": 0, "max_batch": 0, "takes": [0, 104] },
+    { "name": "nvidia_cuda_8b", "docker": false, "min_batch": 0, "max_batch": 0, "takes": [0, 8] },
+    { "name": "nvidia_cuda_2b", "docker": false, "min_batch": 0, "max_batch": 0, "takes": [0, 2] },
+    { "name": "mt", "docker": false, "min_batch": 0, "max_batch": 0, "takes": [0, 2] },
+    {
+      "name": "mt_x08",
+      "docker": false,
+      "min_batch": 0,
+      "max_batch": 0,
+      "takes": [0, 1, 2, 7, 8, 9, 12, 18, 104, 108, 109, 7301]
+    },
+    { "name": "nvidia_cuda_8b", "docker": false, "min_batch": 8, "max_batch": 0, "takes": [8, 9, 12, 18, 104, 108, 109, 7301] },
+    { "name": "nvidia_cuda_8b", "docker": false, "min_batch": 0, "max_batch": 9, "takes": [0, 1, 2, 7, 8, 9] },
+    { "name": "nvidia_cuda_8b", "docker": false, "min_batch": 8, "max_batch": 9, "takes": [8, 9] },
+    { "name": "docker", "docker": true, "min_batch": 2, "max_batch": 0, "takes": [2, 7, 8, 9, 12, 18, 104, 108, 109, 7301] },
+    { "name": "docker", "docker": true, "min_batch": 0, "max_batch": 9, "takes": [0, 1, 2, 7, 8, 9] },
+    { "name": "docker_mt_2b", "docker": true, "min_batch": 108, "max_batch": 108, "takes": [108] }
+  ]
+}

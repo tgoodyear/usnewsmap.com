@@ -29,12 +29,47 @@ pub(super) struct Version {
     pub max_core_version: u32,
 }
 
-/// What `plan_class_spec.xml` asks of a host that its row can show.
+/// What `plan_class_spec.xml` asks of a host that its row can show, and the work it takes.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct PlanClass {
+pub(crate) struct PlanClass {
     pub docker: bool,
     pub min_core_client_version: u32,
     pub max_core_client_version: u32,
+    /// The workunit and batch windows. 0 is no bound, as the scheduler reads it.
+    pub min_wu_id: u32,
+    pub max_wu_id: u32,
+    pub min_batch: u32,
+    pub max_batch: u32,
+}
+
+impl PlanClass {
+    /// Whether the class called `name` takes `batch`. A class that sets neither bound follows the
+    /// patched scheduler's own table (boinc/scripts/patch-server-apple-gpu.py), which never refuses
+    /// batch 0. The cases in boinc/scripts/batch-rule-cases.json test every copy of this rule.
+    pub fn takes_batch(&self, name: &str, batch: i32) -> bool {
+        if self.min_batch == 0 && self.max_batch == 0 && batch > 0 {
+            let expected = match name {
+                "docker_mt_2b" if self.docker => 12,
+                "docker_nvidia_cuda_8b" if self.docker => 18,
+                "docker_intel_opencl_4b" if self.docker => 104,
+                // The plain class also takes the trial readings' batch.
+                "docker" if self.docker && batch == 7301 => 7301,
+                _ if self.docker => 1,
+                _ if name.contains("_8b") => 8,
+                _ if name.contains("_2b") || name == "mt" => 2,
+                _ => return true,
+            };
+            return batch == expected;
+        }
+        u32::try_from(batch).is_ok_and(|batch| {
+            batch >= self.min_batch && (self.max_batch == 0 || batch <= self.max_batch)
+        })
+    }
+
+    /// Whether the workunit window holds no id at all, which is how a class is shipped closed.
+    pub fn is_closed(&self) -> bool {
+        self.max_wu_id != 0 && self.max_wu_id < self.min_wu_id
+    }
 }
 
 /// A host as its last scheduler request left it.
@@ -314,13 +349,17 @@ fn packages_engine(
 }
 
 /// The plan classes of a `plan_class_spec.xml`. The scheduler uses the first of a name.
-fn parse_plan_classes(xml: &str) -> anyhow::Result<BTreeMap<String, PlanClass>> {
+pub(crate) fn parse_plan_classes(xml: &str) -> anyhow::Result<BTreeMap<String, PlanClass>> {
     use quick_xml::{events::Event, Reader};
-    const FIELDS: [&str; 4] = [
+    const FIELDS: [&str; 8] = [
         "name",
         "docker",
         "min_core_client_version",
         "max_core_client_version",
+        "min_wu_id",
+        "max_wu_id",
+        "min_batch",
+        "max_batch",
     ];
     let mut reader = Reader::from_str(xml);
     let mut path: Vec<String> = Vec::new();
@@ -368,6 +407,10 @@ fn parse_plan_classes(xml: &str) -> anyhow::Result<BTreeMap<String, PlanClass>> 
                         "docker" => class.docker = number(&text)? != 0,
                         "min_core_client_version" => class.min_core_client_version = number(&text)?,
                         "max_core_client_version" => class.max_core_client_version = number(&text)?,
+                        "min_wu_id" => class.min_wu_id = number(&text)?,
+                        "max_wu_id" => class.max_wu_id = number(&text)?,
+                        "min_batch" => class.min_batch = number(&text)?,
+                        "max_batch" => class.max_batch = number(&text)?,
                         _ => {}
                     }
                 }
@@ -764,6 +807,46 @@ mod tests {
     }
 
     #[test]
+    fn a_class_takes_the_batches_of_the_schedulers_shared_table() {
+        #[derive(serde::Deserialize)]
+        struct Table {
+            batches: Vec<i32>,
+            cases: Vec<Case>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            docker: bool,
+            min_batch: u32,
+            max_batch: u32,
+            takes: Vec<i32>,
+        }
+        let table: Table = serde_json::from_str(include_str!(
+            "../../../../boinc/scripts/batch-rule-cases.json"
+        ))
+        .unwrap();
+        for case in table.cases {
+            let class = PlanClass {
+                docker: case.docker,
+                min_batch: case.min_batch,
+                max_batch: case.max_batch,
+                ..Default::default()
+            };
+            let taken: Vec<_> = table
+                .batches
+                .iter()
+                .copied()
+                .filter(|&batch| class.takes_batch(&case.name, batch))
+                .collect();
+            assert_eq!(
+                taken, case.takes,
+                "{} {}..{}",
+                case.name, case.min_batch, case.max_batch
+            );
+        }
+    }
+
+    #[test]
     fn plan_class_spec_keeps_the_first_of_a_name_and_boincs_booleans() {
         let classes = parse_plan_classes(SPEC).unwrap();
         assert_eq!(
@@ -780,10 +863,16 @@ mod tests {
                 docker: false,
                 min_core_client_version: 0,
                 max_core_client_version: 80299,
+                ..Default::default()
             }
         );
         let repo = include_str!("../../../../boinc/project/plan_class_spec.xml");
-        assert!(parse_plan_classes(repo).unwrap()["docker"].docker);
+        let shipped = parse_plan_classes(repo).unwrap();
+        assert!(shipped["docker"].docker);
+        assert!(shipped["mt_x08"].is_closed() && shipped["mt_x08"].takes_batch("mt_x08", 110));
+        assert!(!shipped["mt_x08"].takes_batch("mt_x08", 108));
+        let apple = &shipped["apple_gpu_8b"];
+        assert!(!apple.is_closed() && apple.takes_batch("apple_gpu_8b", 9));
         for bad in [
             "<plan_class><name>x</name></plan_class>",
             "<plan_classes><plan_class><name>x</name><docker>yes</docker></plan_class></plan_classes>",

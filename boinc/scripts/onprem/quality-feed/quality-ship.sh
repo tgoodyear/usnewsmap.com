@@ -47,6 +47,9 @@
 #     [--prompt-version 5 [--qwen-allow-english]] (native only: Xiaomi-OCR-0, #1776. Every job
 #     is pinned to it and goes to the _x08 classes as batch 108; --qwen-allow-english lets that
 #     root take English pages, the English pilot of #1867)
+#     [--qwen-before-opening] (native only: submit although every plan class for the units is
+#     closed. Only for a set whose range is opened straight after; needs a submit binary and a
+#     qwen_submit.py that know --before-opening)
 #
 # For each READY chunk under <outbox>/<campaign>/, oldest first, at most --max-chunks a run:
 #  1. Stops while usnm_quality has more than --max-unsent results ready to send (the public
@@ -116,7 +119,7 @@ READERS=loc-hist,as,ours-ndlocr,ours-paddle,ours-surya,ours-tesseract
 BUNDLE=500 MAX_UNSENT=300 MAX_CHUNKS=1 MIN_FREE=40 WHAT_IF=false SUBMIT_CHUNKS=1
 SHARE=/srv/usnm-boinc/project STEP=/usr/local/sbin/usnm-boinc-step
 QWEN_PLAN="" QWEN_MODELS="" QWEN_MAX_READY=1000 MAX_UNRESOLVED=2000 STEP_WINDOW=0
-PROMPT=1 QWEN_ROOT="" YIDDISH_ROOT="" YIDDISH_PROMPT=4 SUBMIT_BINARY="" STAGE_BINARY="" CROP_RULE="" CROP_RES="" REREAD="" QWEN_BUNDLE="" PAGE_RECORDS=""
+PROMPT=1 QWEN_ROOT="" YIDDISH_ROOT="" YIDDISH_PROMPT=4 SUBMIT_BINARY="" STAGE_BINARY="" CROP_RULE="" CROP_RES="" REREAD="" OPENING="" QWEN_BUNDLE="" PAGE_RECORDS=""
 ENGLISH=()
 STATUS_URL="https://boinc.usnewsmap.com/server_status.php?xml=1"
 while [ $# -gt 0 ]; do
@@ -157,6 +160,7 @@ while [ $# -gt 0 ]; do
     --qwen-reread-half) REREAD=1; shift ;;
     --qwen-bundle-size) QWEN_BUNDLE=${2:-}; shift 2 ;;
     --qwen-page-records) PAGE_RECORDS=${2:-}; shift 2 ;;
+    --qwen-before-opening) OPENING=1; shift ;;
     --qwen-allow-english) ENGLISH=(--allow-english); shift ;;
     -h | --help) usage ;;
     *) die "unknown argument: $1" ;;
@@ -200,8 +204,8 @@ done
   die "--qwen-page-records: an absolute /project path, with --qwen-bundle-size"
 if [ -z "$QWEN_PLAN" ] && { [ "$PROMPT" != 1 ] || [ "$QWEN_ROOT" != "$CAMPAIGN" ] || [ -n "$YIDDISH_ROOT" ] ||
   [ -n "$SUBMIT_BINARY" ] || [ -n "$STAGE_BINARY" ] || [ -n "$CROP_RULE" ] || [ -n "$CROP_RES" ] ||
-  [ -n "$QWEN_BUNDLE" ]; }; then
-  die "--prompt-version, the root flags, --qwen-submit-binary, --qwen-stage-binary, --qwen-crop-rule, --qwen-crop-res and --qwen-bundle-size need --qwen-engine-plan"
+  [ -n "$QWEN_BUNDLE" ] || [ -n "$OPENING" ]; }; then
+  die "--prompt-version, the root flags, --qwen-before-opening, --qwen-submit-binary, --qwen-stage-binary, --qwen-crop-rule, --qwen-crop-res and --qwen-bundle-size need --qwen-engine-plan"
 fi
 # Another run holds the lock named $1. A subset run says so in JSON, as qwen_feed.py does: its
 # caller reads a receipt from every run.
@@ -696,7 +700,7 @@ while [ "$((shipped + ${#STAGED[@]}))" -lt "$MAX_CHUNKS" ]; do
       --sample "$sample" --max-pages "$n" "${LIMITS[@]}" --pool-free-bytes "$POOL_FREE" --prompt-version "$version" \
       ${bundle:+--bundle-size "$bundle"} ${bundle:+${PAGE_RECORDS:+--page-records "$PAGE_RECORDS"}} \
       ${SUBMIT_BINARY:+--submit-binary "$SUBMIT_BINARY"} ${STAGE_BINARY:+--stage-binary "$STAGE_BINARY"} ${CROP_RULE:+--crop-rule "$CROP_RULE"} ${CROP_RES:+--crop-res "$CROP_RES"} ${REREAD:+--reread-half} \
-      ${eng[@]+"${eng[@]}"} --phase publish; then
+      ${eng[@]+"${eng[@]}"} ${OPENING:+--before-opening} --phase publish; then
       :
     else
       rc=$?
@@ -784,7 +788,7 @@ if [ "$WHAT_IF" = false ] && [ -n "$QWEN_PLAN" ] && [ -n "$QWEN_BUNDLE" ] && [ "
   owe_verify "$QWEN_ROOT" "$PROMPT"
   if in_ct flock -w "$LOCK_WAIT" -E 75 /run/usnm-boinc-step.lock \
     podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_submit.py \
-    "${held_args[@]}" --pool-free-bytes "$POOL_FREE" --phase publish; then
+    "${held_args[@]}" --pool-free-bytes "$POOL_FREE" ${OPENING:+--before-opening} --phase publish; then
     :
   else
     rc=$?

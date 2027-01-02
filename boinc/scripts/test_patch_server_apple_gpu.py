@@ -5,6 +5,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+import json
 import shutil
 import subprocess
 import sys
@@ -135,6 +136,18 @@ int main() {
             self.assertIn(module.BATCH_CHECK_PATCHED, plan.read_text())
             self.assertEqual(version.read_text(), module.VERSION_CACHE_PATCHED)
 
+    def shared_table(self):
+        """The batch rule cases every other reader of plan_class_spec.xml is tested against."""
+        table = json.loads((Path(module.__file__).parent / "batch-rule-cases.json").read_text())
+        lines = []
+        for case in table["cases"]:
+            docker = str(case["docker"]).lower()
+            lines.append(f'    {{ PC pc{{{case["max_batch"]}, {docker}, "{case["name"]}", 0, 0, {case["min_batch"]}}};')
+            lines += [f"      {{ WU wu{{{batch}}}; assert(infeasible(&pc, &wu) == {str(batch not in case['takes']).lower()}); }}"
+                      for batch in table["batches"]]
+            lines.append("    }")
+        return "\n".join(lines)
+
     @unittest.skipUnless(shutil.which("c++"), "C++ compiler unavailable")
     def test_model_batches_are_exclusive_in_executable_scheduler_gate(self):
         source = r"""
@@ -215,8 +228,9 @@ int main() {
         assert(infeasible(&bounded, &before) && infeasible(&bounded, &after));
         assert(infeasible(&bounded, &wrong));
     }
+TABLE
 }
-""".replace("GATE", module.BATCH_INFEASIBLE_PATCHED)
+""".replace("GATE", module.BATCH_INFEASIBLE_PATCHED).replace("TABLE", self.shared_table())
         with tempfile.TemporaryDirectory() as d:
             binary = str(Path(d) / "scheduler-gate")
             subprocess.run(["c++", "-std=c++17", "-x", "c++", "-", "-o", binary], input=source, text=True, check=True, capture_output=True, cwd=d)

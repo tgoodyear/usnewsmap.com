@@ -159,13 +159,17 @@ WRAPPER_STOPS_MAX_AGE_S = 50 * 3600
 # sets "expected_gpus". BOINC looks for GPUs once, when it starts, so a failed detection lasts until
 # the next restart. Ten minutes leaves time for someone who is already restarting it.
 GPU_UNUSABLE_HOLD_S = 10 * 60
+# Old unsent work that no live app version can take, on only when the config sets "unsendable_work".
+# The collector already waits six hours for a new workunit (UNSENDABLE_GRACE_S), so this hold only
+# covers a window that is being moved.
+UNSENDABLE_HOLD_S = 10 * 60
 # Which source each check waits on (#1698). An unknown check carries the first of its sources
 # that is down as `cause` ("source:server"), and the alert rule raises one alert per cause, not one
 # per check: a server source going down turned six checks unknown, and each was its own email.
 DEPENDS = (
     ("server", ("qwen_refill_window", "usnm_ocr_no_work", "usnm_qwen_no_work", "cpu_shortage",
                 "gpu_shortage", "feeder_allocation", "general_admission", "handoff_r2_copy",
-                "main_timer_stopped", "server_root_disk", "wrapper_stops")),
+                "main_timer_stopped", "server_root_disk", "wrapper_stops", "unsendable_work")),
     ("controller", ("plan_discovery", "main_timer_stopped", "archive_timer_stopped") + CONTROLLER_TICK_CHECKS),
     ("backlog", ("usnm_ocr_no_work", "usnm_qwen_no_work")),
     ("clients", ("cpu_shortage", "gpu_shortage", "gpu_unusable")),
@@ -574,6 +578,9 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None,
     if gpus is not None:
         gpus_since = missing_since(gpus["missing"], previous.get("gpus_missing_since") if continuous else None, now)
         gpu_unusable_check(check, gpus, gpus_since, now)
+    unsendable = facts.get("unsendable_work")
+    if unsendable is not None:
+        unsendable_check(check, unsendable, now)
     stopped = facts.get("main_timer_stopped")
     if stopped is not None:
         main_timer_check(check, stopped)
@@ -707,6 +714,8 @@ def main_timer_check(check, stopped):
     the other value is. Otherwise a value that is missing makes it unknown."""
     active, unsent = stopped["timer_active"], stopped["unsent"]
     known = {} if unsent is None else {"unsent": unsent}
+    if stopped.get("sendable") is not None:
+        known["sendable"] = stopped["sendable"]
     if active is True or (unsent is not None and unsent > 0):
         check("main_timer_stopped", False, **known)
     elif active is None:
@@ -715,7 +724,7 @@ def main_timer_check(check, stopped):
         check("main_timer_stopped", None, reason="unsent_unavailable")
     else:
         check("main_timer_stopped", True, MAIN_TIMER_STOPPED_HOLD_S, generation="timer_stopped",
-              reason="timer_stopped", unsent=0)
+              reason="timer_stopped", **known)
 
 
 def archive_timer_check(check, timers, now):
@@ -786,6 +795,23 @@ def gpu_unusable_check(check, gpus, since, now):
               hosts=len({name.split(":")[0] for name in named}), missing_gpus=named)
     else:
         check("gpu_unusable", None if gpus["unknown"] else False, GPU_UNUSABLE_HOLD_S, reason=gpus["unknown"])
+
+
+def unsendable_check(check, work, now):
+    """unsendable_work: unsent workunits older than the collector's grace time that no live app version
+    can take, from the server source. `seconds` is the age of the oldest, `batches` the largest groups,
+    `sendable` the unsent results that some version can take, by app and in total."""
+    if work["status"] != "ok":
+        check("unsendable_work", None, UNSENDABLE_HOLD_S, reason=work["reason"])
+        return
+    sendable = {"sendable": sum(work["sendable"].values()), "sendable_by_app": work["sendable"]}
+    if not work["workunits"]:
+        check("unsendable_work", False, UNSENDABLE_HOLD_S, workunits=0, results=0, **sendable)
+        return
+    check("unsendable_work", True, UNSENDABLE_HOLD_S, reason="no_version_takes_it", workunits=work["workunits"],
+          results=work["results"], seconds=max(0, now - work["oldest_created_at"]),
+          batches=[f"{group['app']} batch {group['batch']}: {group['workunits']}" for group in work["groups"]],
+          **sendable)
 
 
 def handoff_r2_check(check, copy, now, limits=None):
@@ -1022,7 +1048,7 @@ def metrics(document):
             lines.append(f'boinc_feed_check{{check={label},state="{state}"}} {int(check["state"] == state)}')
         lines.append(f'boinc_feed_condition_seconds{{check={label}}} {check["duration_s"]}')
         for field in ("remaining_s", "backlog", "last_workunit_at", "idle_slots", "eligible_results", "seconds",
-                      "percent", "free_gb", "results", "hosts", "paused_age_s", "p50_s", "threshold_p50_s", "per_hour", "hours_to_cap"):
+                      "percent", "free_gb", "results", "workunits", "unsent", "sendable", "hosts", "paused_age_s", "p50_s", "threshold_p50_s", "per_hour", "hours_to_cap"):
             if check.get(field) is not None:
                 lines.append(f'boinc_feed_{field}{{check={label}}} {check[field]}')
     return "\n".join(lines) + "\n"

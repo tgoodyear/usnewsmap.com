@@ -409,6 +409,17 @@ elif "python3" in args and "-" in args:
             self.assertEqual(call[call.index("--campaign") + 1], "guard-v4")
             self.assertNotIn("--allow-english", call)
 
+    def test_only_the_publication_is_told_that_the_range_is_opened_later(self):
+        for extra in ([], ["--qwen-before-opening"]):
+            with self.subTest(extra=extra):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                result = self.run_ship(["--prompt-version", "5", "--qwen-root", "x08-eng", *extra], langs="ger\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                told = [call for call in self.native_calls() if "--before-opening" in call]
+                self.assertEqual(len(told), len(extra))
+                for call in told:
+                    self.assertEqual(call[call.index("--phase") + 1], "publish")
+
     def test_a_bundle_size_is_native_only_and_bounded(self):
         for extra, native in ((["--qwen-bundle-size", "8"], False), (["--qwen-bundle-size", "1"], True),
                               (["--qwen-bundle-size", "33"], True), (["--qwen-bundle-size", "08"], True)):

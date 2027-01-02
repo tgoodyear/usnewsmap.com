@@ -1410,7 +1410,8 @@ def run_transaction(a):
         with held_run(root):
             subprocess.run([a.stage_binary, "qwen", "submit", "--root", str(root), "--project", str(a.project),
                             "--target", target, "--model-dir", str(a.models), "--max-units", str(len(docs)),
-                            "--members", str(members_path)], check=True)
+                            "--members", str(members_path),
+                            *(["--before-opening"] if a.before_opening else [])], check=True)
         native_rows = reconcile(a.project, native, "usnm_qwen", batch)
         if set(native_rows) != {job["id"] for _, job in native}:
             raise RuntimeError("native publication incomplete")
@@ -1705,6 +1706,9 @@ def main():
     ap.add_argument("--allow-english", action="store_true",
                     help="With --prompt-version 5 only: stage English pages too (the Xiaomi-OCR-0 English "
                          "pilot, #1867). Every other root refuses English, as before")
+    ap.add_argument("--before-opening", action="store_true",
+                    help="submit although every plan class for these units is closed; only for a "
+                         "set whose range is opened straight after (the binary must know the flag)")
     ap.add_argument("--max-ready", type=int, default=1000,
                     help="Fresh native original replicas, not host-ineligible retry replicas")
     ap.add_argument("--max-unresolved", type=int, default=2000)
@@ -1842,6 +1846,8 @@ def main():
     if a.phase == "publish" and submit_binary == a.stage_binary:
         # Only the stage binary knows the flag; the image's usnm-boinc hashes the models again.
         submit.append("--models-prechecked")
+    if a.before_opening:
+        submit.append("--before-opening")
     with held_run(root):
         subprocess.run(submit, check=True)
     assert_submitted(root)
