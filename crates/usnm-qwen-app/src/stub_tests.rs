@@ -57,7 +57,6 @@ fn python_available() -> bool {
 
 /// A staged CPU unit of two crops whose `llama-server` is the stub.
 fn staged(restarted: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt as _;
     let tmp = tempfile::tempdir().unwrap();
     let slot = tmp.path().join("slot");
     let state = tmp.path().join("stub-state");
@@ -76,8 +75,7 @@ fn staged(restarted: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
         .replace("__STATE__", &state.to_string_lossy())
         .replace("__RESTARTED__", restarted);
     let bin = slot.join("llama-server");
-    std::fs::write(&bin, script).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    usnm_test_support::write_executable(&bin, script).unwrap();
     (tmp, slot, state)
 }
 
@@ -125,14 +123,12 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 
 /// [`staged`], with [`REFUSE_STUB`] answering `status` to the first crop.
 fn staged_refusing(status: u16) -> (tempfile::TempDir, PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt as _;
     let (tmp, slot, state) = staged("text");
     let script = REFUSE_STUB
         .replace("__STATE__", &state.to_string_lossy())
         .replace("__STATUS__", &status.to_string());
     let bin = slot.join("llama-server");
-    std::fs::write(&bin, script).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    usnm_test_support::write_executable(&bin, script).unwrap();
     (tmp, slot, state)
 }
 
@@ -306,7 +302,7 @@ fn poison(slot: &Path, state: &Path, wide: &Crop, stub: &str) {
     .unwrap();
     let start = base64::engine::general_purpose::STANDARD.encode(&png[..24]);
     std::fs::write(state.join("poison"), start).unwrap();
-    std::fs::write(
+    usnm_test_support::write_executable(
         slot.join("llama-server"),
         stub.replace("__STATE__", &state.to_string_lossy()),
     )
@@ -604,18 +600,24 @@ fn a_suspension_during_a_hung_request_saves_the_readings_and_grants_no_time() {
     tell(&slot, "<resume/>");
     let log = || read_state(&state, "log");
     crate::retry::TEST_CROP_TIME_LIMIT.set(Some(Duration::from_secs(4)));
+    // Longer between writes than a try lasts before each suspension, and no write for the time.
+    crate::checkpoint::TEST_SAVE_EVERY.set(Some((Duration::from_secs(2), HOUR)));
     std::thread::scope(|s| {
         s.spawn(|| {
             let _quit = QuitOnPanic(&slot);
             wait_for("the hung request", || {
                 log().matches("request").count() > WIDE
             });
-            for _ in 0..3 {
+            for n in 1..=3 {
                 std::thread::sleep(Duration::from_millis(800));
                 tell(&slot, "<suspend/>");
-                wait_for("the readings in the checkpoint", || {
-                    QwenCheckpoint::load_valid(&slot, &job, "qwen3-vl-2b-q8", "cpu")
-                        .is_some_and(|cp| cp.readings.len() == WIDE && cp.elapsed_ms > 0)
+                wait_for("the readings and the crop's time in the checkpoint", || {
+                    QwenCheckpoint::load_valid(&slot, &job, "qwen3-vl-2b-q8", "cpu").is_some_and(
+                        |cp| {
+                            let spent = cp.current.map_or(0, |c| c.spent_ms);
+                            cp.readings.len() == WIDE && spent >= n * 700 && cp.elapsed_ms >= spent
+                        },
+                    )
                 });
                 // Longer than the crop's limit: none of it counts.
                 std::thread::sleep(Duration::from_millis(4_500));
@@ -630,11 +632,114 @@ fn a_suspension_during_a_hung_request_saves_the_readings_and_grants_no_time() {
         run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();
     });
     crate::retry::TEST_CROP_TIME_LIMIT.set(None);
+    crate::checkpoint::TEST_SAVE_EVERY.set(None);
     let (result, readings, _) = read_result(&slot);
     assert_eq!(result.outcome, Outcome::Ok);
     assert_eq!(readings.refused, [job.crops[WIDE].id.clone()]);
     // The hung crop was asked for twice, whatever the suspensions.
     assert_eq!(log().matches("request").count(), 287 + 2);
+}
+
+const HOUR: Duration = Duration::from_secs(3_600);
+
+/// The computer loses power while a request hangs: the checkpoint then on disk has the crops read
+/// before it and nearly all the time the hung crop used, so the next run does not start that again.
+#[test]
+fn a_hung_requests_time_is_saved_while_it_runs() {
+    const WIDE: usize = 3;
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged("text");
+    let job = crate::test_support::write_precut_unit(&slot, 9, WIDE);
+    poison(&slot, &state, &job.crops[WIDE], &hang_stub());
+    tell(&slot, "<resume/>");
+    crate::retry::TEST_CROP_TIME_LIMIT.set(Some(HOUR));
+    let every = Duration::from_millis(200);
+    crate::checkpoint::TEST_SAVE_EVERY.set(Some((every, every)));
+    let load = || QwenCheckpoint::load_valid(&slot, &job, "qwen3-vl-2b-q8", "cpu");
+    let on_disk = std::thread::scope(|s| {
+        let steer = s.spawn(|| {
+            let _quit = QuitOnPanic(&slot);
+            wait_for("the time of the hung request", || {
+                load()
+                    .and_then(|cp| cp.current)
+                    .is_some_and(|c| c.spent_ms >= 1_500)
+            });
+            let on_disk = std::fs::read(slot.join(CHECKPOINT_FILE)).unwrap();
+            tell(&slot, "<quit/>");
+            on_disk
+        });
+        run_slot_with(&slot, None, Some(HOUR)).unwrap();
+        steer.join().unwrap()
+    });
+    // What the end of the task wrote is lost with the power.
+    std::fs::write(slot.join(CHECKPOINT_FILE), on_disk).unwrap();
+    let cp = load().unwrap();
+    assert_eq!(cp.readings.len(), WIDE);
+    assert_eq!(cp.current.as_ref().unwrap().id, job.crops[WIDE].id);
+    assert!(cp.elapsed_ms >= 1_500, "{}", cp.elapsed_ms);
+
+    // With that time used up, the next run is done with the first try at once.
+    crate::retry::TEST_CROP_TIME_LIMIT.set(Some(Duration::from_millis(1_500)));
+    tell(&slot, "<resume/>");
+    run_slot_with(&slot, None, Some(HOUR)).unwrap();
+    crate::retry::TEST_CROP_TIME_LIMIT.set(None);
+    crate::checkpoint::TEST_SAVE_EVERY.set(None);
+    let (result, readings, _) = read_result(&slot);
+    assert_eq!(result.outcome, Outcome::Ok);
+    assert_eq!(readings.refused, [job.crops[WIDE].id.clone()]);
+}
+
+/// No server is started again when the crop that hung was the unit's last.
+#[test]
+fn no_server_is_started_after_the_last_crop() {
+    const WIDE: usize = 287;
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged("text");
+    let job = crate::test_support::write_precut_unit(&slot, 9, WIDE);
+    assert_eq!(job.crops.len(), WIDE + 1);
+    poison(&slot, &state, &job.crops[WIDE], &hang_stub());
+    crate::retry::TEST_CROP_TIME_LIMIT.set(Some(Duration::from_secs(5)));
+    run_slot_with(&slot, None, Some(Duration::from_secs(600))).unwrap();
+    crate::retry::TEST_CROP_TIME_LIMIT.set(None);
+    let (result, readings, _) = read_result(&slot);
+    assert_eq!(result.outcome, Outcome::Ok);
+    assert_eq!(readings.readings.len(), WIDE);
+    assert_eq!(readings.refused, [job.crops[WIDE].id.clone()]);
+    // One server for the unit and one for the crop's second try.
+    assert_eq!(read_state(&state, "log").matches("launch").count(), 2);
+}
+
+/// The checkpoint is there until the result is: a task that ends in between loses no reading.
+#[test]
+fn the_checkpoint_is_kept_until_the_result_is_written() {
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged("text");
+    let job = write_qwen_unit(&slot);
+    // BOINC's link to the output file leads through a plain file: it cannot be written.
+    std::fs::write(slot.join("blocked"), "").unwrap();
+    let link = "<soft_link>blocked/readings.json</soft_link>\n";
+    std::fs::write(slot.join(READINGS_FILE), link).unwrap();
+    run_slot_with(&slot, None, Some(Duration::from_secs(120))).unwrap_err();
+    let cp = QwenCheckpoint::load_valid(&slot, &job, "qwen3-vl-2b-q8", "cpu").unwrap();
+    assert_eq!(cp.readings.len(), job.crops.len());
+
+    std::fs::remove_file(slot.join(READINGS_FILE)).unwrap();
+    let before = launches(&state);
+    run_slot_with(&slot, None, Some(Duration::from_secs(120))).unwrap();
+    let (result, readings, _) = read_result(&slot);
+    assert_eq!(result.outcome, Outcome::Ok);
+    assert_eq!(readings.readings, cp.readings);
+    assert_eq!(launches(&state), before + 1);
+    assert!(!slot.join(CHECKPOINT_FILE).exists());
 }
 
 /// A task that BOINC stops keeps the time it spent on a crop it did not finish.
@@ -731,7 +836,7 @@ fn a_resumed_task_whose_server_does_not_start_keeps_its_readings() {
     let broken = "#!/bin/sh\necho no device >&2\nexit 1\n";
     let run = || run_slot_with(&slot, None, Some(Duration::from_secs(120))).unwrap();
     let load = || QwenCheckpoint::load_valid(&slot, &job, "qwen3-vl-2b-q8", "cpu").unwrap();
-    std::fs::write(slot.join("llama-server"), broken).unwrap();
+    usnm_test_support::write_executable(slot.join("llama-server"), broken).unwrap();
     run();
     assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
     assert_eq!(read_result(&slot).0.outcome, Outcome::Failed);
@@ -787,7 +892,7 @@ fn a_resumed_task_whose_server_does_not_start_keeps_its_readings() {
     clean();
     // The stub counts this launch as a restarted one, which answers every crop.
     std::fs::write(state.join("launches"), "1").unwrap();
-    std::fs::write(slot.join("llama-server"), good).unwrap();
+    usnm_test_support::write_executable(slot.join("llama-server"), good).unwrap();
     run();
     let (result, readings, diag) = read_result(&slot);
     assert_eq!(result.outcome, Outcome::Ok);
@@ -899,7 +1004,6 @@ os.execv(stub, [stub] + sys.argv[1:])
 
 #[test]
 fn a_server_whose_port_was_taken_starts_again_on_another_port() {
-    use std::os::unix::fs::PermissionsExt as _;
     if !python_available() {
         eprintln!("skipped: no python3");
         return;
@@ -907,12 +1011,11 @@ fn a_server_whose_port_was_taken_starts_again_on_another_port() {
     let (_tmp, slot, state) = staged("text");
     std::fs::rename(slot.join("llama-server"), slot.join("llama-server.stub")).unwrap();
     let bin = slot.join("llama-server");
-    std::fs::write(
+    usnm_test_support::write_executable(
         &bin,
         PORT_TAKEN_WRAPPER.replace("__STATE__", &state.to_string_lossy()),
     )
     .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     run_slot_with(&slot, None, Some(Duration::from_secs(120))).unwrap();
     // The failed bind costs no temporary exit and no crop retry: the unit reads as if it had
     // not happened, with the stub's own crash and restart (#1919) as the only restart.
@@ -932,7 +1035,7 @@ fn a_server_whose_port_was_taken_starts_again_on_another_port() {
 /// requests in flight at once is kept), `oom` (a launch with more than 2 slots dies out of
 /// memory before it is ready), `crash_blank` or `crash_text` (the first launch dies with
 /// requests in flight; the later ones answer blank or with text), `long` (the third request's
-/// answer is far longer than any region's LoC text) or `huge` (the third request's answer is
+/// answer is far longer than any region's LoC text), `hang` (the third request gets none) or `huge` (the third request's answer is
 /// about twice the 8 KiB a reading may be at all).
 const PAGE_STUB: &str = r#"#!/usr/bin/env python3
 import http.server, json, os, sys, threading, time
@@ -963,6 +1066,7 @@ class H(http.server.BaseHTTPRequestHandler):
             flight += 1
             served += 1
             mine = served
+            open(os.path.join(state, "requests"), "a").write(".")
             peak_file = os.path.join(state, "peak")
             peak = int(open(peak_file).read()) if os.path.exists(peak_file) else 0
             if flight > peak:
@@ -970,7 +1074,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if mode.startswith("crash") and n == 1 and mine == 3:
             time.sleep(0.3)
             os._exit(1)
-        time.sleep(0.3)
+        time.sleep(600 if mode == "hang" and mine == 3 else 0.3)
         blank = mode == "crash_blank" and n > 1
         text, tokens = ("", 0) if blank else ("region text", 4)
         if mode == "long" and mine == 3:
@@ -989,7 +1093,6 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 
 /// A staged page-mode unit of `regions` regions whose `llama-server` is [`PAGE_STUB`].
 fn staged_page(mode: &str, regions: usize, slots: u32) -> (tempfile::TempDir, PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt as _;
     let tmp = tempfile::tempdir().unwrap();
     let slot = tmp.path().join("slot");
     let state = tmp.path().join("stub-state");
@@ -1014,8 +1117,7 @@ fn staged_page(mode: &str, regions: usize, slots: u32) -> (tempfile::TempDir, Pa
         .replace("__STATE__", &state.to_string_lossy())
         .replace("__MODE__", mode);
     let bin = slot.join("llama-server");
-    std::fs::write(&bin, script).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    usnm_test_support::write_executable(&bin, script).unwrap();
     (tmp, slot, state)
 }
 
@@ -1093,6 +1195,97 @@ fn page_mode_reads_regions_concurrently_on_one_server() {
             diag.as_bytes(),
         )
         .unwrap();
+}
+
+fn page_checkpoint(slot: &Path) -> Option<QwenCheckpoint> {
+    let job: Job = serde_json::from_slice(&std::fs::read(slot.join(JOB_FILE)).unwrap()).unwrap();
+    QwenCheckpoint::load_valid(slot, &job, &crate::test_support::xiaomi_model().name, "cpu")
+}
+
+/// Time BOINC has the task suspended is not time the page's deadline or its GPU cost counts.
+#[test]
+fn page_mode_does_not_count_a_suspension() {
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    const DEADLINE: Duration = Duration::from_secs(8);
+    let (_tmp, slot, state) = staged_page("ok", 9, 1);
+    tell(&slot, "<resume/>");
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _quit = QuitOnPanic(&slot);
+            wait_for("a region", || {
+                page_checkpoint(&slot).is_some_and(|cp| !cp.readings.is_empty())
+            });
+            tell(&slot, "<suspend/>");
+            std::thread::sleep(DEADLINE + Duration::from_secs(1));
+            tell(&slot, "<resume/>");
+        });
+        run_slot_with(&slot, None, Some(DEADLINE)).unwrap();
+    });
+    let readings = page_readings(&slot);
+    assert_eq!(readings.outcome, Outcome::Ok);
+    assert_eq!(readings.readings.len(), 9);
+    assert_eq!(launches(&state), 1);
+    let (result, ..) = read_result(&slot);
+    let gpu = readings.diag["gpu_ms_by_page"].strip_prefix("0=").unwrap();
+    let gpu: u64 = gpu.parse().unwrap();
+    assert!(gpu < result.load_ms + 8_500, "{gpu}");
+}
+
+/// The time a page-mode task used is saved while a request hangs, and a later run goes on from it.
+#[test]
+fn page_mode_counts_its_time_over_every_run() {
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged_page("hang", 4, 1);
+    tell(&slot, "<resume/>");
+    let every = Duration::from_millis(200);
+    crate::checkpoint::TEST_SAVE_EVERY.set(Some((every, every)));
+    let on_disk = std::thread::scope(|s| {
+        let steer = s.spawn(|| {
+            let _quit = QuitOnPanic(&slot);
+            wait_for("two regions", || {
+                page_checkpoint(&slot).is_some_and(|cp| cp.readings.len() == 2)
+            });
+            let then = page_checkpoint(&slot).unwrap();
+            wait_for("the time of the hung request", || {
+                page_checkpoint(&slot).is_some_and(|cp| {
+                    cp.elapsed_ms >= then.elapsed_ms + 1_500 && cp.run_ms >= then.run_ms + 1_500
+                })
+            });
+            let on_disk = page_checkpoint(&slot).unwrap();
+            tell(&slot, "<quit/>");
+            on_disk
+        });
+        run_slot_with(&slot, None, Some(HOUR)).unwrap();
+        steer.join().unwrap()
+    });
+    crate::checkpoint::TEST_SAVE_EVERY.set(None);
+    assert!(!slot.join(RESULT_FILE).exists());
+    assert!(page_checkpoint(&slot).unwrap().elapsed_ms >= on_disk.elapsed_ms);
+
+    // A run whose earlier runs used the whole deadline reads nothing more.
+    on_disk.save(&slot).unwrap();
+    let requests = || read_state(&state, "requests").len();
+    let before = requests();
+    tell(&slot, "<resume/>");
+    run_slot_with(&slot, None, Some(Duration::from_millis(on_disk.elapsed_ms))).unwrap();
+    assert_eq!(read_result(&slot).0.outcome, Outcome::Timeout);
+    assert_eq!(requests(), before);
+
+    // A checkpoint of an app version that did not record the time is read, as with none used.
+    let mut old = serde_json::to_value(&on_disk).unwrap();
+    old.as_object_mut().unwrap().remove("elapsed_ms").unwrap();
+    std::fs::write(slot.join(CHECKPOINT_FILE), old.to_string()).unwrap();
+    run_slot_with(&slot, None, Some(Duration::from_secs(120))).unwrap();
+    let (result, readings, _) = read_result(&slot);
+    assert_eq!(result.outcome, Outcome::Ok);
+    assert_eq!(readings.readings.len(), 4);
+    assert_eq!(requests(), before + 2);
 }
 
 #[test]

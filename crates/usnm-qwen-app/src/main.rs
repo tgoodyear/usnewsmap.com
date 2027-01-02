@@ -16,6 +16,7 @@
 
 mod boinc;
 mod checkpoint;
+mod clock;
 mod gpu;
 mod locks;
 mod pagemode;
@@ -37,6 +38,7 @@ use crate::{
         start_boinc_control, DRIVER_POSTPONE_SECS, PROBE_POSTPONE_SECS, TEMPORARY_EXIT_FILE,
     },
     checkpoint::{CurrentCrop, QwenCheckpoint, Saver, CHECKPOINT_FILE},
+    clock::{millis, wait_while_suspended, ActiveClock},
     gpu::{amd_plan, detect_gpu, gpu_used_mib, vulkan_refusal, GpuState},
     locks::{check_engine, resolve_model_logged},
     report::{diag_block, failure_report, redacted_tail, report_failure},
@@ -459,6 +461,8 @@ pub fn run_slot_with(
     write_atomic(&fraction_out, b"1.0\n")?;
     if result.outcome == Outcome::Ok {
         write_atomic(&finish_out, b"0\n")?;
+        // Only now is no reading lost without it: a task ended before this starts again from it.
+        let _ = std::fs::remove_file(work.join(CHECKPOINT_FILE));
     } else {
         report_failure(
             work,
@@ -721,7 +725,7 @@ fn run_crops(
         control,
     };
     let mut start_halvings = 0u32;
-    let start_clock = Instant::now();
+    let start_clock = ActiveClock::start(control, 0);
     let mut gpu_load_ms = 0u64;
     let mut load_ms = 0;
     let mut llama = match existing_port {
@@ -761,7 +765,7 @@ fn run_crops(
             );
             start_halvings = halved.len() as u32;
             // Every load counts toward the GPU time, the ones that ran out of memory too.
-            gpu_load_ms = ms(start_clock);
+            gpu_load_ms = start_clock.this_run_ms();
             for (slots, ctx) in halved {
                 diag.section(
                     "slots halved",
@@ -860,24 +864,19 @@ fn run_crops(
     };
     // The time limit counts the time spent reading over every run of the task, but not the time
     // BOINC had it suspended: a unit of an hour may be stopped and started many times.
-    let (earlier, suspended_before) = (
-        Duration::from_millis(cp.elapsed_ms),
-        control.suspended_for(),
-    );
-    let clock = || {
-        let suspended = control.suspended_for().saturating_sub(suspended_before);
-        earlier + started.elapsed().saturating_sub(suspended)
-    };
-    let clock_ms = || u64::try_from(clock().as_millis()).unwrap_or(u64::MAX);
-    let mut saver = Saver::default();
+    let active = ActiveClock::start(control, cp.elapsed_ms);
+    let (clock, clock_ms) = (|| active.total(), || active.total_ms());
+    let mut saver = Saver::new(&cp);
     for (idx, crop) in sequential
         .iter()
         .enumerate()
         .skip(cp.readings.len() + cp.crop_errors.len())
     {
-        if control.is_suspended() {
-            saver.suspended(&mut cp, work, clock_ms());
-        }
+        wait_while_suspended(control, || {
+            if saver.due_suspended(clock_ms()) {
+                saver.flush_at(&mut cp, work, clock_ms());
+            }
+        });
         if control.wait_if_suspended_or_should_exit().is_break() {
             outcome = Outcome::Failed;
             break;
@@ -931,7 +930,7 @@ fn run_crops(
         let current = || {
             limit.map(|_| CurrentCrop {
                 id: crop.id.clone(),
-                spent_ms: u64::try_from(spent.get().as_millis()).unwrap_or(u64::MAX),
+                spent_ms: millis(spent.get()),
                 hangs: hangs.get(),
             })
         };
@@ -941,16 +940,20 @@ fn run_crops(
             |srv| {
                 let (began, earlier) = (clock(), spent.get());
                 let used = || earlier.saturating_add(clock().saturating_sub(began));
-                let left = || {
-                    if control.is_suspended() {
-                        // BOINC may end a suspended task at any time, so what it has read is
-                        // saved before the wait.
+                // What the crop has used so far is saved as the request runs, or a computer that
+                // loses power would give the crop its time again.
+                let save = |suspended: bool| {
+                    let (cp, saver) = &mut *held.borrow_mut();
+                    let now = clock_ms();
+                    if saver.due(now) || (suspended && saver.due_suspended(now)) {
                         spent.set(used());
-                        let (cp, saver) = &mut *held.borrow_mut();
                         cp.current = current();
-                        saver.suspended(cp, work, clock_ms());
-                        let _ = control.wait_if_suspended_or_should_exit();
+                        saver.flush_at(cp, work, now);
                     }
+                };
+                let left = || {
+                    wait_while_suspended(control, || save(true));
+                    save(false);
                     if control.should_exit().is_some() {
                         return Duration::ZERO;
                     }
@@ -1092,7 +1095,7 @@ fn run_crops(
                 break;
             }
         }
-        if lost_server {
+        if lost_server && idx + 1 < sequential.len() {
             // The next crop must not wait behind this one, nor spend a try on a dead server: its
             // blank reading would not be believed after that. A server that does not come back is
             // started again by that crop's own retries. Loading can take minutes, in which BOINC
@@ -1115,7 +1118,7 @@ fn run_crops(
             work,
             job,
             deadline,
-            started,
+            clock: &active,
             control,
             gpu,
             per_slot_ctx: pagemode::CTX_PER_SLOT,
@@ -1132,8 +1135,9 @@ fn run_crops(
         );
         gpu_peak_mib = end.gpu_peak_mib;
         // This run's GPU time joins the earlier runs'; saved before any exit below.
-        cp.gpu_ms += gpu_load_ms + ms(started);
+        cp.gpu_ms += gpu_load_ms + active.this_run_ms();
         cp.run_ms = 0;
+        cp.elapsed_ms = active.total_ms();
         let _ = cp.save(work);
         page_slots = Some((end.slots, end.halvings + start_halvings));
         // A deadline or a stop that came after the last reading changes nothing.
@@ -1160,9 +1164,6 @@ fn run_crops(
 
     let crop_errors = cp.crop_errors.clone();
     let discarded_tokens = cp.discarded_tokens.clone();
-    if outcome == Outcome::Ok && cp.readings.len() + cp.crop_errors.len() == l.job.crops.len() {
-        let _ = std::fs::remove_file(work.join(CHECKPOINT_FILE));
-    }
     let gpu_ms_total = cp.gpu_ms;
     let out_readings = if l.job.page_mode.is_some() {
         // Read in completion order; reported in the unit's order.

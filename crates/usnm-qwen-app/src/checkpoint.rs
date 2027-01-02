@@ -50,7 +50,7 @@ pub struct QwenCheckpoint {
     pub run_ms: u64,
     /// How long the runs of this task have read crops so far, without the time BOINC had it
     /// suspended: what the job's time limit counts, so a resumed task does not start it again.
-    /// Page mode does not use it.
+    /// An older checkpoint without it counts as no time used.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub elapsed_ms: u64,
     /// Notes on those restarts, newest last, for the diagnostics.
@@ -176,26 +176,79 @@ impl QwenCheckpoint {
     }
 }
 
-/// How often the checkpoint is written while crops finish. The file holds every reading so far,
-/// so a unit of two thousand crops would otherwise write it two thousand times over.
+/// The least time between two writes while crops finish. The file holds every reading so far, so a
+/// unit of two thousand crops would otherwise write it two thousand times over.
 pub const SAVE_EVERY: Duration = Duration::from_secs(10);
+/// How often the time used is written while a request runs and no crop finishes. With 1,900
+/// readings of 300 characters the file is about 2.5 MB, and a hung crop has it written 15 times in
+/// its 900 seconds. A computer that loses power gives the crop back little more than this.
+pub const SAVE_TIME_EVERY: Duration = Duration::from_secs(60);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own [`SAVE_EVERY`] and [`SAVE_TIME_EVERY`].
+    pub(crate) static TEST_SAVE_EVERY: std::cell::Cell<Option<(Duration, Duration)>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// Writes the checkpoint at most once per [`SAVE_EVERY`], and when told to.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Saver {
     last: Option<Instant>,
     unsaved: bool,
     /// The `elapsed_ms` of the last write.
     saved_ms: u64,
+    every: Duration,
+    time_every: Duration,
 }
 
 impl Saver {
+    /// For a checkpoint just loaded, or a new one.
+    pub fn new(cp: &QwenCheckpoint) -> Self {
+        let (every, time_every) = (SAVE_EVERY, SAVE_TIME_EVERY);
+        #[cfg(test)]
+        let (every, time_every) = TEST_SAVE_EVERY.get().unwrap_or((every, time_every));
+        Self {
+            last: None,
+            unsaved: false,
+            saved_ms: cp.elapsed_ms,
+            every,
+            time_every,
+        }
+    }
+
+    /// Whether the last write, failed or not, is long enough ago for another.
+    fn rested(&self) -> bool {
+        self.last.is_none_or(|at| at.elapsed() >= self.every)
+    }
+
     /// Something in the checkpoint changed: writes it if the last write is long enough ago.
     pub fn changed(&mut self, cp: &QwenCheckpoint, work: &Path) {
         self.unsaved = true;
-        if self.last.is_none_or(|at| at.elapsed() >= SAVE_EVERY) {
+        if self.rested() {
             self.flush(cp, work);
         }
+    }
+
+    /// [`Self::changed`], written at once.
+    pub fn changed_now(&mut self, cp: &mut QwenCheckpoint, work: &Path, elapsed_ms: u64) {
+        self.unsaved = true;
+        self.flush_at(cp, work, elapsed_ms);
+    }
+
+    /// Whether to call [`Self::flush_at`] while a request runs: for a crop that finished since
+    /// the last write, or for the time used since then.
+    pub fn due(&self, elapsed_ms: u64) -> bool {
+        let used = Duration::from_millis(elapsed_ms.saturating_sub(self.saved_ms));
+        (self.unsaved || used >= self.time_every) && self.rested()
+    }
+
+    /// Whether to call [`Self::flush_at`] while BOINC has the task suspended. A client that limits
+    /// the processor time suspends it every second or two, so this too waits for the last write to
+    /// be long enough ago; a suspension that goes on is saved then. A task that BOINC ends is
+    /// saved as it ends.
+    pub fn due_suspended(&self, elapsed_ms: u64) -> bool {
+        (self.unsaved || elapsed_ms != self.saved_ms) && self.rested()
     }
 
     /// [`Self::flush`] at a point where the task may end: the time spent reading is written too,
@@ -203,15 +256,6 @@ impl Saver {
     pub fn flush_at(&mut self, cp: &mut QwenCheckpoint, work: &Path, elapsed_ms: u64) {
         cp.elapsed_ms = elapsed_ms;
         self.unsaved |= self.saved_ms != elapsed_ms;
-        self.flush(cp, work);
-    }
-
-    /// [`Self::flush_at`] when BOINC suspends the task. A client that limits the processor time
-    /// does so every second or two, so the time alone is written once per [`SAVE_EVERY`] of it.
-    pub fn suspended(&mut self, cp: &mut QwenCheckpoint, work: &Path, elapsed_ms: u64) {
-        cp.elapsed_ms = elapsed_ms;
-        let moved = Duration::from_millis(elapsed_ms.saturating_sub(self.saved_ms));
-        self.unsaved |= moved >= SAVE_EVERY;
         self.flush(cp, work);
     }
 
@@ -315,7 +359,7 @@ mod tests {
         let saved = || {
             QwenCheckpoint::load_valid(tmp.path(), &job, "m", "cpu").map_or(0, |c| c.readings.len())
         };
-        let mut saver = Saver::default();
+        let mut saver = Saver::new(&cp);
         // Nothing changed, nothing written.
         saver.flush(&cp, tmp.path());
         assert_eq!(saved(), 0);
@@ -330,19 +374,21 @@ mod tests {
         saver.flush_at(&mut cp, tmp.path(), 7_000);
         let load = || QwenCheckpoint::load_valid(tmp.path(), &job, "m", "cpu").unwrap();
         assert_eq!(load().elapsed_ms, 7_000);
-        // A suspension writes what a crop changed, but the time alone only now and then. What it
-        // did not write is not lost where the task may end, even if no more time has passed.
-        saver.suspended(&mut cp, tmp.path(), 16_999);
-        assert_eq!(load().elapsed_ms, 7_000);
-        saver.flush_at(&mut cp, tmp.path(), 16_999);
-        assert_eq!(load().elapsed_ms, 16_999);
-        saver.suspended(&mut cp, tmp.path(), 26_999);
-        assert_eq!(load().elapsed_ms, 26_999);
+        // Just after a write nothing is due, during a suspension either, but it stays unsaved.
+        assert!(!saver.due(900_000) && !saver.due_suspended(7_001));
         cp.readings.pop();
         saver.changed(&cp, tmp.path());
         assert_eq!(saved(), 2);
-        saver.suspended(&mut cp, tmp.path(), 27_000);
+        assert!(!saver.due(7_000) && !saver.due_suspended(7_000));
+        // Once the last write is long enough ago, both write a finished crop.
+        saver.every = Duration::ZERO;
+        assert!(saver.due(7_000) && saver.due_suspended(7_000));
+        saver.flush_at(&mut cp, tmp.path(), 7_000);
         assert_eq!(saved(), 1);
+        // The time alone is due once a minute, or when BOINC suspends the task.
+        assert!(!saver.due(66_999) && saver.due(67_000));
+        assert!(!saver.due_suspended(7_000) && saver.due_suspended(7_001));
+        saver.every = SAVE_EVERY;
         cp.readings.push(reading(&job.crops[1].id));
         saver.changed(&cp, tmp.path());
         saver.flush(&cp, tmp.path());

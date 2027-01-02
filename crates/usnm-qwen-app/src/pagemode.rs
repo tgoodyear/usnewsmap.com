@@ -10,7 +10,8 @@
 //!   request was in flight, is a failed attempt and never a reading (#1964, #1967).
 //! * [`split_ms`] shares a unit's GPU time between its pages by completion tokens.
 use crate::{
-    checkpoint::QwenCheckpoint,
+    checkpoint::{QwenCheckpoint, Saver},
+    clock::{wait_while_suspended, ActiveClock},
     report::redacted_tail,
     retry::{run_crop, CropEnd},
     server::{chat_completion_for, Launch, Llama, LOAD_DEADLINE},
@@ -365,7 +366,7 @@ struct Shared<'a, 'b> {
     job: &'a Job,
     work: &'a Path,
     deadline: Duration,
-    started: Instant,
+    clock: &'a ActiveClock<'a>,
     control: &'a BoincControl,
     gpu: &'a crate::gpu::GpuState,
     per_slot_ctx: u32,
@@ -379,7 +380,9 @@ struct Shared<'a, 'b> {
     /// Counts server starts; a request that began under an older count was in flight when the
     /// server was lost.
     generation: AtomicU64,
+    /// Locked before `saver` and `diag`.
     cp: Mutex<&'b mut QwenCheckpoint>,
+    saver: Mutex<Saver>,
     diag: Mutex<&'b mut Diag>,
     stop: AtomicBool,
     ending: Mutex<Option<Ending>>,
@@ -533,6 +536,30 @@ pub(crate) fn longest_first(crops: &[Crop], done: &BTreeSet<&str>) -> Vec<usize>
 }
 
 impl Shared<'_, '_> {
+    /// Writes the checkpoint, with the time used so far, if `due` says so.
+    fn save_if(&self, cp: &mut QwenCheckpoint, due: impl FnOnce(&Saver, u64) -> bool) {
+        let mut saver = self.saver.lock().unwrap();
+        let now = self.clock.total_ms();
+        if due(&saver, now) {
+            cp.run_ms = self.load_cost_ms + self.clock.this_run_ms();
+            saver.flush_at(cp, self.work, now);
+        }
+    }
+
+    /// Writes the checkpoint, which changed, with the time used so far.
+    fn save_now(&self, cp: &mut QwenCheckpoint) {
+        cp.run_ms = self.load_cost_ms + self.clock.this_run_ms();
+        let now = self.clock.total_ms();
+        (self.saver.lock().unwrap()).changed_now(cp, self.work, now);
+    }
+
+    fn wait_while_suspended(&self) {
+        wait_while_suspended(self.control, || {
+            let mut cp = self.cp.lock().unwrap();
+            self.save_if(&mut cp, |saver, now| saver.due_suspended(now));
+        });
+    }
+
     fn end(&self, e: Ending) {
         self.stop.store(true, Ordering::SeqCst);
         let mut slot = self.ending.lock().unwrap();
@@ -575,7 +602,7 @@ impl Shared<'_, '_> {
         if is_oom(&log) && halve_launch(&mut launch, self.per_slot_ctx) {
             self.note_halved(&launch);
         }
-        let left = LOAD_DEADLINE.min(self.deadline.saturating_sub(self.started.elapsed()));
+        let left = LOAD_DEADLINE.min(self.deadline.saturating_sub(self.clock.total()));
         let r = start_halving(
             &mut llama,
             &mut launch,
@@ -657,11 +684,12 @@ fn worker(sh: &Shared<'_, '_>) {
         if sh.stop.load(Ordering::SeqCst) {
             return;
         }
+        sh.wait_while_suspended();
         if sh.control.wait_if_suspended_or_should_exit().is_break() {
             sh.end(Ending::Exit);
             return;
         }
-        if sh.started.elapsed() >= sh.deadline {
+        if sh.clock.total() >= sh.deadline {
             sh.end(Ending::Timeout(format!(
                 "deadline {}s reached",
                 sh.deadline.as_secs()
@@ -705,7 +733,17 @@ fn worker(sh: &Shared<'_, '_>) {
                     max_tokens,
                     min_tokens,
                     guard,
-                    &|| sh.deadline.saturating_sub(sh.started.elapsed()),
+                    &|| {
+                        sh.wait_while_suspended();
+                        if sh.control.should_exit().is_some() {
+                            return Duration::ZERO;
+                        }
+                        // Another reader that holds the checkpoint is saving it.
+                        if let Ok(mut cp) = sh.cp.try_lock() {
+                            sh.save_if(&mut cp, |saver, now| saver.due(now));
+                        }
+                        sh.deadline.saturating_sub(sh.clock.total())
+                    },
                 )
             },
             |(text, tokens, _)| text.trim().is_empty() && *tokens == 0,
@@ -719,10 +757,12 @@ fn worker(sh: &Shared<'_, '_>) {
                     || server_was_lost(&sh.cp.lock().unwrap())
             },
             |st| sh.restart(&mut st.seen),
-            || sh.control.should_exit().is_some() || sh.started.elapsed() >= sh.deadline,
+            || sh.control.should_exit().is_some() || sh.clock.total() >= sh.deadline,
             |note| {
                 let mut cp = sh.cp.lock().unwrap();
                 cp.note_restart(&format!("{}: {note}", crop.id));
+                // Loading can take minutes, in which BOINC may end the task.
+                sh.save_now(&mut cp);
                 let mut diag = sh.diag.lock().unwrap();
                 diag.section(&format!("llama-server restart ({})", crop.id), note, 1024);
                 if let Ok(log_text) = std::fs::read_to_string(sh.work.join("llama-server.log")) {
@@ -762,8 +802,7 @@ fn worker(sh: &Shared<'_, '_>) {
                     cp.crop_errors.push(crop.id.clone());
                     // The reading is discarded; what it cost is not.
                     cp.discarded_tokens.insert(crop.id.clone(), tokens);
-                    cp.run_ms = sh.load_cost_ms + crate::ms(sh.started);
-                    let _ = cp.save(sh.work);
+                    sh.save_now(&mut cp);
                     let done = cp.readings.len() + cp.crop_errors.len();
                     let frac = done as f64 / sh.total.max(1) as f64;
                     let _ = write_atomic(
@@ -797,8 +836,7 @@ fn worker(sh: &Shared<'_, '_>) {
                     .store(used + reading_json_len(&reading), Ordering::SeqCst);
                 cp.generation_metadata.insert(crop.id.clone(), metadata);
                 cp.readings.push(reading);
-                cp.run_ms = sh.load_cost_ms + crate::ms(sh.started);
-                let _ = cp.save(sh.work);
+                sh.save_now(&mut cp);
                 // The checkpoint stays locked until the progress is written, so two readers
                 // finishing together do not write the same file at once or out of order.
                 if let Some(dev) = sh.gpu.cuda_device {
@@ -816,7 +854,7 @@ fn worker(sh: &Shared<'_, '_>) {
                 );
             }
             CropEnd::GiveUp(e)
-                if sh.control.should_exit().is_none() && sh.started.elapsed() < sh.deadline =>
+                if sh.control.should_exit().is_none() && sh.clock.total() < sh.deadline =>
             {
                 sh.end(Ending::GiveUp(crop.id.clone(), e));
                 return;
@@ -830,7 +868,7 @@ fn worker(sh: &Shared<'_, '_>) {
                         .lock()
                         .unwrap()
                         .section("chat completion failed", &msg, 1024);
-                    if sh.started.elapsed() >= sh.deadline {
+                    if sh.clock.total() >= sh.deadline {
                         sh.end(Ending::Timeout(msg));
                     } else {
                         sh.end(Ending::Failed(msg));
@@ -847,7 +885,8 @@ pub(crate) struct PageRun<'a> {
     pub(crate) work: &'a Path,
     pub(crate) job: &'a Job,
     pub(crate) deadline: Duration,
-    pub(crate) started: Instant,
+    /// The time the deadline counts, over all runs of the task.
+    pub(crate) clock: &'a ActiveClock<'a>,
     pub(crate) control: &'a BoincControl,
     pub(crate) gpu: &'a crate::gpu::GpuState,
     pub(crate) per_slot_ctx: u32,
@@ -881,7 +920,7 @@ pub(crate) fn read_regions<'a>(
         job: run.job,
         work: run.work,
         deadline: run.deadline,
-        started: run.started,
+        clock: run.clock,
         control: run.control,
         gpu: run.gpu,
         per_slot_ctx: run.per_slot_ctx,
@@ -891,6 +930,7 @@ pub(crate) fn read_regions<'a>(
         llama: Mutex::new(llama),
         launch: Mutex::new(launch),
         generation: AtomicU64::new(0),
+        saver: Mutex::new(Saver::new(cp)),
         cp: Mutex::new(cp),
         diag: Mutex::new(diag),
         stop: AtomicBool::new(false),
