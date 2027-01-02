@@ -512,14 +512,27 @@ struct Streamed {
     bytes: usize,
 }
 
-/// The most a guarded stream may deliver; `http_request`'s limit for a whole reply.
-const MAX_STREAM: usize = 1024 * 1024;
+/// The most bytes a guarded stream may deliver. Every token comes as an event of its own, about
+/// 400 bytes of JSON for a few letters, so this allows 4 KiB for each of the 8,192 tokens of the
+/// largest context. At 1 MiB it ended readings of about 2,750 tokens, and the task with them.
+const MAX_STREAM: usize = 32 * 1024 * 1024;
 
-/// Reads server-sent events until the reply ends or the reading starts to
-/// repeat, checked every eight tokens from the twelfth, as Study 5 did.
+/// The text after which a guarded stream is stopped. Only the first [`MAX_CROP_TEXT`] bytes of a
+/// reading are kept, so the rest would be computed for nothing. The stream runs on for as much
+/// again because a loop that starts inside the kept text may take three repeats of 400
+/// characters to be noticed ([`tail_repetition`]), and it must be cut where it starts.
+const STOP_TEXT: usize = 2 * MAX_CROP_TEXT;
+
+/// Reads server-sent events until the reply ends, the reading starts to
+/// repeat (checked every eight tokens from the twelfth, as Study 5 did), or
+/// it is longer than [`STOP_TEXT`]. The last has no finish reason, and its
+/// record carries [`CUT_AT_SIZE_LIMIT`].
 fn read_stream(mut events: impl BufRead, left: Left<'_>) -> anyhow::Result<Streamed> {
     let mut out = Streamed::default();
     let mut line = String::new();
+    // Bytes of the text as `clean_reading` would keep it, were there no limit: `seen` counts
+    // blanks at the end too, `solid` only up to the last character that is not one.
+    let (mut seen, mut solid) = (0usize, 0usize);
     loop {
         if left().is_zero() {
             return Err(Deadline.into());
@@ -576,6 +589,19 @@ fn read_stream(mut events: impl BufRead, left: Left<'_>) -> anyhow::Result<Strea
                 out.deltas += 1;
                 if out.deltas >= 12 && out.deltas % 8 == 0 && tail_repetition(&out.raw).is_some() {
                     out.stopped = true;
+                    return Ok(out);
+                }
+                for c in delta.chars() {
+                    let blank = c.is_whitespace();
+                    if (blank && seen == 0) || (c.is_control() && c != '\n' && c != '\t') {
+                        continue;
+                    }
+                    seen += c.len_utf8();
+                    if !blank {
+                        solid = seen;
+                    }
+                }
+                if solid > STOP_TEXT {
                     return Ok(out);
                 }
             }
@@ -1237,6 +1263,117 @@ mod guard_tests {
         )
         .unwrap();
         assert_eq!(text, "0123456789");
+    }
+
+    /// `text` as llama-server streams it: a few letters in each event of about 400 bytes.
+    fn token_events(text: &str) -> String {
+        let pad = "x".repeat(300);
+        let chars: Vec<char> = text.chars().collect();
+        let mut body: String = chars
+            .chunks(3)
+            .map(|c| {
+                let delta: String = c.iter().collect();
+                let v = serde_json::json!({"id": pad, "choices": [{"delta": {"content": delta}, "finish_reason": null}]});
+                format!("data: {v}\n\n")
+            })
+            .collect();
+        let end = serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
+        body.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
+        body
+    }
+
+    fn guarded_record(got: &Streamed) -> (String, serde_json::Value) {
+        let (text, _, metadata) = generation_record(
+            &got.raw,
+            Generation {
+                finish_reason: got.finish_reason.as_deref(),
+                finish_invalid: false,
+                tokens_reported: got.tokens_reported,
+                stream_deltas: Some(got.deltas),
+                max_tokens: 20000,
+                image_min_tokens: None,
+                response_sha256: hex_digest(&got.digest),
+                response_bytes: got.bytes,
+                guard: Some(got.stopped),
+            },
+        )
+        .unwrap();
+        (text, serde_json::from_str(&metadata).unwrap())
+    }
+
+    fn words(bytes: usize) -> String {
+        let all: String = (0..bytes).map(|i| format!("w{i} ")).collect();
+        all[..bytes].to_owned()
+    }
+
+    #[test]
+    fn a_reading_within_the_size_limit_is_read_whole_however_long_its_stream() {
+        let text = words(MAX_CROP_TEXT - 1) + ".";
+        // One letter in each event, as in scripts that take several tokens for a letter.
+        let body = text
+            .chars()
+            .map(|c| {
+                token_events(&c.to_string())
+                    .split_once("\n\n")
+                    .unwrap()
+                    .0
+                    .to_owned()
+                    + "\n\n"
+            })
+            .collect::<String>()
+            + "data: [DONE]\n\n";
+        assert!(body.len() > 2 * 1024 * 1024, "{}", body.len());
+        let got = read_stream(Cursor::new(body), &far).unwrap();
+        assert!(!got.stopped);
+        assert_eq!(got.raw, text);
+        assert!(!guarded_record(&got)
+            .1
+            .to_string()
+            .contains(CUT_AT_SIZE_LIMIT));
+    }
+
+    #[test]
+    fn a_reading_over_the_size_limit_stops_the_stream_and_keeps_what_it_would_have_kept() {
+        let text = words(5 * MAX_CROP_TEXT);
+        let got = read_stream(Cursor::new(token_events(&text)), &far).unwrap();
+        assert!(
+            (STOP_TEXT..STOP_TEXT + 8).contains(&got.raw.len()),
+            "{}",
+            got.raw.len()
+        );
+        assert!(!got.stopped, "that is the loop guard's word");
+        let (kept, record) = guarded_record(&got);
+        assert_eq!(kept, clean_reading(&text));
+        assert!(record["finish_reason"].is_null());
+        assert!(record.to_string().contains(CUT_AT_SIZE_LIMIT));
+        // Blanks at either end are not kept, so they don't count.
+        let blank: String = (0..STOP_TEXT)
+            .map(|i| [' ', '\n', '\t'][i * i % 3])
+            .collect();
+        let got = read_stream(
+            Cursor::new(token_events(&format!("{blank}The end.{blank}"))),
+            &far,
+        )
+        .unwrap();
+        assert!(got.raw.contains("The end."));
+    }
+
+    #[test]
+    fn a_loop_that_starts_just_inside_the_size_limit_is_cut_where_it_starts() {
+        // The longest period the guard looks for, in letters of four bytes.
+        let period: String = (0..400u32)
+            .map(|i| char::from_u32(0x20000 + i).unwrap())
+            .collect();
+        let head = words(MAX_CROP_TEXT - 100) + "\n";
+        let got = read_stream(
+            Cursor::new(token_events(&(head.clone() + &period.repeat(20)))),
+            &far,
+        )
+        .unwrap();
+        assert!(got.stopped);
+        let (kept, record) = guarded_record(&got);
+        assert!(kept.starts_with(&head));
+        assert!(record.to_string().contains("repetition_loop_guard_cut"));
     }
 
     #[test]
