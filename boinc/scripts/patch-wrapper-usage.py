@@ -107,6 +107,8 @@ static int container_usage(double &seconds, double &rss, bool ask) {
     }
     if (!found) {
         // An earlier wrapper has reported what a container used that is older than this wrapper.
+        // It reported every second until it stopped, so we leave out about a second. If it was killed, we
+        // also leave out what the container used until now: too little does less harm than counting twice.
         // What this one has reported on an assumption counts too.
         PROC_USAGE self;
         bool older = !read_usage("self", self) && root_started < self.started;

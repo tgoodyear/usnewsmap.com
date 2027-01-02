@@ -239,6 +239,29 @@ static int thaw_container() {
     int root = container_pid();
     return root ? continue_processes(root) : -1;
 }
+
+// Podman names the container's first process, and there is no such process. Only for a Podman on
+// this computer: a remote one's process numbers say nothing here.
+//
+static bool container_dead() {
+    char cmd[1024], state;
+    vector<string> out;
+    int pid, ppid;
+    string name;
+
+    strcpy(cmd, "info --format \"remote={{.Host.ServiceIsRemote}}\"");
+    if (docker_conn.command(cmd, out, verbose_all())) return false;
+    if (!output_has_str(out, "remote=false")) return false;
+    out.clear();
+    snprintf(cmd, sizeof(cmd), "inspect --format \"{{.State.Pid}}\" %s", container_name);
+    if (docker_conn.command(cmd, out, verbose_all())) return false;
+    for (const string& line: out) {
+        if (sscanf(line.c_str(), "%d", &pid) == 1) {
+            return pid > 1 && read_proc(pid, state, ppid, name) == 1;
+        }
+    }
+    return false;
+}
 #else
 static int freeze_container() { return -1; }
 static bool container_frozen() { return false; }
@@ -259,6 +282,35 @@ static int kill_container() {
     mark_suspended();
     if (!retval) sent_stop = false;
     return retval;
+}
+
+// When the BOINC service is stopped, all its processes are killed, and Podman may still take the
+// container for running or paused. It then neither kills nor starts it. So make it again.
+// Podman doesn't even remove one that it takes for paused, but it does rename it. The new name is
+// still a BOINC one, so the client removes it once Podman can, which is after the computer restarts.
+// It must not contain the old name: poll_app() takes any container whose name does for the task's.
+// Return false, with nothing changed, if the container may be alive.
+//
+static bool replace_dead_container() {
+    if (container_op("container rm --force")) {
+#ifdef __linux__
+        if (!container_dead()) return false;
+        char cmd[1024];
+        vector<string> out;
+        snprintf(cmd, sizeof(cmd), "rename %s boinc__dead_%d__%s",
+            container_name, (int)getpid(), container_name + strlen("boinc__")
+        );
+        if (checked_command(cmd, out, verbose_all())) return false;
+#else
+        return false;
+#endif
+    }
+    fprintf(stderr, "removed the dead container; the task goes on from its checkpoint\n");
+    // A worker that was still alive after kill_container() may have removed the mark
+    mark_suspended();
+    sent_stop = false;
+    create_container();     // if that fails, so does the start
+    return true;
 }
 
 static void work_stopped(int how) {
@@ -440,7 +492,7 @@ WAIT_FOR_CLIENT = '''    nothing_started = false;
             if (work_state == WORK_PAUSED) {
                 fprintf(stderr, "unpause failed; killing\\n");
                 retval = kill_container();
-                if (retval) {
+                if (retval && !replace_dead_container()) {
                     fprintf(stderr, "kill also failed - quitting\\n");
                     cleanup();
                     boinc_finish(1);
@@ -540,7 +592,9 @@ REPLACEMENTS = (
      '        }\n'
      '#endif\n'
      '        fprintf(stderr, "container is in other state; restarting\\n");\n'
-     '        if (kill_container()) running = true;\n'),
+     '        if (kill_container()) {\n'
+     '            running = !replace_dead_container();\n'
+     '        }\n'),
     ('    if (need_start) {\n', WAIT_FOR_CLIENT + '    if (need_start) {\n'),
     ('    int state;\n    retval = get_container_state(state);\n    if (retval) {\n'
      '        fprintf(stderr, "get_container_state() failed: %d\\n", retval);\n        boinc_finish(1);\n    }\n',

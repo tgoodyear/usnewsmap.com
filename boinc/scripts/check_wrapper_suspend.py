@@ -653,6 +653,36 @@ def wrapper_dies(s):
     s.finishes(runs=2)
 
 
+def service_stops(s):
+    """The service is stopped, which kills the container too, and Podman doesn't notice."""
+    s.task.start()
+    s.works()
+    # Where a wrapper that quits has to kill the container itself, Podman knows that it ended.
+    for quits_first in (False,) if s.expect == "killed" else (True, False):
+        if quits_first:
+            s.send("quit")
+            s.exits()
+        left = processes()
+        conmon = int(Path(f"/proc/{min(left)}/stat").read_text().rpartition(")")[2].split()[1])
+        s.check(Path(f"/proc/{conmon}/comm").read_text().strip() == "conmon", "the container has a monitor")
+        if not quits_first:
+            s.task.wrapper.kill()
+        # The monitor first, or it would record the end of the container
+        for pid in (conmon, *left):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        s.check(s.task.wait(lambda: not processes(), 10), "the container's processes are dead")
+        s.start_again()
+        s.works("the container works after the service was stopped" + (" in order" if quits_first else ""))
+    s.send("suspend")
+    s.is_stopped("suspend")
+    s.send("resume")
+    s.works("the container works again")
+    s.finishes(runs=3)
+
+
 def abort(s):
     s.task.start()
     s.works()
@@ -675,7 +705,8 @@ SCENARIOS = {f.__name__.strip("_"): f for f in (
     suspend, usage, suspend_before_start, quit_, quit_while_suspended, client_dies, signal_, signal_during_command,
     signal_during_start, signal_during_resume, suspend_before_takeover, broken_podman_at_suspend,
     broken_podman_while_running, broken_podman_at_quit, broken_podman_at_abort, abort_while_suspended_and_broken,
-    resume_fails, mark_is_removed_during_kill, signal_at_takeover, broken_podman_at_takeover, half_frozen_at_takeover, wrapper_dies, abort, abort_while_suspended)}
+    resume_fails, mark_is_removed_during_kill, signal_at_takeover, broken_podman_at_takeover,
+    half_frozen_at_takeover, wrapper_dies, service_stops, abort, abort_while_suspended)}
 
 
 def main():

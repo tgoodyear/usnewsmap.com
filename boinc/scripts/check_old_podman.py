@@ -105,7 +105,9 @@ class Task:
 
 
 def container():
-    return podman("ps", "--all", "--filter", "name=check_0", "--format", "{{.Names}}|{{.Status}}")
+    """The task's container. One that the wrapper set aside because Podman can't remove it isn't the task's."""
+    found = podman("ps", "--all", "--filter", "name=check_0", "--format", "{{.Names}}|{{.Status}}")
+    return "\n".join(line for line in found.splitlines() if not line.startswith("boinc__dead_"))
 
 
 def unread(folder, bundle):
