@@ -86,7 +86,7 @@ A client deletes its copy of an output file when the server confirms it. Stock
 `file_upload_handler` confirms a file that is still only in memory, so a server
 that stops hard loses the uploads of the last seconds, and with them finished
 work. The base image patches that (`boinc/scripts/patch-server-upload-sync.py`):
-the file and its folder are synced to disk before the answer, and a failed sync
+the file and its folders are synced to disk before the answer, and a failed sync
 makes the client send the file again. An existing project runs its own copy of the
 handler in `cgi-bin/`. A start of a new image does not replace it. Stop the server
 and run `refresh-project-code.py apply` to do that.

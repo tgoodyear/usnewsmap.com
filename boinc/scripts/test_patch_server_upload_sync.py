@@ -18,7 +18,7 @@ SPEC.loader.exec_module(PATCH)
 SOURCE = os.environ.get("BOINC_SOURCE_ROOT")
 
 # What the handler uses of the rest of BOINC. Requests are not parsed: the test calls the
-# functions that receive a file and report its size. An uploaded file is ./<name>.
+# functions that receive a file and report its size. An uploaded file is upload/a/<name>.
 STUB = r"""
 #pragma once
 #include <cstdarg>
@@ -27,6 +27,8 @@ STUB = r"""
 #include <cstring>
 #include <string>
 #include <tuple>
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/param.h>
 #include <sys/stat.h>
 #define ERR_MKDIR -1
@@ -35,7 +37,7 @@ STUB = r"""
 namespace boinc { using ::fprintf; using ::fread; using ::fgets; using ::fopen; using ::fclose; using ::feof; using ::ferror; }
 struct R_RSA_PUBLIC_KEY {};
 struct CONFIG {
-    char upload_dir[256] = "."; char key_dir[256] = ".";
+    char upload_dir[256] = "upload"; char key_dir[256] = ".";
     int uldl_dir_fanout = 1024, fuh_debug_level = 0, ignore_upload_certificates = 1;
     int fuh_set_initial_permission = 0644, fuh_set_completed_permission = -1;
     int parse_file() { return 0; }
@@ -61,31 +63,53 @@ inline void strip_whitespace(char*) {}
 inline bool is_valid_filename(const char*) { return true; }
 inline bool boinc_file_exists(const char*) { return false; }
 inline int get_log_path(char*, const char*) { return 0; }
-inline int mylockf(int) { return 0; }
-inline int checklockf(int) { return 0; }
+inline int lock(int fd, int type, int how) {
+    struct flock f = {};
+    f.l_type = type;
+    return fcntl(fd, how, &f) ? -1 : how == F_GETLK && f.l_type != F_UNLCK ? f.l_pid : 0;
+}
+inline int mylockf(int fd) { return lock(fd, F_WRLCK, F_SETLK); }
+inline int checklockf(int fd) { return lock(fd, F_RDLCK, F_GETLK); }
 inline int get_filesystem_info(double& t, double& a, char*) { t = a = 1e12; return 0; }
-inline int dir_hier_path(const char* n, const char* d, int, char* p, bool = false) { sprintf(p, "%s/%s", d, n); return 0; }
+inline int dir_hier_path(const char* n, const char* d, int, char* p, bool = false) { sprintf(p, "%s/a/%s", d, n); return 0; }
 inline std::tuple<int, bool> check_string_signature(const char*, const char*, R_RSA_PUBLIC_KEY&) { return {0, true}; }
 inline std::tuple<int, R_RSA_PUBLIC_KEY> scan_public_key_hex(FILE*) { return {0, {}}; }
 """
-# fsync here replaces the C library's: it says what it was given, and fails on request.
+# fsync here replaces the C library's: it says what it was given, and whether another upload could
+# change the file meanwhile. It fails on request, once.
 MAIN = r"""
 #define main handler_main
 #include "file_upload_handler.cpp"
 #undef main
+#include <sys/wait.h>
 extern "C" int fsync(int fd) {
     struct stat s;
     fstat(fd, &s);
-    const char* what = S_ISDIR(s.st_mode) ? "folder" : "file";
-    if (S_ISDIR(s.st_mode)) printf("sync folder\n");
-    else printf("sync file %d\n", (int)s.st_size);
+    struct stat top;
+    stat("upload", &top);
+    const char* what = !S_ISDIR(s.st_mode) ? "file" : s.st_ino == top.st_ino ? "root" : "folder";
+    printf("sync %s", what);
+    if (!S_ISDIR(s.st_mode)) {
+        printf(" %d", (int)s.st_size);
+        fflush(stdout);
+        if (!fork()) {  // a lock doesn't stop the process that has it
+            if (!lock(open("upload/a/result", O_WRONLY), F_WRLCK, F_SETLK)) printf(" unlocked");
+            fflush(stdout);
+            _exit(0);
+        }
+        wait(NULL);
+    }
+    printf("\n");
     const char* fails = getenv("SYNC_FAILS");
-    if (fails && !strcmp(fails, what)) { errno = EIO; return -1; }
+    if (fails && !strcmp(fails, what)) { unsetenv("SYNC_FAILS"); errno = EIO; return -1; }
     return 0;
 }
 int main(int, char** argv) {
-    char name[] = "result", path[] = "./result";
+    char name[] = "result", path[] = "upload/a/result";
     std::string what = argv[1];
+    mkdir("upload", 0755);
+    mkdir("upload/a", 0755);
+    if (argv[1] && getenv("COMPLETED")) config.fuh_set_completed_permission = 0444;
     if (what == "size") return handle_get_file_size(name);
     if (what == "empty") return accept_empty_file(name, path);
     return copy_socket_to_file(stdin, name, path, atof(argv[2]), atof(argv[3]));
@@ -95,10 +119,9 @@ int main(int, char** argv) {
 
 class PatchText(unittest.TestCase):
     def test_refuses_a_changed_or_patched_source(self):
-        stock = PATCH.HELPER_BEFORE + PATCH.CLOSE_AND_CONFIRM * 2 + PATCH.SIZE
+        stock = "".join(old for old, _ in PATCH.REPLACEMENTS)
         patched = PATCH.patch_source(stock)
-        self.assertEqual(patched.count("if (!on_disk(fd, path))"), 3)
-        for text in ("something else", patched, stock + PATCH.CLOSE_AND_CONFIRM, stock + PATCH.SIZE):
+        for text in ("something else", patched, *(stock + old for old, _ in PATCH.REPLACEMENTS)):
             with self.assertRaises(ValueError):
                 PATCH.patch_source(text)
 
@@ -125,11 +148,11 @@ class UploadSync(unittest.TestCase):
                      "sched_msgs.h", "sched_util.h"):
             (self.root / name).write_text('#include "stub.h"\n')
         subprocess.run(["g++", "-std=c++17", "-w", "-o", "handler", "main.cpp"], cwd=self.root, check=True)
-        self.file = self.root / "result"
+        self.file = self.root / "upload/a/result"
 
-    def ask(self, *request, data=b"", fails=None):
+    def ask(self, *request, data=b"", fails=None, completed=False):
         """What the handler did, in order: each sync, then the status it answered."""
-        env = {**os.environ, "SYNC_FAILS": fails} if fails else None
+        env = {**os.environ, **({"SYNC_FAILS": fails} if fails else {}), **({"COMPLETED": "1"} if completed else {})}
         out = subprocess.run(["./handler", *request], cwd=self.root, env=env, input=data,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode()
         keep = ("sync", "<status>", "<file_size>")
@@ -137,29 +160,46 @@ class UploadSync(unittest.TestCase):
 
     def test_a_file_is_on_disk_before_it_is_confirmed(self):
         self.build(patched=True)
-        synced = ["sync file 10", "sync folder"]
+        synced = ["sync file 10", "sync folder", "sync root"]
         self.assertEqual(self.ask("upload", "0", "10", data=b"0123456789"), [*synced, "<status>0</status>"])
         self.assertEqual(self.file.read_bytes(), b"0123456789")
         self.assertEqual(self.ask("size"), [*synced, "<status>0</status>", "<file_size>10</file_size>"])
-        self.file.unlink()
-        self.assertEqual(self.ask("empty"), ["sync file 0", "sync folder", "<status>0</status>"])
+
+    def test_an_empty_file_is_on_disk_before_it_is_confirmed(self):
+        self.build(patched=True)
+        # It has nothing that another upload could change
+        self.assertEqual(self.ask("empty"),
+                         ["sync file 0 unlocked", "sync folder", "sync root", "<status>0</status>"])
 
     def test_an_upload_that_was_cut_goes_on(self):
         self.build(patched=True)
-        self.assertEqual(self.ask("upload", "0", "10", data=b"0123"), ["<status>1</status>"])
-        self.file.write_bytes(b"0123")
+        self.assertEqual(self.ask("upload", "0", "10", data=b"0123"),
+                         ["sync file 4", "sync folder", "sync root", "<status>1</status>"])
+        self.assertEqual(self.file.read_bytes(), b"0123")
         self.assertEqual(self.ask("size")[-1], "<file_size>4</file_size>")
         self.assertEqual(self.ask("upload", "4", "10", data=b"456789")[-1], "<status>0</status>")
         self.assertEqual(self.file.read_bytes(), b"0123456789")
 
     def test_a_failed_sync_makes_the_client_send_the_file_again(self):
         self.build(patched=True)
-        for fails in ("file", "folder"):
-            for request in (("upload", "0", "10"), ("size",)):
-                with self.subTest(fails=fails, request=request[0]):
+        self.ask("empty")
+        for fails in ("file", "folder", "root"):
+            for request, data in ((("upload", "0", "10"), b"0123456789"), (("upload", "0", "10"), b"0123"),
+                                  (("size",), b"")):
+                with self.subTest(fails=fails, request=request[0], sent=len(data)):
                     self.file.write_bytes(b"0123456789")
-                    self.assertEqual(self.ask(*request, data=b"0123456789", fails=fails)[-1], "<status>1</status>")
+                    self.assertEqual(self.ask(*request, data=data, fails=fails)[-2:],
+                                     ["sync file 0", "<status>1</status>"], "the emptying is synced too")
                     self.assertEqual(self.ask("size")[-1], "<file_size>0</file_size>")
+
+    def test_a_file_that_is_made_read_only_is_synced_first(self):
+        self.build(patched=True)
+        sent = self.ask("upload", "0", "10", data=b"0123456789", completed=True, fails="file")
+        self.assertEqual(sent[-1], "<status>1</status>")
+        self.assertTrue(self.file.stat().st_mode & 0o200, "the client can send it again")
+        self.assertEqual(self.ask("upload", "0", "10", data=b"0123456789", completed=True)[-1], "<status>0</status>")
+        self.assertFalse(self.file.stat().st_mode & 0o200)
+        self.assertEqual(self.ask("size")[-1], "<file_size>10</file_size>")
 
     def test_stock_boinc_confirms_without_a_sync(self):
         self.build(patched=False)
