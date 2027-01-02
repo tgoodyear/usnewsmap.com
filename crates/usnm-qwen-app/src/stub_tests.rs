@@ -173,6 +173,61 @@ fn a_crop_the_server_refuses_fails_alone_and_the_unit_goes_on() {
     assert!(!slot.join(CHECKPOINT_FILE).exists());
 }
 
+/// The unit of two crops under the loop guard, whose first crop has about 20 KB of text. The
+/// server sends it a few letters at a time, 2.7 MB in all.
+#[test]
+fn a_long_reading_is_cut_and_the_unit_goes_on() {
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged_refusing(400);
+    let bin = slot.join("llama-server");
+    let script = std::fs::read_to_string(&bin).unwrap();
+    let (head, rest) = script.split_once("        if served == 1:\n").unwrap();
+    let (_, tail) = rest.split_once("            return\n").unwrap();
+    let long = r#"        if served == 1:
+            assert b'"stream":true' in body
+            text = " ".join("word%d" % i for i in range(2200))
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.send_header("Connection", "close"); self.end_headers()
+            try:
+                for i in range(0, len(text), 3):
+                    ev = {"id": "x" * 300, "choices": [{"delta": {"content": text[i:i + 3]}, "finish_reason": None}]}
+                    self.wfile.write(("data: %s\n\n" % json.dumps(ev)).encode())
+                self.wfile.write(b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n')
+            except OSError:
+                pass  # the reader has enough
+            return
+"#;
+    std::fs::write(&bin, format!("{head}{long}{tail}")).unwrap();
+    let mut job: usnm_ocr_contract::qwen::Job =
+        serde_json::from_slice(&std::fs::read(slot.join(JOB_FILE)).unwrap()).unwrap();
+    job.prompt_version = usnm_ocr_contract::qwen::PROMPT_VERSION_LOOP_GUARD;
+    job.id = job.identity().unwrap();
+    std::fs::write(
+        slot.join(JOB_FILE),
+        serde_json::to_vec_pretty(&job).unwrap(),
+    )
+    .unwrap();
+
+    run_slot_with(&slot, None, Some(Duration::from_secs(120))).unwrap();
+    let result: ResultManifest =
+        serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+    let diag = std::fs::read_to_string(slot.join(DIAG_FILE)).unwrap();
+    assert_eq!(result.outcome, Outcome::Ok, "{diag}");
+    let readings: Readings =
+        serde_json::from_slice(&std::fs::read(slot.join(READINGS_FILE)).unwrap()).unwrap();
+    assert_eq!(readings.readings.len(), 2);
+    let whole: Vec<String> = (0..2200).map(|i| format!("word{i}")).collect();
+    assert_eq!(
+        readings.readings[0].text,
+        whole.join(" ")[..usnm_ocr_contract::qwen::MAX_CROP_TEXT].trim_end()
+    );
+    assert_eq!(readings.readings[1].text, "second reading");
+    assert!(diag.contains("reading_cut_at_size_limit"), "{diag}");
+    assert_eq!(launches(&state), 1);
+}
+
 #[test]
 fn a_server_error_still_fails_the_unit() {
     if !python_available() {
