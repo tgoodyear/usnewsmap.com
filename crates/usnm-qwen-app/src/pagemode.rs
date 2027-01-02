@@ -693,7 +693,7 @@ fn worker(sh: &Shared<'_, '_>) {
             return;
         }
         sh.wait_while_suspended();
-        if sh.control.wait_if_suspended_or_should_exit().is_break() {
+        if sh.control.should_exit().is_some() {
             sh.end(Ending::Exit);
             return;
         }

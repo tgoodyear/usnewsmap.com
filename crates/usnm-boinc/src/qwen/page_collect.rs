@@ -37,7 +37,10 @@ use std::{
 use usnm_core::ocr_engine::{Digest, Fields, OcrEngineTag};
 use usnm_ocr_contract::{
     boinc::{is_sha256, sha256},
-    qwen::{Engine, Job, Outcome, Readings, ResultManifest, MAX_JOB_JSON, MAX_RESULT_JSON},
+    qwen::{
+        Engine, Job, Outcome, Readings, ResultManifest, GPU_MS_CLOCK_ACTIVE, GPU_MS_CLOCK_KEY,
+        MAX_JOB_JSON, MAX_RESULT_JSON,
+    },
 };
 
 /// `boinc/apps/qwen/weights.lock`: the two Xiaomi files' checksums make the tag's `models=`.
@@ -198,7 +201,8 @@ pub struct CostRow {
     /// which counts a discarded generation, else the page's share of the readings' tokens.
     pub page_share: f64,
     /// The worker's own GPU time for the page, over every run of the task and without the time it
-    /// was suspended. A result without it: `(load_ms + engine_ms) * page_share / 1000`.
+    /// was suspended, where the result says it was counted so (`gpu_ms_clock`). Any other result:
+    /// `(load_ms + engine_ms) * page_share / 1000`.
     pub gpu_seconds: f64,
     pub regions: usize,
     /// Completion tokens of the page's readings; a discarded generation's are not here.
@@ -401,8 +405,11 @@ fn cost_rows(
         let total: u64 = r.readings.iter().map(|x| u64::from(x.tokens)).sum();
         // The worker's own split counts the GPU time of every run of the task, and the tokens of
         // a reading discarded as over its region's budget. The result's load and read times are
-        // the last run's alone, with any suspension in it, so they are used only without one.
-        let split = worker_split(r, pages.len()).filter(|ms| ms.iter().any(|v| *v > 0));
+        // the last run's alone, with any suspension in it. An older worker's split has suspended
+        // time in it too: it gives the share where a region was refused, and never the time.
+        let active = r.diag.get(GPU_MS_CLOCK_KEY).map(String::as_str) == Some(GPU_MS_CLOCK_ACTIVE);
+        let split = worker_split(r, pages.len())
+            .filter(|ms| (active || !r.refused.is_empty()) && ms.iter().any(|v| *v > 0));
         for (at, p) in pages.iter().enumerate() {
             let mine: Vec<_> = r
                 .readings
@@ -432,7 +439,7 @@ fn cost_rows(
                 load_ms: m.load_ms,
                 engine_ms: m.engine_ms,
                 page_share,
-                gpu_seconds: split.as_ref().map_or_else(
+                gpu_seconds: split.as_ref().filter(|_| active).map_or_else(
                     || (m.load_ms + m.engine_ms) as f64 * page_share / 1000.0,
                     |ms| ms[at] as f64 / 1000.0,
                 ),
@@ -903,8 +910,8 @@ mod tests {
         );
     }
 
-    /// The worker's own GPU time is the cost, over every run of the task and without suspended
-    /// time, whether or not a region was refused. Older results have only the last run's times.
+    /// The worker's own GPU time is the cost where the result says it has no suspended time in it,
+    /// whether or not a region was refused. An older worker's gives at most the page's share.
     #[test]
     fn the_cost_is_the_workers_own_gpu_time_where_the_result_has_it() {
         let job = job();
@@ -918,8 +925,15 @@ mod tests {
         let all = [("r0001", R1), ("r0002", R2), ("r0003", R1)];
         let files = write_result(dir.path(), "x_0", &job, &all, "4");
         let l = load(&files).unwrap();
-        let cost = |diag: Option<&str>| {
+        let cost = |diag: Option<&str>, active: bool, refused: bool| {
             let mut r = l.readings.clone();
+            if active {
+                r.diag
+                    .insert(GPU_MS_CLOCK_KEY.into(), GPU_MS_CLOCK_ACTIVE.into());
+            }
+            if refused {
+                r.refused.push("r0009".into());
+            }
             if let Some(v) = diag {
                 r.diag.insert("gpu_ms_by_page".into(), v.into());
             }
@@ -927,9 +941,12 @@ mod tests {
             let rows = cost_rows(&pages, &job, &results, None, &BTreeSet::new());
             (rows[0].gpu_seconds, rows[0].page_share)
         };
-        assert_eq!(cost(None), (100.0, 1.0));
-        assert_eq!(cost(Some("0=250000")), (250.0, 1.0));
-        assert_eq!(cost(Some("0=0")), (100.0, 1.0));
+        for refused in [false, true] {
+            assert_eq!(cost(None, true, refused), (100.0, 1.0));
+            assert_eq!(cost(Some("0=250000"), true, refused), (250.0, 1.0));
+            assert_eq!(cost(Some("0=0"), true, refused), (100.0, 1.0));
+            assert_eq!(cost(Some("0=250000"), false, refused), (100.0, 1.0));
+        }
     }
 
     /// A finished Xiaomi result of `job` reading `texts`, as the worker writes it: the three

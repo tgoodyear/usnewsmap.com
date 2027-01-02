@@ -70,6 +70,12 @@ const MAX_RESULT_CROPS: usize = if MAX_PAGE_REGIONS > MAX_BUNDLE_CROPS {
 } else {
     MAX_BUNDLE_CROPS
 };
+/// The `diag` fact that says how the worker counted the GPU time in `gpu_ms_by_page`.
+pub const GPU_MS_CLOCK_KEY: &str = "gpu_ms_clock";
+/// Over every run of the task, without the time it was suspended. Workers before 1.25 give no
+/// `gpu_ms_clock`, and their time has any suspension in it.
+pub const GPU_MS_CLOCK_ACTIVE: &str = "active";
+
 /// The `diag` fact that marks the looped readings, one bit a reading in hex.
 pub const LOOP_BITS_KEY: &str = "repetition_loop_crop_bits";
 /// Most concurrent requests (`llama-server --parallel`) a page-mode task runs.

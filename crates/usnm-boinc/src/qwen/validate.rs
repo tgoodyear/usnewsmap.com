@@ -226,6 +226,28 @@ pub fn project_job_file(project: &Path, job_id: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// The job id in a result file's BOINC name, `usnm_qwen_<job id>_<n>_r<random>_<i>`, which the
+/// server chose. None for a file named any other way, such as one checked by hand.
+fn assigned_job_id(file: &Path) -> Option<&str> {
+    let name = file.file_name()?.to_str()?.strip_prefix("usnm_qwen_")?;
+    let (id, _) = name.split_once('_')?;
+    usnm_ocr_contract::boinc::is_sha256(id).then_some(id)
+}
+
+/// Fails unless the result names the job its files were assigned to. The host writes `job_id`, so
+/// nothing is looked up by it or kept under it before this. A wrong id makes the result invalid;
+/// it is never a [`StagedJobError`], which BOINC would try again without end.
+fn check_assigned(files: &[PathBuf], l: &Loaded) -> anyhow::Result<()> {
+    for id in files.iter().filter_map(|f| assigned_job_id(f)) {
+        anyhow::ensure!(
+            id == l.result.job_id,
+            "the result names job {:?}, but was assigned job {id}",
+            l.result.job_id
+        );
+    }
+    Ok(())
+}
+
 /// Where the guard looks for LoC's text per crop.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Guard<'a> {
@@ -240,9 +262,11 @@ pub struct Guard<'a> {
 /// The result is kept first, so an invalid one stays on record. One log line
 /// says what was counted. A benchmark result and one that did not finish
 /// (its outcome already says so) are not guarded. A job that was asked for and can't be used is a
-/// [`StagedJobError`], before anything is kept: the result may be a benchmark's.
+/// [`StagedJobError`], before anything is kept: the result may be a benchmark's. A result that
+/// names another job than it was assigned is invalid before that.
 pub fn check_with(files: &[PathBuf], keep: Option<&Path>, guard: Guard<'_>) -> anyhow::Result<()> {
     let l = load(files)?;
+    check_assigned(files, &l)?;
     let id = &l.result.job_id;
     let job = staged_job_path(guard.job, guard.project, id)?
         .map(|path| staged_job(&path, id))
@@ -352,7 +376,9 @@ pub fn resolve_page_rule(
     if job.is_none() && project.is_none() {
         return Ok((rule, None));
     }
-    let job_id = load(files)?.result.job_id;
+    let l = load(files)?;
+    check_assigned(files, &l)?;
+    let job_id = l.result.job_id;
     let found = staged_job_path(job, project, &job_id)?;
     let is_page_mode = match &found {
         Some(path) => staged_job(path, &job_id)?.page_mode.is_some() && page_rule,
@@ -419,6 +445,8 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
         bundle_verdict
     };
     let (la, lb) = (load(a)?, load(b)?);
+    check_assigned(a, &la)?;
+    check_assigned(b, &lb)?;
     let staged = guard_job
         .map(|path| staged_job(path, &la.result.job_id))
         .transpose()?;
@@ -786,8 +814,9 @@ fn same_crops(a: &Loaded, b: &Loaded) -> bool {
 }
 
 /// Whether both results account for the same crops, each once as read or as refused, where a host
-/// may have left out the few that [`crops_left_out_allowed`] grants a long unit because each kept
-/// failing on its card. For benchmark units only: another pair would meet the same crop on the
+/// may have left out a few because each kept failing on its card: as many as
+/// [`crops_left_out_allowed`] grants for the crops the other host read, so that what is left still
+/// carries the pair. For benchmark units only: another pair would meet the same crop on the
 /// same card again, and the crop scores as empty. A crop one side left out still counts as one
 /// that does not agree (see [`agreeing_crops`]). Units the worker leaves no crop out of are held
 /// to [`same_crops`].
@@ -806,8 +835,11 @@ fn same_crops_but_few_left_out(a: &Loaded, b: &Loaded) -> bool {
     let (Some((ra, xa)), Some((rb, xb))) = (named(a), named(b)) else {
         return false;
     };
-    let allowed = crops_left_out_allowed(xa.len());
-    xa == xb && ra.difference(&rb).count() <= allowed && rb.difference(&ra).count() <= allowed
+    // Whether the crops only `x` refused are few beside those the other side read.
+    let few = |x: &BTreeSet<&str>, y: &BTreeSet<&str>, other: &Loaded| {
+        x.difference(y).count() <= crops_left_out_allowed(other.readings.readings.len())
+    };
+    xa == xb && few(&ra, &rb, b) && few(&rb, &ra, a)
 }
 
 /// Writes `<pages>/<job_id>/unit-verdict.json` for a bundle pair that
@@ -1779,6 +1811,19 @@ pub(crate) mod tests {
         // Two of 300 crops may be refused by one side alone, and a third may not.
         settles(&a, &without("two", &[100, 101])).unwrap();
         settles(&a, &without("three", &[100, 101, 102])).unwrap_err();
+        // With 44 refused by both, the peer read 256 crops: too few to leave one more out.
+        let both: Vec<usize> = (200..244).collect();
+        let peer = without("both", &both);
+        settles(&peer, &peer).unwrap();
+        for more in [&[100][..], &[100, 101]] {
+            let b = without("more", &[more, &both].concat());
+            settles(&peer, &b).unwrap_err();
+            settles(&b, &peer).unwrap_err();
+        }
+        // With 43, it read 257.
+        let peer = without("both43", &both[..43]);
+        let b = without("more43", &[&[100, 101], &both[..43]].concat());
+        settles(&peer, &b).unwrap();
         // The blank crop under another crop's name.
         let mut swapped = texts.clone();
         swapped[100].0 = "sample-synthetic-public_public-000:c999";
@@ -1863,6 +1908,55 @@ pub(crate) mod tests {
             found,
             Some(project.canonicalize().unwrap().join("job.json"))
         );
+    }
+
+    /// The host writes the job id, so it is held to the one in BOINC's file name before the
+    /// staged job is looked up, and a wrong one is invalid, not a lookup to try again.
+    #[test]
+    fn a_result_that_names_another_job_than_it_was_assigned_is_invalid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = write_crops(tmp.path(), "a", &[("c01", LONG_A)], Some(1));
+        let own = load(&files).unwrap().result.job_id;
+        let named = |id: &str, dir: &str| -> Vec<PathBuf> {
+            let dir = tmp.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            (files.iter().enumerate())
+                .map(|(i, f)| {
+                    let to = dir.join(format!("usnm_qwen_{id}_0_r1234567_{i}"));
+                    std::fs::copy(f, &to).unwrap();
+                    to
+                })
+                .collect()
+        };
+        let (right, wrong) = (named(&own, "right"), named(&"b".repeat(64), "wrong"));
+        // A project that can't be asked, which would be tried again.
+        let project = tmp.path().join("no-project");
+        let guard = Guard {
+            job: None,
+            project: Some(&project),
+        };
+        let resolve =
+            |f: &[PathBuf]| resolve_page_rule(f, Rule::StrictV1, true, None, Some(&project));
+        let kept = tmp.path().join("kept");
+        for err in [
+            check_with(&wrong, Some(&kept), guard).unwrap_err(),
+            check_with(&wrong, Some(&kept), Guard::default()).unwrap_err(),
+            resolve(&wrong).unwrap_err(),
+            compare(&wrong, &right, 0.7, None, None).unwrap_err(),
+            compare(&right, &wrong, 0.7, None, None).unwrap_err(),
+        ] {
+            assert!(err.downcast_ref::<StagedJobError>().is_none(), "{err}");
+            assert!(err.to_string().contains("was assigned job"), "{err}");
+        }
+        assert!(!kept.exists());
+        // The right one goes on to the lookup, and settles without one.
+        for err in [
+            check_with(&right, Some(&kept), guard).unwrap_err(),
+            resolve(&right).unwrap_err(),
+        ] {
+            assert!(err.downcast_ref::<StagedJobError>().is_some(), "{err}");
+        }
+        compare(&right, &right, 0.7, None, None).unwrap();
     }
 
     /// Rewrites `files` as a result of `plan_class` run on `device`.

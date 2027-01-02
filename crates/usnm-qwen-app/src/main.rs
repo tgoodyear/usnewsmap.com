@@ -62,8 +62,8 @@ use usnm_ocr_contract::{
     quality::{MAX_BUNDLE_SCAN, MAX_SCAN},
     qwen::{
         context_size, crops_left_out_allowed, image_min_tokens, loop_guard, Crop, Engine, Job,
-        Outcome, Reading, Readings, ResultManifest, MAX_ERROR, MAX_JOB_JSON, PROMPT_VERSION,
-        SUPPORTED_PROMPT_VERSIONS, VERSION,
+        Outcome, Reading, Readings, ResultManifest, GPU_MS_CLOCK_ACTIVE, GPU_MS_CLOCK_KEY,
+        MAX_ERROR, MAX_JOB_JSON, PROMPT_VERSION, SUPPORTED_PROMPT_VERSIONS, VERSION,
     },
     surya::Host,
 };
@@ -733,7 +733,11 @@ fn run_crops(
     // server, so one that no longer starts costs it nothing.
     let all_saved = (saved.as_ref())
         .is_some_and(|cp| cp.readings.len() + cp.crop_errors.len() == l.job.crops.len());
-    let mut llama = match existing_port.or(all_saved.then_some(0)) {
+    // Nor does one whose earlier runs used all its time: it ends as out of time below, and must not
+    // hold the card for the minutes a server takes to load.
+    let no_server = all_saved
+        || (saved.as_ref()).is_some_and(|cp| Duration::from_millis(cp.elapsed_ms) >= deadline);
+    let mut llama = match existing_port.or(no_server.then_some(0)) {
         Some(p) => Llama {
             srv: None,
             port: p,
@@ -819,7 +823,7 @@ fn run_crops(
         Some(mut existing) => {
             // The last run's GPU time, as far as it was saved, joins the earlier runs'.
             existing.gpu_ms += std::mem::take(&mut existing.run_ms);
-            if !all_saved
+            if !no_server
                 && (existing.restart_log.last()).is_some_and(|n| n.starts_with(SERVER_START_NOTE))
             {
                 // It has started now: a later failure to start counts from one again.
@@ -886,7 +890,8 @@ fn run_crops(
                 saver.flush_at(&mut cp, work, clock_ms());
             }
         });
-        if control.wait_if_suspended_or_should_exit().is_break() {
+        // Not a wait of its own: a suspension that began just now would pass without a save.
+        if control.should_exit().is_some() {
             outcome = Outcome::Failed;
             break;
         }
@@ -1339,6 +1344,7 @@ fn run_crops(
             &pagemode::tokens_by_page(&l.job, &out_readings, &discarded_tokens),
         );
         r_diag.extend(pagemode::gpu_ms_entries(&shares));
+        r_diag.insert(GPU_MS_CLOCK_KEY.into(), GPU_MS_CLOCK_ACTIVE.into());
     }
     let device = gpu.device_label.clone();
     let readings = Readings {

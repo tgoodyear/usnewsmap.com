@@ -1071,6 +1071,9 @@ fn a_resumed_task_goes_on_with_the_time_it_had_left() {
         let result: ResultManifest =
             serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
         assert_eq!(result.outcome, outcome, "{elapsed_ms}");
+        // No server is loaded for a task that has no time left.
+        let started = state.join("launches").exists();
+        assert_eq!(started, outcome == Outcome::Ok, "{elapsed_ms}");
     }
 }
 
@@ -1317,6 +1320,7 @@ fn page_mode_does_not_count_a_suspension() {
     assert_eq!(readings.readings.len(), 9);
     assert_eq!(launches(&state), 1);
     let (result, ..) = read_result(&slot);
+    assert_eq!(readings.diag["gpu_ms_clock"], "active");
     let gpu = readings.diag["gpu_ms_by_page"].strip_prefix("0=").unwrap();
     let gpu: u64 = gpu.parse().unwrap();
     assert!(gpu < result.load_ms + 8_500, "{gpu}");
@@ -1359,11 +1363,11 @@ fn page_mode_counts_its_time_over_every_run() {
     // A run whose earlier runs used the whole deadline reads nothing more.
     on_disk.save(&slot).unwrap();
     let requests = || read_state(&state, "requests").len();
-    let before = requests();
+    let (before, started) = (requests(), launches(&state));
     tell(&slot, "<resume/>");
     run_slot_with(&slot, None, Some(Duration::from_millis(on_disk.elapsed_ms))).unwrap();
     assert_eq!(read_result(&slot).0.outcome, Outcome::Timeout);
-    assert_eq!(requests(), before);
+    assert_eq!((requests(), launches(&state)), (before, started));
 
     // A checkpoint of an app version that did not record the time is read, as with none used.
     let mut old = serde_json::to_value(&on_disk).unwrap();
