@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -29,7 +30,7 @@ PATCH = load("patch-wrapper-usage")
 SOURCE = PATCH.NEEDS + "\n" + "".join(old for old, _ in PATCH.REPLACEMENTS)
 
 # Reads the use of the process named in the file `root` each time a line comes in. 0: Podman can't tell.
-# +N: the wrapper has reported N seconds on an assumption.
+# +N C: the wrapper has reported N seconds, on the assumption that C CPUs are in use.
 READER = r'''#include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -58,7 +59,8 @@ int main() {
     fflush(stdout);
     while (fgets(line, sizeof(line), stdin)) {
         double seconds, rss;
-        if (line[0] == '+') assumed_seconds += atof(line+1);
+        double assumed;
+        if (sscanf(line, "+%%lf %%lf", &assumed, &assumed_cpus) == 2) assumed_seconds += assumed;
         int retval = container_usage(seconds, rss, line[0] != '-');
         if (retval) seconds = rss = 0;
         printf("%%d %%f %%f\n", retval, seconds, rss);
@@ -177,14 +179,24 @@ class Usage(unittest.TestCase):
                 # Podman can't tell at first, and the wrapper reports an assumption meanwhile.
                 for assumed in (0.3, 1):
                     with self.subTest(assumed=assumed):
-                        (slot / "root").write_text("0")
                         third = reader()
-                        self.assertEqual(third.ask(f"+{assumed}")[0], "-1")
                         container, total = worker(), assumed
+                        root = (slot / "root").read_text()
+                        (slot / "root").write_text("0")
+                        time.sleep(0.5)
+                        self.assertEqual(third.ask(f"+{assumed} 2")[0], "-1")
+                        (slot / "root").write_text(root)
                         for work in ("0.6", "0.6"):
                             used = float(container.ask(work)[0])
                             total += float(third.ask()[1])
                             self.assertAlmostEqual(total, max(used, assumed), delta=0.1)
+
+                # The container it assumed that of was killed, and has started again since.
+                (slot / "root").write_text("0")
+                fourth = reader()
+                self.assertEqual(fourth.ask("+60 0.01")[0], "-1")
+                used = float(worker().ask("0.5")[0])
+                self.assertAlmostEqual(float(fourth.ask()[1]), used, delta=0.1)
             finally:
                 for process in opened:
                     if process.process.poll() is None:

@@ -29,6 +29,8 @@ from pathlib import Path
 NEEDS = "static int process_tree(int root, vector<int> &tree) {"
 
 FUNCTION = r'''#ifdef __linux__
+#include <ctime>
+
 struct PROC_USAGE {
     unsigned long long ticks;    // CPU time, with that of children that have ended
     unsigned long long started;  // since the computer started
@@ -109,10 +111,16 @@ static int container_usage(double &seconds, double &rss, bool ask) {
         // An earlier wrapper has reported what a container used that is older than this wrapper.
         // It reported every second until it stopped, so we leave out about a second. If it was killed, we
         // also leave out what the container used until now: too little does less harm than counting twice.
-        // What this one has reported on an assumption counts too.
+        // What this one has reported on an assumption counts too. The container may have been killed and
+        // started again since, and what was reported before that start isn't its own.
         PROC_USAGE self;
         bool older = !read_usage("self", self) && root_started < self.started;
-        counted = older ? ticks : assumed_seconds * sysconf(_SC_CLK_TCK);
+        long hz = sysconf(_SC_CLK_TCK);
+        timespec now;
+        clock_gettime(CLOCK_BOOTTIME, &now);
+        double most = (now.tv_sec + now.tv_nsec/1e9 - (double)root_started/hz) * assumed_cpus;
+        double reported = assumed_seconds < most ? assumed_seconds : most;
+        counted = older ? ticks : reported > 0 ? reported * hz : 0;
         found = true;
     }
     // A process that ends while we read can be missed, or count twice. That is made up for next time.
