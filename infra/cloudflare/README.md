@@ -8,6 +8,9 @@ Terraform for the `usnewsmap.com` zone's settings that the Worker deploys don't 
   `rules/cache-other.json`.
 - **Configuration Rules** (`http_config_settings`): `scripts/onprem/serving/azure-proxy-config-rule.json`
   ([ADR-0028](../../docs/design/adr/0028-cloudflare-with-azure-origin.md)), after any in `rules/config-other.json`.
+- **TLS**: 1.2 or newer from visitors, and strict certificate checks on origins. The minimum doesn't cover R2
+  custom domains: `models.usnewsmap.com` has its own, set to 1.2 on the bucket `usnm-boinc-models` and not in
+  Terraform.
 - **Request tracing**: off, since traces would carry the search words.
 
 The rule files stay in `scripts/onprem/serving/`, next to the tests that check them. Terraform
@@ -68,8 +71,9 @@ State is in the R2 bucket `usnm-tfstate`.
 2. Create the account API token `usnm-terraform` with an expiry and no client IP condition, since it's used
    from GitHub-hosted runners.
    Give it:
-   - Zone `usnewsmap.com`: Zone Read, Cache Rules Edit, Config Rules Edit, Zone Settings Read, and the
-     observability permission request tracing needs (Zone Observability Edit)
+   - Zone `usnewsmap.com`: Zone Read, Cache Rules Edit, Config Rules Edit, Zone Settings Edit, Zone WAF
+     Edit (for the managed firewall and rate limiting rules, not in Terraform yet), and the observability
+     permission request tracing needs (Zone Observability Edit)
    - R2: Object Read & Write on `usnm-tfstate` only
 
    Nothing else: in particular no Cloudflare Tunnel permission.
@@ -107,7 +111,7 @@ These are set in the dashboard, and the repository doesn't record their current 
 means reading them from the zone first:
 
 - DNS records (the tunnel CNAMEs, `boinc`, `ocr`, `models`, CAA, SPF, DMARC, DKIM, verification TXT)
-- zone settings ([ADR-0027](../../docs/design/adr/0027-onprem-serving-behind-cloudflare.md) decision 3)
+- the other zone settings ([ADR-0027](../../docs/design/adr/0027-onprem-serving-behind-cloudflare.md) decision 3)
 - the redirects (`www` to the apex, `usnm_boinc_models_r2`), the leaked-credential rate-limit rule and the
   managed WAF settings
 - R2 buckets, the `usnm-check` D1 database and Turnstile widget

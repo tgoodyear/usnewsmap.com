@@ -92,3 +92,19 @@ resource "cloudflare_zone_tracing" "usnewsmap" {
   propagation_policy = "reject"
   forward_context    = true
 }
+
+# Nothing older than TLS 1.2 is accepted. R2 custom domains (models.usnewsmap.com) don't follow this: each has its
+# own minimum, set on the bucket.
+resource "cloudflare_zone_setting" "min_tls_version" {
+  zone_id    = local.zone_id
+  setting_id = "min_tls_version"
+  value      = "1.2"
+}
+
+# Strict: Cloudflare checks an origin's certificate. Every proxied name here is served by a Worker, R2 or a tunnel, so
+# nothing relies on the looser "full"; this covers any origin added later.
+resource "cloudflare_zone_setting" "ssl" {
+  zone_id    = local.zone_id
+  setting_id = "ssl"
+  value      = "strict"
+}
