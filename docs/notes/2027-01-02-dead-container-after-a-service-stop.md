@@ -19,16 +19,20 @@ This is what happens in the packaged Linux BOINC service:
 
 The wrappers since `usnm_ocr` 1.14 do this, because they freeze the container: a process that isn't frozen can still end when systemd first asks it to. A restart of the computer shouldn't cause it, because Podman then discards its records of running containers. An update of the BOINC package or `systemctl restart boinc-client` can.
 
-When the kill fails, the wrapper now removes the container with `podman rm --force` and makes a new one from the same image. The work is in the task's slot folder, not in the container, so the worker goes on from its checkpoint. If the removal fails too, for example because Podman doesn't answer, the wrapper does what it did before.
+When the kill fails, the wrapper now removes the container with `podman rm --force` and makes a new one from the same image. The work is in the task's slot folder, not in the container, so the worker goes on from its checkpoint.
 
-The new scenario `service_stops` does the same to a container with a real Podman: it kills the monitor and then the container's processes, once after an orderly quit and once without one. The release checks for Linux, Mac and Windows refuse a wrapper without this change.
+**A paused container.** Where BOINC runs as a user with a systemd user session, the wrapper pauses the container with `podman pause` instead. If its processes are killed in that state, Podman 4.9.3 can't get rid of it: `rm --force`, `kill`, `stop`, `unpause` and `container cleanup` all fail, with `crun` and with `runc`. The old wrapper tried for about five minutes, and then the task failed. Podman does still rename such a container. So the wrapper checks that the container's process is gone, renames the container to `boinc__dead_<number>__<rest of the name>`, and makes a new one under the old name. If the process is still there, or Podman doesn't answer, the wrapper does what it did before.
+
+The renamed container uses no CPU. BOINC's client removes containers with a BOINC name that belong to no task when it starts (`client/cs_apps.cpp`), so it goes as soon as Podman can remove it. We expect that after the computer restarts, and haven't tested it.
+
+The scenario `service_stops` does the same to a container with a real Podman: it kills the monitor and then the container's processes, once after an orderly quit and once without one. The release checks for Linux, Mac and Windows refuse a wrapper without this change.
 
 ## What we measured
 
-| What                                                            | Before                | After                                               | How                                                                                      |
-| --------------------------------------------------------------- | --------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| The container works after the service was stopped, Podman 4.9.3 | no                    | yes, with `crun` and with `runc`, frozen and killed | `check_wrapper_suspend.py --only service_stops`, see below                               |
-| Tasks that went on with the real BOINC client, Podman 3.4.4     | 0 of 4 in ten minutes | 3 of 3 within 35 seconds                            | `ps -eo pid,ppid,etimes,time,args` on host 220: `conmon` and `tesseract` run and use CPU |
+| What                                                            | Before                | After                                                       | How                                                                                      |
+| --------------------------------------------------------------- | --------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| The container works after the service was stopped, Podman 4.9.3 | no                    | yes, with `crun` and with `runc`, frozen, killed and paused | `check_wrapper_suspend.py --only service_stops`, see below                               |
+| Tasks that went on with the real BOINC client, Podman 3.4.4     | 0 of 4 in ten minutes | 3 of 3 within 35 seconds, and 3 of 3 after a second stop    | `ps -eo pid,ppid,etimes,time,args` on host 220: `conmon` and `tesseract` run and use CPU |
 
 The fourth task on host 220 had ended with an error before the second count, after we had stopped its container by hand.
 
