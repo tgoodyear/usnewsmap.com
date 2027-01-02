@@ -540,7 +540,16 @@ REPLACEMENTS = (
      '        }\n'
      '#endif\n'
      '        fprintf(stderr, "container is in other state; restarting\\n");\n'
-     '        if (kill_container()) running = true;\n'),
+     '        if (kill_container()) {\n'
+     '            running = true;\n'
+     '            // When the BOINC service is stopped, all its processes are killed, and Podman may still\n'
+     '            // take the container for running. It then neither kills nor starts it. So make it again.\n'
+     '            if (!container_op("container rm --force")) {\n'
+     '                fprintf(stderr, "removed the dead container; the task goes on from its checkpoint\\n");\n'
+     '                running = false;\n'
+     '                create_container();     // if that fails, so does the start\n'
+     '            }\n'
+     '        }\n'),
     ('    if (need_start) {\n', WAIT_FOR_CLIENT + '    if (need_start) {\n'),
     ('    int state;\n    retval = get_container_state(state);\n    if (retval) {\n'
      '        fprintf(stderr, "get_container_state() failed: %d\\n", retval);\n        boinc_finish(1);\n    }\n',
