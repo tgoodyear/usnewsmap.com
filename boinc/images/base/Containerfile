@@ -23,7 +23,7 @@ COPY boinc/scripts/patch-server-db-tls.py /usr/local/lib/patch-server-db-tls.py
 COPY boinc/scripts/patch-server-gold-routing.py boinc/scripts/gold-engine-routing.h /opt/usnm-build/
 COPY boinc/scripts/patch-server-stage-work.py boinc/scripts/test_stage_work.py /opt/usnm-build/
 COPY boinc/scripts/patch-server-feeder-guard.py boinc/scripts/usnm-feeder-guard.h \
-     boinc/scripts/test_feeder_guard.py /opt/usnm-build/
+     boinc/scripts/test_feeder_guard.py boinc/scripts/patch-server-upload-sync.py /opt/usnm-build/
 RUN git init /usr/local/boinc \
  && cd /usr/local/boinc \
  && git remote add origin https://github.com/BOINC/boinc.git \
@@ -40,6 +40,7 @@ RUN git init /usr/local/boinc \
  && BOINC_SOURCE_ROOT=/usr/local/boinc python3 /opt/usnm-build/test_feeder_guard.py \
  && python3 /opt/usnm-build/patch-server-stage-work.py --source /usr/local/boinc/tools/create_work.cpp \
  && python3 /opt/usnm-build/patch-server-feeder-guard.py --source /usr/local/boinc/sched/feeder.cpp \
+ && python3 /opt/usnm-build/patch-server-upload-sync.py --source /usr/local/boinc/sched/file_upload_handler.cpp \
  && cp /opt/usnm-build/gold-engine-routing.h /usr/local/boinc/sched/ \
  && cp /opt/usnm-build/usnm-feeder-guard.h /usr/local/boinc/sched/ \
  && rm -f /opt/usnm-build/patch-server-apple-gpu.py /opt/usnm-build/patch-server-intel-proc-type.py \

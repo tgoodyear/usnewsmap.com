@@ -86,6 +86,7 @@ base_inputs=(HEAD:boinc/images/base/Containerfile HEAD:boinc/scripts/patch-serve
   HEAD:boinc/scripts/patch-server-feeder-guard.py HEAD:boinc/scripts/usnm-feeder-guard.h
   HEAD:boinc/scripts/test_feeder_guard.py
   HEAD:boinc/scripts/patch-server-gold-routing.py HEAD:boinc/scripts/gold-engine-routing.h
+  HEAD:boinc/scripts/patch-server-upload-sync.py
   HEAD:boinc/scripts/patch-server-db-tls.py HEAD:boinc/images/base/mysql-tls.cnf
   HEAD:boinc/scripts/check-linux-wrapper.py HEAD:boinc/scripts/patch-wrapper-temporary-exit.py
   HEAD:boinc/scripts/patch-wrapper-cpu-limit.py HEAD:boinc/scripts/patch-wrapper-build-retry.py
