@@ -297,7 +297,11 @@ impl AppState {
                 .rate_limit
                 .map(|l| Limiter::new(l, config.client_address())),
             permits: Semaphore::new(config.backend_concurrency),
-            flights: flights::Flights::new(config.compute_concurrency, config.search_queue),
+            flights: flights::Flights::new(
+                config.compute_concurrency,
+                config.search_queue,
+                config.agent_queue,
+            ),
             status: status::StatusService::new(status::PipelineSource::None, config.status_refresh),
             config,
             snapshot: ArcSwap::from_pointee(snapshot),

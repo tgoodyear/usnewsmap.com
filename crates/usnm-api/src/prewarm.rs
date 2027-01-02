@@ -71,6 +71,7 @@ use tokio::time::Instant;
 use usnm_core::params::RawParams;
 
 use crate::error::ApiError;
+use crate::flights::Asker;
 use crate::routes::{self, Ctx};
 use crate::{AppState, Snapshot};
 
@@ -464,6 +465,7 @@ impl Run<'_> {
             timeout: limit,
             warm_up: true,
             refresh_search: self.trigger == Trigger::SearcherRestart,
+            asker: Asker::Reader,
         };
         let state = self.state;
         let served = tokio::time::timeout(limit, async move {

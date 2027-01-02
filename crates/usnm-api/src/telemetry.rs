@@ -24,6 +24,7 @@ use tracing::field::Empty;
 use tracing::Instrument;
 
 use crate::error::ApiError;
+use crate::flights::Asker;
 use crate::AppState;
 
 /// The cloud role the API reports as.
@@ -102,16 +103,16 @@ impl Metrics {
             slow_searches: meter
                 .u64_counter("api.slow_searches")
                 .with_description(
-                    "Searches that took longer than a visitor waits, by endpoint and outcome \
-                     (ok, timeout, error, abandoned, busy)",
+                    "Searches that took longer than a visitor waits, by endpoint, outcome \
+                     (ok, timeout, error, abandoned, busy) and asker (reader, agent)",
                 )
                 .build(),
             queue_wait: meter
                 .f64_histogram("api.search_queue_wait_seconds")
                 .with_unit("s")
                 .with_description(
-                    "Time a search waited for a computation slot, by endpoint and outcome \
-                     (slot, busy)",
+                    "Time a search waited for a computation slot, by endpoint, outcome \
+                     (slot, busy) and asker (reader, agent)",
                 )
                 .build(),
             reloads: meter
@@ -212,22 +213,30 @@ impl Metrics {
         );
     }
 
-    pub(crate) fn queue_wait(&self, endpoint: &'static str, elapsed: Duration, got_slot: bool) {
+    pub(crate) fn queue_wait(
+        &self,
+        endpoint: &'static str,
+        asker: Asker,
+        elapsed: Duration,
+        got_slot: bool,
+    ) {
         self.queue_wait.record(
             elapsed.as_secs_f64(),
             &[
                 KeyValue::new("endpoint", endpoint),
                 KeyValue::new("outcome", if got_slot { "slot" } else { "busy" }),
+                KeyValue::new("asker", asker.label()),
             ],
         );
     }
 
-    pub(crate) fn slow_search(&self, endpoint: &'static str, outcome: &'static str) {
+    pub(crate) fn slow_search(&self, endpoint: &'static str, asker: Asker, outcome: &'static str) {
         self.slow_searches.add(
             1,
             &[
                 KeyValue::new("endpoint", endpoint),
                 KeyValue::new("outcome", outcome),
+                KeyValue::new("asker", asker.label()),
             ],
         );
     }

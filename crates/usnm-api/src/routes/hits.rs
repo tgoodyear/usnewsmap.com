@@ -23,6 +23,7 @@ use usnm_search::{BrowseKey, Hit, HitSort, HitsPage, HitsQuery};
 
 use super::{cached_body_if, uses_fuzzy, with_timeout, Job};
 use crate::error::ApiError;
+use crate::flights::Asker;
 use crate::layout_index::LayoutIndex;
 use crate::refdata::{RefData, CONGRESS_PLACE, CONGRESS_PLACE_NAME};
 use crate::searchlog::{self, Admission};
@@ -312,11 +313,21 @@ pub async fn hits(
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    hits_for(Asker::Reader, state, uri, headers).await
+}
+
+/// [`hits`], for a reader or for a program using `/mcp`.
+pub(crate) async fn hits_for(
+    asker: Asker,
+    state: Arc<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let raw = RawParams::parse(uri.query().unwrap_or(""))?;
     raw.reject_unknown(EXTRA_KEYS)?;
     let from_agent_tag = raw.from_agent_tag()?;
     if raw.get("q").is_none() && state.config.browse_pages {
-        let response = browse(state.clone(), &uri, &raw, &headers).await?;
+        let response = browse(asker, state.clone(), &uri, &raw, &headers).await?;
         if from_agent_tag {
             state.metrics.agent_tag("hits", response.status());
         }
@@ -452,7 +463,7 @@ pub async fn hits(
     };
     let (response, body) = cached_body_if(
         &state,
-        Job::search("hits", false, state.config.compute_cap),
+        Job::search("hits", false, state.config.compute_cap).asked_by(asker),
         key,
         &pinning,
         &serving,
@@ -668,6 +679,7 @@ fn respond(
 /// the main indexes, which hold every page of a title (a Japanese page's
 /// copy in the Japanese index is searched by Japanese words only).
 async fn browse(
+    asker: Asker,
     state: Arc<AppState>,
     uri: &Uri,
     raw: &RawParams,
@@ -784,7 +796,7 @@ async fn browse(
     };
     let (response, body) = cached_body_if(
         &state,
-        Job::search("hits", false, state.config.compute_cap),
+        Job::search("hits", false, state.config.compute_cap).asked_by(asker),
         key,
         &pinning,
         &serving,
