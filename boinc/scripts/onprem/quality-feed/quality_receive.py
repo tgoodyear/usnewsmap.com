@@ -19,6 +19,8 @@ bridge container (/project/...) and its languages, tab-separated, for the stage 
 and texts, the per-page units' page.jpg, loc.xml and texts.json (their quality.json stays, so
 staging never takes the page again), and incoming/<chunk>. The bundle units keep their files
 (qwen stage cuts crops from them) and submit has copied them into the download tree.
+While a unit that isn't submitted can't be read, it may hold a page of this chunk: then only
+incoming/<chunk> is removed, and the other copies stay.
 Status 3: a bundle named after another chunk's page holds a page of this one and isn't submitted
 yet. Nothing is freed, and the same call works once that chunk has gone out.
 """
@@ -75,7 +77,8 @@ def after_submit(camp, inc):
     # page (bundle-<n>-<doc_id>), so the chunk's own are found without reading every bundle; a
     # directory without quality.json is no bundle (a crash stopped packing; staging removes it).
     # A unit whose quality.json can't be read covers no page, and is this chunk's only by its name:
-    # a damaged one of another chunk waits for that chunk and never stops this one.
+    # a damaged one of another chunk waits for that chunk and never stops this one. While it isn't
+    # submitted it may hold any page, so this chunk's copies stay: its repair may need them.
     names = os.listdir(units) if os.path.isdir(units) else []
     wanted = set(docs)
     own = [n for n in names if n.startswith("bundle-") and named_doc(n) in wanted]
@@ -87,6 +90,7 @@ def after_submit(camp, inc):
     done = set(sent)
     unsent = [n for n in rest if n not in done]
     covered, left = set(), docs
+    unknown = []
     for group in (own, unsent, sent):
         if group is sent and not left:
             break
@@ -107,6 +111,8 @@ def after_submit(camp, inc):
                     print(f"{n} has no submitted marker and is another chunk's; nothing freed yet",
                           file=sys.stderr)
                     sys.exit(WAITS)
+                if not members:
+                    unknown.append(n)
                 continue
             covered.update(members)
         left = [d for d in docs if d not in covered
@@ -117,7 +123,10 @@ def after_submit(camp, inc):
     # holds too keeps its scan and texts, so its stage never has to ask LoC.
     # One that can't be read (a receive cut short) keeps all of this chunk's copies: they are
     # freed with a later chunk's, or never, which costs disk, not correctness.
-    keep = set()
+    keep = set(docs) if unknown else set()
+    if unknown:
+        print(f"{len(unknown)} units not submitted can't be read (first {unknown[0]}); "
+              "this chunk's scans and texts stay", file=sys.stderr)
     incoming = os.path.dirname(inc)
     for other in os.listdir(incoming):
         sample = os.path.join(incoming, other, "sample.jsonl")

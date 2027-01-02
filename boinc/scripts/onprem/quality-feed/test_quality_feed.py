@@ -230,6 +230,30 @@ class FeedTest(unittest.TestCase):
                         receive.main(args)
                 self.assertEqual(inc.exists(), bool(error))
 
+    def test_after_submit_keeps_the_copies_a_damaged_unsubmitted_unit_may_need(self):
+        doc, other = "sn1_1900-01-01_ed-1_seq-1", "sn1_1900-01-01_ed-1_seq-3"
+        for broken in ('{"doc_i', "[]", '{"doc_id": ["a"], "pages": []}'):
+            for submitted in (False, True):
+                with self.subTest(broken=broken, submitted=submitted), tempfile.TemporaryDirectory() as d:
+                    camp = Path(d, "quality", "v1-test")
+                    inc = camp / "incoming" / "c00001"
+                    inc.mkdir(parents=True)
+                    (inc / "sample.jsonl").write_text(json.dumps({"doc_id": doc}) + "\n")
+                    copies = [camp / rel for rel in (
+                        f"scans/{doc}.jpg", f"scans/{doc}.xml", f"texts/{doc}.json", f"texts/{doc}.ours.xml",
+                        f"pages/{doc}/page.jpg", f"pages/{doc}/loc.xml", f"pages/{doc}/texts.json")]
+                    good, bad = camp / f"units/bundle-00001-{doc}", camp / f"units/bundle-00002-{other}"
+                    for p in (*copies, good / "submitted", bad / ("submitted" if submitted else "page.jpg")):
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_text("x")
+                    (good / "quality.json").write_text(json.dumps({"doc_id": doc, "pages": []}))
+                    (bad / "quality.json").write_text(broken)
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        receive.main(["--campaign", "v1-test", "--chunk", "c00001", "--share", d, "--after-submit"])
+                    # BOINC has a submitted unit's files, so only one still to go out keeps them.
+                    self.assertEqual([p.exists() for p in copies], [not submitted] * len(copies))
+                    self.assertFalse(inc.exists())
+
     def test_after_submit_with_a_cut_short_neighbour_keeps_its_copies_and_finishes(self):
         with tempfile.TemporaryDirectory() as d:
             camp = Path(d, "quality", "v1-test")
