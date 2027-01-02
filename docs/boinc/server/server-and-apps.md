@@ -93,6 +93,14 @@ python3 /usr/local/lib/usnm-boinc/refresh-project-code.py apply \
   --project /project/usnmocr --backup /project/code-backup-UNIQUE --ack-server-stopped
 ```
 
+The command refuses a checker that was copied into `bin/` by hand, as with the
+`install` commands above. Replace the copy with the link that our server image
+makes at every start:
+
+```sh
+ln -sfn /usr/local/lib/usnm-boinc/usnm_ocr_check /project/usnmocr/bin/usnm_ocr_check
+```
+
 Our central collector validates every result before publishing.
 Keep the spool until central publication succeeds. A partial or missing spool is
 refused; inspect BOINC logs and recover its files rather than accepting a
