@@ -268,9 +268,6 @@ struct Unit {
     base: Option<String>,
     /// The deadline of one read.
     timeout_secs: u32,
-    /// A gold unit reports wall-clock crop times and its validator bounds them, so it starts
-    /// again after a suspension rather than stopping mid-crop.
-    restart_after_suspend: bool,
 }
 
 fn read_unit(work: &Path) -> anyhow::Result<Unit> {
@@ -298,7 +295,6 @@ fn read_unit(work: &Path) -> anyhow::Result<Unit> {
             image: job.engine.image,
             base: Some(job.engine.base),
             timeout_secs: job.engine.timeout_secs,
-            restart_after_suspend: true,
         });
     }
     if work.join(bundle::JOB_FILE).exists() {
@@ -308,7 +304,6 @@ fn read_unit(work: &Path) -> anyhow::Result<Unit> {
             image: engine.image.clone(),
             base: None,
             timeout_secs: engine.timeout_secs,
-            restart_after_suspend: false,
         });
     }
     let job: Job = serde_json::from_slice(&crate::read(
@@ -320,7 +315,6 @@ fn read_unit(work: &Path) -> anyhow::Result<Unit> {
         image: job.engine.image,
         base: None,
         timeout_secs: job.engine.timeout_secs,
-        restart_after_suspend: false,
     })
 }
 
@@ -573,61 +567,56 @@ enum Ended {
     Stopped(&'static str),
 }
 
+/// Runs the unit until it ends or the client stops the task. A suspension stops the unit's
+/// processes and a resume lets them go on. Never start a unit again after one: a client told to
+/// use 99% of the CPU time suspends every 100 seconds, and a longer unit would then never end.
 fn supervise(
     work: &Path,
     start: &dyn Fn() -> anyhow::Result<Child>,
     control: &BoincControl,
-    restart_after_suspend: bool,
     cpu_secs: u64,
 ) -> anyhow::Result<Ended> {
     let mut progress = Progress::new(work);
+    if let ControlFlow::Break(reason) = control.wait_if_suspended_or_should_exit() {
+        return Ok(Ended::Stopped(reason));
+    }
+    // One left by a unit that was killed says nothing about the unit started now.
+    let _ = std::fs::remove_file(work.join(ENGINE_FAILURE_FILE));
+    let mut child = start()?;
+    control.set_child_pgid(Some(child.id()));
     loop {
-        if let ControlFlow::Break(reason) = control.wait_if_suspended_or_should_exit() {
-            return Ok(Ended::Stopped(reason));
-        }
-        // One left by a unit that was killed says nothing about the unit started now.
-        let _ = std::fs::remove_file(work.join(ENGINE_FAILURE_FILE));
-        let mut child = start()?;
-        control.set_child_pgid(Some(child.id()));
-        loop {
-            if let Some(status) = child.try_wait()? {
-                control.set_child_pgid(None);
-                if let Some(reason) = control.should_exit() {
-                    return Ok(Ended::Stopped(reason));
-                }
-                if status.success() {
-                    return Ok(Ended::Finished);
-                }
-                let failure = take_engine_failure(work);
-                if status.code() == Some(i32::from(CPU_LIMIT_EXIT)) {
-                    // The status alone says the engine ran out of time, whatever the unit
-                    // managed to leave.
-                    let failure = failure.unwrap_or_else(|| engine::EngineFailure {
-                        class: "timeout".into(),
-                        exit_status: None,
-                        signal: None,
-                        stderr_tail: None,
-                    });
-                    return Err(anyhow::Error::new(CpuLimit {
-                        secs: cpu_secs,
-                        failure: Some(failure),
-                    }));
-                }
-                return Err(anyhow::Error::new(UnitFailed { status, failure }));
-            }
+        if let Some(status) = child.try_wait()? {
+            control.set_child_pgid(None);
             if let Some(reason) = control.should_exit() {
-                kill_group(&mut child)?;
-                control.set_child_pgid(None);
                 return Ok(Ended::Stopped(reason));
             }
-            if restart_after_suspend && control.is_suspended() {
-                kill_group(&mut child)?;
-                control.set_child_pgid(None);
-                break;
+            if status.success() {
+                return Ok(Ended::Finished);
             }
-            progress.report();
-            std::thread::sleep(Duration::from_millis(100));
+            let failure = take_engine_failure(work);
+            if status.code() == Some(i32::from(CPU_LIMIT_EXIT)) {
+                // The status alone says the engine ran out of time, whatever the unit
+                // managed to leave.
+                let failure = failure.unwrap_or_else(|| engine::EngineFailure {
+                    class: "timeout".into(),
+                    exit_status: None,
+                    signal: None,
+                    stderr_tail: None,
+                });
+                return Err(anyhow::Error::new(CpuLimit {
+                    secs: cpu_secs,
+                    failure: Some(failure),
+                }));
+            }
+            return Err(anyhow::Error::new(UnitFailed { status, failure }));
         }
+        if let Some(reason) = control.should_exit() {
+            kill_group(&mut child)?;
+            control.set_child_pgid(None);
+            return Ok(Ended::Stopped(reason));
+        }
+        progress.report();
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -815,13 +804,7 @@ pub fn run_slot(work: &Path) -> anyhow::Result<()> {
             )?)
         }
     };
-    match supervise(
-        &work,
-        &start,
-        &control,
-        unit.restart_after_suspend,
-        unit.timeout_secs.into(),
-    )? {
+    match supervise(&work, &start, &control, unit.timeout_secs.into())? {
         Ended::Stopped(reason) => {
             eprintln!("stopped: {reason}");
             stopped_result(reason)?;

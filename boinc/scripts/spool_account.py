@@ -50,7 +50,8 @@ OUTPUTS = ("readings.json", "result.json", "diag.txt")
 GAVE_UP = ("_error", "_no_output_files")
 UNITS_DIR = "units"
 HOLD_FILE = "HOLD"
-MAX_JOB_JSON = 512 * 1024
+# The contract's MAX_JOB_JSON.
+MAX_JOB_JSON = 4 * 1024 * 1024
 SPOOL_NAME = re.compile(
     r"(" + APP + r"_[0-9a-f]{64})(?:__file_(" + "|".join(re.escape(name) for name in OUTPUTS) + r")|("
     + "|".join(GAVE_UP) + r"))")

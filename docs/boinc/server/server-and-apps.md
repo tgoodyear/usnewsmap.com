@@ -77,7 +77,31 @@ for each `usnm_ocr` result. It only checks that every output file arrived, so a
 client that reports success with a missing upload gets an invalid result and the
 page goes to another host (#2518). It is not an accuracy or security check. `batch_collect_assimilator` moves canonical
 outputs to `results/0/<workunit>__file_<logical_name>` and records terminal
-errors there. Our central collector validates every result before publishing.
+errors there. A second copy can arrive after that, from a computer that got the
+page because the first was late. Stock `script_validator` runs the init script on
+the accepted copy again, finds its files gone and refuses the second copy. The
+base image patches that (`boinc/scripts/patch-server-second-copy.py`): in an app
+without a compare script only the second copy's own files are checked.
+
+A project keeps its own copies of BOINC's programs, and a start of a new image
+replaces only the scheduler and the feeder. To bring this patch, or any other
+change to a daemon, to an existing project, stop the server and run this in the
+new image:
+
+```sh
+python3 /usr/local/lib/usnm-boinc/refresh-project-code.py apply \
+  --project /project/usnmocr --backup /project/code-backup-UNIQUE --ack-server-stopped
+```
+
+The command refuses a checker that was copied into `bin/` by hand, as with the
+`install` commands above. Replace the copy with the link that our server image
+makes at every start:
+
+```sh
+ln -sfn /usr/local/lib/usnm-boinc/usnm_ocr_check /project/usnmocr/bin/usnm_ocr_check
+```
+
+Our central collector validates every result before publishing.
 Keep the spool until central publication succeeds. A partial or missing spool is
 refused; inspect BOINC logs and recover its files rather than accepting a
 partial result.

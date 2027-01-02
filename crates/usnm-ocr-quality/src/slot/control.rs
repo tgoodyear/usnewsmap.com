@@ -303,6 +303,10 @@ fn default_signal_child(pgid: u32, action: ChildAction) {
 
 struct BoincControlState {
     suspended: bool,
+    /// When the current suspension began.
+    suspended_at: Option<Instant>,
+    /// How long the suspensions that ended lasted.
+    suspended_before: Duration,
     quit_requested: bool,
     abort_requested: bool,
     heartbeat_lost: bool,
@@ -317,6 +321,15 @@ struct BoincControlState {
 }
 
 impl BoincControlState {
+    fn set_suspended(&mut self, suspended: bool) {
+        self.suspended = suspended;
+        if suspended {
+            self.suspended_at.get_or_insert_with(Instant::now);
+        } else if let Some(at) = self.suspended_at.take() {
+            self.suspended_before += at.elapsed();
+        }
+    }
+
     fn exit_reason(&self) -> Option<&'static str> {
         if self.abort_requested {
             Some("abort")
@@ -362,6 +375,8 @@ impl BoincControl {
             inner: Arc::new(BoincControlInner {
                 state: Mutex::new(BoincControlState {
                     suspended: false,
+                    suspended_at: None,
+                    suspended_before: Duration::ZERO,
                     quit_requested: false,
                     abort_requested: false,
                     heartbeat_lost: false,
@@ -423,6 +438,8 @@ impl BoincControl {
         let inner = Arc::new(BoincControlInner {
             state: Mutex::new(BoincControlState {
                 suspended: false,
+                suspended_at: None,
+                suspended_before: Duration::ZERO,
                 quit_requested: false,
                 abort_requested: false,
                 heartbeat_lost: false,
@@ -510,6 +527,13 @@ impl BoincControl {
         self.inner.state.lock().is_ok_and(|s| s.suspended)
     }
 
+    /// How long BOINC has had the task suspended so far, the current suspension included.
+    pub fn suspended_for(&self) -> Duration {
+        self.inner.state.lock().map_or(Duration::ZERO, |s| {
+            s.suspended_before + s.suspended_at.map_or(Duration::ZERO, |at| at.elapsed())
+        })
+    }
+
     /// Returns `Some("quit")`, `Some("abort")`, or `Some("heartbeat_lost")` when
     /// BOINC requested immediate termination or heartbeat was lost.
     pub fn should_exit(&self) -> Option<&'static str> {
@@ -541,20 +565,20 @@ fn apply_process_control_message(inner: &BoincControlInner, msg: &str) {
     if let Ok(mut s) = inner.state.lock() {
         if msg.contains("<quit") {
             s.quit_requested = true;
-            s.suspended = false;
+            s.set_suspended(false);
             s.dispatch_child(ChildAction::Terminate);
             inner.cvar.notify_all();
         } else if msg.contains("<abort") {
             s.abort_requested = true;
-            s.suspended = false;
+            s.set_suspended(false);
             s.dispatch_child(ChildAction::Terminate);
             inner.cvar.notify_all();
         } else if msg.contains("<suspend") {
-            s.suspended = true;
+            s.set_suspended(true);
             s.dispatch_child(ChildAction::Suspend);
             inner.cvar.notify_all();
         } else if msg.contains("<resume") {
-            s.suspended = false;
+            s.set_suspended(false);
             s.last_heartbeat = Instant::now();
             s.dispatch_child(ChildAction::Resume);
             inner.cvar.notify_all();
@@ -717,6 +741,8 @@ mod heartbeat_tests {
         BoincControlInner {
             state: Mutex::new(BoincControlState {
                 suspended: false,
+                suspended_at: None,
+                suspended_before: Duration::ZERO,
                 quit_requested: false,
                 abort_requested: false,
                 heartbeat_lost: false,

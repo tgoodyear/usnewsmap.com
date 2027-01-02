@@ -9,13 +9,48 @@ use crate::{
     boinc::TEMPORARY_EXIT_FILE,
     server::{classify, transport, FailureClass},
 };
-use std::path::Path;
+use std::{path::Path, time::Duration};
+use usnm_ocr_contract::qwen::CROPS_PER_LEFT_OUT;
 use usnm_ocr_quality::slot::write_atomic;
 
 /// Restarts of `llama-server`, each followed by another try, before a crop gives up its slot run.
 pub(crate) const MAX_CROP_RETRIES: u32 = 2;
-/// Times one task may ask the client to restart it for a failing crop.
+/// Times one task may ask the client to restart it for a failing crop; a unit of more than
+/// [`CROPS_PER_LEFT_OUT`] crops may more often, but never more than this at one crop.
 pub(crate) const MAX_TEMPORARY_EXITS: u32 = 3;
+
+/// The temporary exits a unit of `crops` crops may take in all. A longer unit meets a card's rare
+/// faults more often, and failing it loses every crop read so far, so it gets
+/// [`MAX_TEMPORARY_EXITS`] for each [`CROPS_PER_LEFT_OUT`] crops: enough to leave out as many
+/// crops as [`usnm_ocr_contract::qwen::crops_left_out_allowed`] says.
+pub(crate) fn exit_budget(crops: usize) -> u32 {
+    let parts = crops.div_ceil(CROPS_PER_LEFT_OUT).max(1);
+    MAX_TEMPORARY_EXITS.saturating_mul(u32::try_from(parts).unwrap_or(u32::MAX))
+}
+/// The longest one crop of a long unit may take before its server counts as hung. The slowest crop
+/// measured took 204 s, on four threads of a processor.
+const CROP_TIME_LIMIT: Duration = Duration::from_secs(900);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own [`CROP_TIME_LIMIT`].
+    pub(crate) static TEST_CROP_TIME_LIMIT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The time limit for one crop of a unit of `crops`. A unit of [`CROPS_PER_LEFT_OUT`] or fewer
+/// has none of its own: a crop may take what is left of the unit's, as before.
+pub(crate) fn crop_time_limit(crops: usize) -> Option<Duration> {
+    if crops <= CROPS_PER_LEFT_OUT {
+        return None;
+    }
+    #[cfg(test)]
+    if let Some(limit) = TEST_CROP_TIME_LIMIT.get() {
+        return Some(limit);
+    }
+    Some(CROP_TIME_LIMIT)
+}
+
 /// How long the client waits before it restarts the task.
 pub(crate) const TEMPORARY_EXIT_DELAY_SECS: u32 = 60;
 
@@ -87,8 +122,14 @@ pub(crate) fn run_crop<S, T>(
 }
 
 /// Writes the file that asks the BOINC client to restart the task after a delay, as
-/// `boinc_temporary_exit()` does; `attempt` is this task's count of such exits, this one included.
-pub(crate) fn write_temporary_exit(work: &Path, attempt: u32, reason: &str) -> anyhow::Result<()> {
+/// `boinc_temporary_exit()` does; `attempt` is this task's count of such exits, this one
+/// included, of the `budget` it has.
+pub(crate) fn write_temporary_exit(
+    work: &Path,
+    attempt: u32,
+    budget: u32,
+    reason: &str,
+) -> anyhow::Result<()> {
     let first_line: String = reason
         .lines()
         .next()
@@ -100,7 +141,7 @@ pub(crate) fn write_temporary_exit(work: &Path, attempt: u32, reason: &str) -> a
     write_atomic(
         &work.join(TEMPORARY_EXIT_FILE),
         format!(
-            "{TEMPORARY_EXIT_DELAY_SECS}\nllama-server connection failed ({attempt}/{MAX_TEMPORARY_EXITS}): {first_line}\n"
+            "{TEMPORARY_EXIT_DELAY_SECS}\nllama-server connection failed ({attempt}/{budget}): {first_line}\n"
         )
         .as_bytes(),
     )
@@ -111,6 +152,24 @@ mod tests {
     use super::*;
     use crate::server::{Deadline, HttpStatus};
     use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn a_long_unit_gets_more_temporary_exits_and_a_short_one_as_many_as_before() {
+        for (crops, budget) in [(0, 3), (1, 3), (32, 3), (256, 3), (257, 6), (1920, 24)] {
+            assert_eq!(exit_budget(crops), budget, "{crops}");
+            // The validator allows a host as many crops left out as its exits can buy.
+            let allowed = usnm_ocr_contract::qwen::crops_left_out_allowed(crops);
+            let bought = (budget / MAX_TEMPORARY_EXITS) as usize;
+            assert_eq!(allowed, if crops > 256 { bought } else { 0 }, "{crops}");
+        }
+    }
+
+    #[test]
+    fn only_a_crop_of_a_long_unit_has_a_time_limit_of_its_own() {
+        for (crops, limit) in [(1, None), (256, None), (257, Some(900)), (1920, Some(900))] {
+            assert_eq!(crop_time_limit(crops), limit.map(Duration::from_secs));
+        }
+    }
 
     fn status() -> anyhow::Error {
         anyhow::Error::new(HttpStatus("llama-server status 500: boom".into()))
@@ -396,7 +455,13 @@ mod tests {
     #[test]
     fn the_temporary_exit_file_has_the_boinc_format() {
         let tmp = tempfile::tempdir().unwrap();
-        write_temporary_exit(tmp.path(), 2, "c07: malformed HTTP response\nsecond line").unwrap();
+        write_temporary_exit(
+            tmp.path(),
+            2,
+            MAX_TEMPORARY_EXITS,
+            "c07: malformed HTTP response\nsecond line",
+        )
+        .unwrap();
         let file = std::fs::read_to_string(tmp.path().join(TEMPORARY_EXIT_FILE)).unwrap();
         let mut lines = file.lines();
         assert_eq!(lines.next(), Some("60"));

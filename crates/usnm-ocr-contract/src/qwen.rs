@@ -20,10 +20,12 @@ pub const VERSION: u32 = 1;
 /// before #2089 refuses these units, so stage them only once every dispatchable app version
 /// reads them.
 pub const VERSION_PRECUT: u32 = 2;
-/// `qwen.json`: the job holds the crops with LoC's text for each (single-page or multi-page bundle).
-pub const MAX_JOB_JSON: usize = 512 * 1024;
-/// `readings.json`.
-pub const MAX_READINGS: usize = 4 * 1024 * 1024;
+/// `qwen.json`: the job holds the crops with LoC's text for each (single-page or multi-page
+/// bundle). A pre-cut crop takes about 900 bytes, so a unit of [`MAX_BUNDLE_CROPS`] about 2 MiB.
+pub const MAX_JOB_JSON: usize = 4 * 1024 * 1024;
+/// `readings.json`: [`MAX_BUNDLE_CROPS`] readings of [`MAX_CROP_TEXT`] each, every byte escaped
+/// to two. The upload limit in `boinc/apps/usnm_qwen_out` is the same number.
+pub const MAX_READINGS: usize = 36 * 1024 * 1024;
 /// `result.json`.
 pub const MAX_RESULT_JSON: usize = 64 * 1024;
 /// `diag.txt`.
@@ -32,20 +34,59 @@ pub const MAX_ERROR: usize = 1024;
 pub const MAX_CROPS: usize = crate::quality::MAX_CROPS as usize;
 /// Maximum pages in a multi-page `usnm_qwen` bundle workunit (e.g. 3–4 pages on CPU, 15–20 on GPU).
 pub const MAX_BUNDLE_PAGES: usize = 32;
-/// Maximum total crops across a multi-page `usnm_qwen` bundle workunit.
-pub const MAX_BUNDLE_CROPS: usize = 256;
+/// Maximum total crops across a multi-page `usnm_qwen` bundle workunit: 32 pages of 64.
+pub const MAX_BUNDLE_CROPS: usize = MAX_BUNDLE_PAGES * MAX_CROPS;
+
+/// The limits of app versions up to 1.23, which refuse a larger unit. `qwen stage` and page mode
+/// still stage within them, so their units stay as they were and every released version reads
+/// them; `qwen benchmark-stage` stages up to the limits above.
+pub const STAGE_MAX_JOB_JSON: usize = 512 * 1024;
+/// See [`STAGE_MAX_JOB_JSON`]: the longest `readings.json` a staged unit may come to.
+pub const STAGE_MAX_READINGS: usize = 4 * 1024 * 1024;
+/// See [`STAGE_MAX_JOB_JSON`]: crops a staged bundle may hold.
+pub const STAGE_MAX_BUNDLE_CROPS: usize = 256;
+/// A unit longer than this many crops may go on without the few crops that keep failing on its
+/// host, one for each part of this many crops.
+pub const CROPS_PER_LEFT_OUT: usize = 256;
+
+/// How many crops the worker may leave out of a unit of `crops` because each kept failing on its
+/// host, rather than fail the unit: none in a unit of [`CROPS_PER_LEFT_OUT`] crops or fewer.
+/// Crops the server refuses outright are not counted here.
+pub fn crops_left_out_allowed(crops: usize) -> usize {
+    if crops <= CROPS_PER_LEFT_OUT {
+        0
+    } else {
+        crops.div_ceil(CROPS_PER_LEFT_OUT)
+    }
+}
+/// See [`STAGE_MAX_JOB_JSON`]: the longest deadline a staged unit may have.
+pub const STAGE_MAX_DEADLINE_SECS: u32 = 14_400;
 pub const MAX_MODELS: usize = 4;
 /// Regions in a page-mode unit (#1998). A sample unit keeps [`MAX_CROPS`].
 pub const MAX_PAGE_REGIONS: usize = 1024;
+/// The most crops a result can report: a page-mode unit's regions or a bundle's crops.
+const MAX_RESULT_CROPS: usize = if MAX_PAGE_REGIONS > MAX_BUNDLE_CROPS {
+    MAX_PAGE_REGIONS
+} else {
+    MAX_BUNDLE_CROPS
+};
+/// The `diag` fact that says how the worker counted the GPU time in `gpu_ms_by_page`.
+pub const GPU_MS_CLOCK_KEY: &str = "gpu_ms_clock";
+/// Over every run of the task, without the time it was suspended. Workers before 1.25 give no
+/// `gpu_ms_clock`, and their time has any suspension in it.
+pub const GPU_MS_CLOCK_ACTIVE: &str = "active";
+
+/// The `diag` fact that marks the looped readings, one bit a reading in hex.
+pub const LOOP_BITS_KEY: &str = "repetition_loop_crop_bits";
 /// Most concurrent requests (`llama-server --parallel`) a page-mode task runs.
 pub const MAX_PAGE_SLOTS: u32 = 8;
 /// The longest deadline a unit, single page or bundle, may carry.
-pub const MAX_DEADLINE_SECS: u32 = 14_400;
+pub const MAX_DEADLINE_SECS: u32 = 28_800;
 /// One crop's text, LoC's or the model's.
 pub const MAX_CROP_TEXT: usize = 8 * 1024;
 /// How many times longer than LoC's text a page-mode region's reading may be (#2004). The
 /// stager sizes a unit's `readings.json` with it and the worker holds each region to it, so a
-/// unit of short regions whose readings run long cannot pass [`MAX_READINGS`]. A sample crop
+/// unit of short regions whose readings run long cannot pass [`STAGE_MAX_READINGS`]. A sample crop
 /// may reach [`MAX_CROP_TEXT`], which 1,024 regions would pass many times over.
 pub const PAGE_READING_GROWTH: usize = 2;
 /// The shortest budget a page-mode region's reading has, in bytes.
@@ -844,7 +885,7 @@ impl ResultManifest {
             "read count does not match the readings"
         );
         ensure!(
-            self.crops as usize <= MAX_PAGE_REGIONS && r.readings.len() <= MAX_PAGE_REGIONS,
+            self.crops as usize <= MAX_RESULT_CROPS && r.readings.len() <= MAX_RESULT_CROPS,
             "too many crops"
         );
         let mut ids: Vec<&str> = r.readings.iter().map(|x| x.id.as_str()).collect();
@@ -888,7 +929,15 @@ impl ResultManifest {
         };
         ensure!(consistent, "outcome does not match the readings");
         ensure!(
-            r.diag.len() <= 32 && r.diag.values().all(|v| v.len() <= 256),
+            r.diag.len() <= 32
+                && r.diag.iter().all(|(k, v)| {
+                    v.len()
+                        <= if k == LOOP_BITS_KEY {
+                            256.max(MAX_RESULT_CROPS.div_ceil(4))
+                        } else {
+                            256
+                        }
+                }),
             "readings diag too long"
         );
         Ok(r)
@@ -1210,7 +1259,10 @@ pub(crate) mod tests {
         longer.validate().unwrap();
         assert_ne!(longer.id, original.id);
         assert_eq!(longer.crops, original.crops);
-        longer.gpu_timeout_secs = 14_401;
+        longer.gpu_timeout_secs = MAX_DEADLINE_SECS;
+        longer.id = longer.identity().unwrap();
+        longer.validate().unwrap();
+        longer.gpu_timeout_secs = MAX_DEADLINE_SECS + 1;
         longer.id = longer.identity().unwrap();
         assert!(longer.validate().is_err());
     }
@@ -1846,5 +1898,81 @@ pub(crate) mod tests {
         let (s, sr, _) = result(Outcome::Ok, &[("c01", "x"), ("c02", "y")]);
         let (crops, _) = agree(&s, &sr, &s, &sr, 0.5);
         assert!(agree_pages(&s, &s, &crops, 0.5).is_empty());
+    }
+
+    #[test]
+    fn a_unit_over_the_crop_limit_is_refused() {
+        let cut = job().with_precut(precut(&job())).unwrap();
+        let unit = |pages: usize, per_page: usize| {
+            let mut j = cut.clone();
+            j.pages = (0..pages)
+                .map(|n| BundlePage {
+                    crops: (0..per_page)
+                        .map(|i| Crop {
+                            id: format!("c{i:02}"),
+                            ..cut.crops[0].clone()
+                        })
+                        .collect(),
+                    doc_id: format!("sn85055101_1917-04-{:02}_ed-1_seq-3", n + 1),
+                    group: cut.group.clone(),
+                    input: BundleSlice {
+                        bytes: cut.input.bytes,
+                        offset: 0,
+                        sha256: cut.input.sha256.clone(),
+                        source: cut.input.source.clone(),
+                    },
+                    language: cut.language.clone(),
+                })
+                .collect();
+            j.crops = (j.pages.iter())
+                .flat_map(|p| {
+                    p.crops.iter().map(|c| Crop {
+                        id: format!("{}:{}", p.doc_id, c.id),
+                        ..c.clone()
+                    })
+                })
+                .collect();
+            let crops = j.crops.len();
+            let p = j.precut.as_mut().unwrap();
+            let one = p.snippets[0].clone();
+            p.snippets = (0..crops as u64)
+                .map(|i| Snippet {
+                    offset: i * one.bytes,
+                    ..one.clone()
+                })
+                .collect();
+            p.input.bytes = one.bytes * crops as u64;
+            j.id = j.identity().unwrap();
+            j.validate()
+        };
+        unit(32, 60).unwrap();
+        unit(MAX_BUNDLE_PAGES, MAX_CROPS).unwrap();
+        assert!(unit(MAX_BUNDLE_PAGES + 1, MAX_CROPS).is_err());
+        assert!(unit(MAX_BUNDLE_PAGES, MAX_CROPS + 1).is_err());
+    }
+
+    #[test]
+    fn a_result_of_a_full_unit_lists_every_looped_crop_and_no_more() {
+        let (mut r, mut readings, _) = result(Outcome::Ok, &[("c01", "one")]);
+        let mut check = |crops: usize, key: &str, bits: usize| {
+            readings.readings = (0..crops)
+                .map(|i| Reading {
+                    id: format!("c{i:04}"),
+                    ms: 1,
+                    text: "text".into(),
+                    tokens: 1,
+                })
+                .collect();
+            readings.diag = [(key.to_string(), "f".repeat(bits))].into();
+            let bytes = serde_json::to_vec(&readings).unwrap();
+            (r.crops, r.read) = (crops as u32, crops as u32);
+            (r.readings_bytes, r.readings_sha256) = (bytes.len() as u64, sha256(&bytes));
+            r.check(&bytes, b"").map(|_| ())
+        };
+        check(1920, LOOP_BITS_KEY, 480).unwrap();
+        check(MAX_BUNDLE_CROPS, LOOP_BITS_KEY, 512).unwrap();
+        assert!(check(MAX_BUNDLE_CROPS + 1, LOOP_BITS_KEY, 512).is_err());
+        assert!(check(1920, LOOP_BITS_KEY, 513).is_err());
+        assert!(check(1920, "other", 257).is_err());
     }
 }

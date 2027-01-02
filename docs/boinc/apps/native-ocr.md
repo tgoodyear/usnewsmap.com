@@ -69,7 +69,9 @@ The models stay in the project directory. They're hard-linked into the slot, or 
 
 The three rows with no equivalent are real differences. A native task runs under the BOINC account with no sandbox. That's the same position as native `usnm_quality`, and the difference is that this one runs a large C++ program over scans. The scans come from the project.
 
-A gold unit starts again after a suspension instead of stopping mid-crop, because it reports crop times by the clock and its validator bounds them. It takes minutes and has no checkpoint to lose. It also keeps the job's deadline by the clock, as in the container, so a crop can't pass its CPU limit and then fail the validator's time check.
+A gold unit stops with a suspension and goes on after it, like a page. Until January 2027 it started again from its first crop, so on a computer where BOINC may use 99% of the CPU time, which suspends every task for a second in every 100, it never ended ([note](../../notes/2027-01-02-native-gold-units-that-start-again.md)). The installed Linux version 1.01 still does that, until a new native version is released.
+
+A gold crop has two limits in the native worker. The engine's `RLIMIT_CPU` is the one in the table. The worker also ends a crop that has run for `timeout_secs`, because the validator refuses one that ran longer. The container worker has only the second. That time leaves suspensions out: the worker looks at the clock ten times a second, and a gap of more than half a second between two looks counts as a tenth of a second (`PageClock::fine`). So at a CPU time limit of 50%, where BOINC suspends a task every other second, a crop still gets nearly its whole limit. A crop also ends 72 hours after it started, suspensions included.
 
 ## A build's identity
 
@@ -250,7 +252,7 @@ Under this host's load, with the usual 1200 s deadline, the first pass of 48 pag
 
 The container failed 6 pages for taking over 1200 s on the clock. Native finished 5 of them, using 497 to 1099 CPU seconds. The sixth page needs about 1370 CPU seconds in either build, so `SIGXCPU` stopped native too. All 6 are identical at the 3600 s deadline. The 2 native reads killed in testing are left out of this table.
 
-So on a loaded host a native task gets more clock time than a container task for the same job. A native page can take far longer than `timeout_secs` by the clock if the host is busy, up to BOINC's own bounds. A page that needs more CPU than `timeout_secs` fails in both. The deadline doesn't change a page's bytes, only whether the page finishes. Gold keeps its deadline by the system's clock in both builds.
+So on a loaded host a native task gets more clock time than a container task for the same job. A native page can take far longer than `timeout_secs` by the clock if the host is busy, up to BOINC's own bounds. A page that needs more CPU than `timeout_secs` fails in both. The deadline doesn't change a page's bytes, only whether the page finishes. When these pages were measured, gold kept its deadline by the system's clock in both builds. It now limits [each crop's running time](#limits).
 
 ### A page that is too slow (#1919)
 
@@ -397,6 +399,12 @@ boinc/scripts/native_ocr_parity.py run --manifest pages.json --pages pages --bui
 boinc/scripts/native_ocr_parity.py report --work parity --references loctext --out parity.json
 boinc/scripts/native_ocr_client_test.py --boinc boinc --boinccmd boinccmd --build build \
   --fixture native_fixture --scan page.jpg --language eng --scenario plain --work client
+# a gold unit under a CPU time limit, which suspends the task for a second at a time
+boinc/scripts/run-native-challenge.sh --build build --fixture native_fixture --out unit --unit-only \
+  --prepared boinc/project/challenges/eng-d8cd7279.prepared.json \
+  --mirror boinc/project/challenges/eng-d8cd7279.mirror.json
+boinc/scripts/native_ocr_client_test.py --boinc boinc --boinccmd boinccmd --build build \
+  --unit unit --scenario plain --cpu-limit 99 --work client
 ```
 
 `.github/workflows/boinc-ocr-native.yml` runs the build and the smoke test, checks and stages the build for both apps as a release would (everything but the signatures), and keeps the build as an artifact. It runs on a pull request (called from `ci.yml`), on a manual dispatch and every Monday at about 06:00 US Eastern on `main`. The macOS and Windows jobs keep two caches of Tesseract builds, one of the pinned-source build and one of the stock build, each keyed on the build script, the source and patch locks, the patch files and the tools the runner image supplies (compiler, SDK, Visual Studio, CMake, git; not the image's version). A pull request restores them and saves them when its key is new, and the comparison and every later check still run on what it restored. The Monday run and a manual run never restore a cache: they build Tesseract from the pinned sources on the current image, which is how a changed toolchain shows. After the comparison and the checks pass, they save both builds under those keys if no cache has them, so the first run of a pull request finds a build to restore. `native-challenge-macos.yml` takes a run on `main` of any of these three events, so a Monday run can be challenged like a manual one.
