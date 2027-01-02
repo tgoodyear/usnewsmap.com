@@ -275,7 +275,17 @@ opening one replaces general admission with that window's bounds.
 
 `nvidia_cuda_8b` (#2314) has a window of its own, so it opens and closes while the Vulkan classes
 stay as they are. A card that both the CUDA class and the Vulkan class admit gets whichever version the scheduler expects to be faster, and
-closing CUDA leaves that card on Vulkan. Open it in three steps, each previewed first:
+closing CUDA leaves that card on Vulkan.
+
+The class also has an `<os_regex>`, which BOINC matches against the operating system version the
+client reports. The pinned Linux CUDA archive needs glibc 2.38, while the Vulkan one needs 2.34. On an
+older system (Ubuntu 22.04, Linux Mint 21, Debian 12) the CUDA program ends before it reads
+anything, and those computers get the Vulkan version instead. When `llama.lock` pins a new CUDA
+archive, look up the glibc it needs with
+`objdump -T libllama-server-impl.so | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1` and change the
+rule if the number moved.
+
+Open the class in three steps, each previewed first:
 
 1. One workunit on project computers. Stage it with `create_work --no_new_results` and
    `--app_version_num` set to a loaded version that only the CUDA class has; the window refuses a
