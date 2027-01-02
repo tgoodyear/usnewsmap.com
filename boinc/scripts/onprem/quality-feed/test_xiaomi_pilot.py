@@ -58,6 +58,23 @@ class Pilot(unittest.TestCase):
     def saved(self):
         return json.loads(self.state.read_text())
 
+    def staged(self, chunk, count, marker=None, pages=4):
+        """`count` units of `pages` pages staged for a chunk, each with `marker` from qwen submit."""
+        members = self.pilot / f"members-{chunk:03d}.json"
+        docs = json.loads(members.read_text())
+        for n in range(len(docs), len(docs) + count * pages, pages):
+            bundle = [f"c{chunk}-p{i}" for i in range(n, n + pages)]
+            docs += bundle
+            unit = Path(self.a.root) / "units" / bundle[0]
+            unit.mkdir(parents=True)
+            job = {"doc_id": bundle[0], "page_mode": {}}
+            if pages > 1:
+                job["pages"] = [{"doc_id": doc} for doc in bundle]
+            (unit / "qwen.json").write_text(json.dumps(job))
+            if marker:
+                (unit / marker).write_text("x")
+        members.write_text(json.dumps(docs))
+
     def test_the_first_run_stages_and_submits_a_chunk_with_the_page_rule_target(self):
         fake = Fake({"pages": 0})
         rec = xp.step(self.a, T0, fake)
@@ -167,6 +184,7 @@ class Pilot(unittest.TestCase):
         staged = {"pages": 500, "pages_pending": 500}
         with self.assertRaises(SystemExit):
             xp.step(self.a, T0, Closed({"pages": 0}))
+        self.staged(0, 125)
         with self.assertRaises(SystemExit):  # Still refused after 50 hours: nothing was out.
             xp.step(self.a, hours(50), Closed(staged))
         self.assertNotIn("stopped", self.saved())
@@ -179,8 +197,69 @@ class Pilot(unittest.TestCase):
     def test_pages_already_out_still_stall_beside_a_refused_chunk(self):
         self.state.write_text(json.dumps({"started_at": T0.isoformat(), "next_chunk": 1,
                                           "active_chunk": "members-001.json"}))
+        self.staged(0, 125, "submitted")
+        self.staged(1, 125)
         rec = xp.step(self.a, hours(49), Fake({"pages": 1000, "pages_pending": 1000}))
         self.assertEqual(rec["stopped"], "no-return")
+
+    def test_only_the_pages_really_staged_and_not_sent_are_left_out_of_the_stall(self):
+        # (what is on disk for the refused chunk, pending pages, the stop reason after 49 hours).
+        # 400 older pages are out in each but the last two.
+        for name, units, pending, reason in (
+                ("the chunk was marked and never staged", [], 400, "no-return"),
+                ("staging wrote a part of it", [(25, None, 4)], 500, "no-return"),
+                ("a unit of one page", [(3, None, 1)], 403, "no-return"),
+                ("a part of it was sent", [(100, None, 4), (25, "submitted", 4)], 500, "no-return"),
+                ("a part of it may have been sent", [(100, None, 4), (25, "submitting", 4)], 500, "no-return"),
+                ("nothing is out", [(25, None, 4)], 100, None)):
+            with self.subTest(name):
+                self.setUp()
+                self.state.write_text(json.dumps({"started_at": T0.isoformat(), "next_chunk": 1,
+                                                  "active_chunk": "members-001.json"}))
+                for count, marker, pages in units:
+                    self.staged(1, count, marker, pages)
+                rec = xp.step(self.a, hours(49), Fake({"pages": pending, "pages_pending": pending}))
+                self.assertEqual(rec["stopped"], reason)
+
+    def test_a_return_counts_once_while_every_submit_is_refused(self):
+        class Refused(Fake):
+            def __call__(self, cmd):
+                if "submit" in cmd and "--max-units" in cmd:
+                    raise SystemExit("no open plan class")
+                return super().__call__(cmd)
+
+        self.state.write_text(json.dumps({"started_at": T0.isoformat(), "next_chunk": 1,
+                                          "active_chunk": "members-001.json"}))
+        self.staged(1, 1)
+        fake = Refused({"pages": 24, "pages_pending": 14})
+        for hour in (1, 2, 48):
+            with self.assertRaises(SystemExit):
+                xp.step(self.a, hours(hour), fake)
+            self.assertEqual(self.saved()["last_return_at"], hours(1).isoformat())
+        self.assertEqual(xp.step(self.a, hours(50), fake)["stopped"], "no-return")
+
+    def test_the_clock_starts_when_a_failed_submit_sent_a_part(self):
+        self.state.write_text(json.dumps({"started_at": T0.isoformat(), "next_chunk": 1,
+                                          "active_chunk": "members-001.json"}))
+        self.staged(1, 2)
+        test = self
+
+        class Partly(Fake):
+            def __call__(self, cmd):
+                if "submit" in cmd and "--max-units" in cmd:
+                    if not getattr(self, "sent", False):
+                        self.sent = True
+                        test.staged(1, 1, "submitted")
+                    raise SystemExit("submit failed")
+                return super().__call__(cmd)
+
+        fake = Partly({"pages": 8, "pages_pending": 8})
+        for hour in (60, 61, 107):  # Nothing new goes out after the first, so the clock isn't set again.
+            with self.assertRaises(SystemExit):
+                xp.step(self.a, hours(hour), fake)
+            self.assertEqual(self.saved()["last_submitted_at"], hours(60).isoformat())
+            fake.summary = {"pages": 12, "pages_pending": 12}
+        self.assertEqual(xp.step(self.a, hours(109), fake)["stopped"], "no-return")
 
     def test_a_chunk_with_units_lacking_a_receipt_is_not_advanced_or_replayed(self):
         class Uncertain(Fake):

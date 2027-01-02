@@ -1,8 +1,10 @@
 """native-qwen-cohort.php --plan-class x08 and x08-cpu: Xiaomi-OCR-0 range admission scoped by root (#1867, #1776)."""
+import contextlib
 import json
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -33,6 +35,8 @@ class BoincDb {
     // The first look reads the versions once; every look after it finds these.
     if (file_exists(__DIR__.'/../../looked')) $set['versions'] = $set['later_versions'];
     touch(__DIR__.'/../../looked');
+   } elseif (str_contains($sql, 'app_version av')) {
+    file_put_contents(__DIR__.'/../../versions.sql', $sql);
    } elseif (str_contains($sql, 'w.id,w.batch')) {
     $policy = fopen(__DIR__.'/../../.native-qwen-cohort.lock', 'c');
     file_put_contents(__DIR__.'/../../first.json', json_encode(!flock($policy, LOCK_EX | LOCK_NB)));
@@ -347,6 +351,45 @@ class X08AdmissionTest(unittest.TestCase):
         self.assertEqual(found(), [505, 506])
         self.unsent([(505, 108, 0)], versions + [("", 7)])
         self.assertEqual(found(), [])
+
+    def test_a_class_without_batch_bounds_takes_only_the_schedulers_own_batch(self):
+        table = json.loads((ROOT / "boinc/scripts/batch-rule-cases.json").read_text())
+        spec = ("<plan_classes><plan_class><name>{name}</name>{docker}<min_batch>{min_batch}</min_batch>"
+                "<max_batch>{max_batch}</max_batch></plan_class></plan_classes>").format
+        script = """require $argv[1];
+foreach (json_decode(stream_get_contents(STDIN), true) as [$original, $updated, $versions, $units]) {
+ $out[] = native_qwen_stranded($original, $updated, [], ["versions" => $versions, "units" => $units])["ids"];
+}
+echo json_encode($out);"""
+        # Under the first spec every batch is taken, so what the case's own doesn't take is stranded.
+        units = [{"id": batch + 1, "batch": batch, "app_version_num": 0, "unsent": 1} for batch in table["batches"]]
+        sets = []
+        for case in table["cases"]:
+            fields = case | {"docker": "<docker/>" if case["docker"] else ""}
+            sets.append([spec(**fields | {"min_batch": 0, "max_batch": 99999}), spec(**fields), [
+                {"version_num": 120, "plan_class": case["name"], "platformid": 1, "min_version": 0}], units])
+        proc = subprocess.run(["php", "-r", script, "--", str(HELPER)], input=json.dumps(sets),
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for case, stranded in zip(table["cases"], json.loads(proc.stdout), strict=True):
+            with self.subTest(case=case):
+                self.assertEqual([b for b in table["batches"] if b + 1 not in stranded], case["takes"])
+
+    def test_versions_of_a_deprecated_app_or_platform_are_not_read(self):
+        self.assertEqual(self.run_helper("--stop").returncode, 0)
+        query = (self.project / "versions.sql").read_text().replace("DBNAME.", "")
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE app (id INT, name TEXT, deprecated INT, min_version INT);
+                CREATE TABLE platform (id INT, deprecated INT);
+                CREATE TABLE app_version (appid INT, version_num INT, platformid INT, plan_class TEXT, deprecated INT);
+                INSERT INTO app VALUES (6,'usnm_qwen',0,0);
+                INSERT INTO platform VALUES (1,0),(2,1);
+                INSERT INTO app_version VALUES (6,120,1,'',0),(6,121,1,'',1),(6,122,2,'',0);
+            """)
+            self.assertEqual([row[0] for row in db.execute(query)], [120])
+            db.execute("UPDATE app SET deprecated=1")
+            self.assertEqual(db.execute(query).fetchall(), [])
 
     def test_a_long_list_is_bounded(self):
         self.unit("x08-eng-two", 1, 600)

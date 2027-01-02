@@ -274,8 +274,9 @@ image_ja_ocr='^(docker/Dockerfile\.ja-ocr$|\.dockerignore$|ocr/ja-ocr/|scripts/c
 # The BOINC integration tests execute this wrapper at run time. Its changes
 # need the Rust tests, but it is not an input to the serving/ingest images above. So do changes
 # to the released workers' list and the script that runs the tests' jobs in them, and to the tick,
-# whose configuration digest usnm-controller's tests compare with their own.
-rust="$rust|^boinc/images/server/bridge-job\.sh$|^boinc/scripts/batch_scheduler\.py$|^boinc/project/served-ocr-workers\.json$|^scripts/ci/(rust-test-times|released-workers)\.py$|^\.config/nextest\.toml$"
+# whose configuration digest usnm-controller's tests compare with their own, and to the cases the
+# scheduler, PHP, Python and Rust share for which batches a class takes.
+rust="$rust|^boinc/images/server/bridge-job\.sh$|^boinc/scripts/(batch_scheduler\.py|batch-rule-cases\.json)$|^boinc/project/served-ocr-workers\.json$|^scripts/ci/(rust-test-times|released-workers)\.py$|^\.config/nextest\.toml$"
 # The queue job: usnm-store and usnm-state (by closure, below) against PostgreSQL + pgmq, with
 # the queue's schema and fixture (#967) and the OCR-quality results database's schema and
 # loader (#962), usnm-ocr-worker's fetch queue and page-text table against their schemas (#1413,

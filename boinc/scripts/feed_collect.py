@@ -888,7 +888,7 @@ $apps = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ a.name,a.id,a.min_version,
 $versions = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ a.name AS app,
     av.id,av.version_num,av.plan_class,p.name AS platform
     FROM app_version av JOIN app a ON a.id=av.appid JOIN platform p ON p.id=av.platformid
-    WHERE av.deprecated=0 AND a.name IN ('usnm_ocr','usnm_qwen')");
+    WHERE av.deprecated=0 AND a.deprecated=0 AND p.deprecated=0 AND a.name IN ('usnm_ocr','usnm_qwen')");
 $preferences = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ h.id,h.venue,u.project_prefs
     FROM host h JOIN user u ON u.id=h.userid LIMIT 8001");
 // assignment has no index on workunitid, so its rows are counted in one pass and joined. A
@@ -1303,7 +1303,8 @@ def validate_wrapper_stops(record, now):
 
 def batch_ranges(name, plan):
     """The batches a plan class takes, as (first, last) ranges. A class that sets neither bound follows
-    the patched scheduler's own table (patch-server-apple-gpu.py), which never refuses batch 0."""
+    the patched scheduler's own table (patch-server-apple-gpu.py), which never refuses batch 0.
+    batch-rule-cases.json tests it here and in every other copy."""
     first, last = int(plan.get("min_batch") or 0), int(plan.get("max_batch") or 0)
     if not first and not last:
         if plan.get("docker", "0").strip() in ("", "1"):
@@ -1311,7 +1312,8 @@ def batch_ranges(name, plan):
         else:
             expected = 8 if "_8b" in name else 2 if "_2b" in name or name == "mt" else 0
         if expected:
-            return (0, 0), (expected, expected)
+            # The plain class also takes the trial readings' batch.
+            return ((0, 0), (expected, expected)) + (((7301, 7301),) if name == "docker" and expected == 1 else ())
     return (first, last or 2**63),
 
 
@@ -1338,7 +1340,7 @@ def version_windows(database):
 def unsendable_work(database, created, now):
     """Unsent workunits that no loaded app version can take, whatever the computer: outside every
     version's workunit and batch range, or pinned to a version number that isn't loaded. Targeted
-    (assigned) work is left out. Only workunits older than UNSENDABLE_GRACE_S are counted as the fault.
+    (assigned) work is in neither count. Only workunits older than UNSENDABLE_GRACE_S are counted as the fault.
     `sendable` is each app's unsent results without the ones that can't be sent, of any age."""
     record = {"status": "ok", "reason": None, "workunits": 0, "results": 0, "oldest_created_at": None,
               "groups": [], "sendable": {app: 0 for app in APP_NAMES}}
@@ -1349,7 +1351,9 @@ def unsendable_work(database, created, now):
     groups = {}
     for unit in database["units"]:
         app, number = unit["app"], unit["app_version_num"]
-        if unit["assignments"] or any(
+        if unit["assignments"]:
+            continue
+        if any(
                 number in (0, version) and low <= unit["id"] <= high and first <= unit["batch"] <= last
                 for version, low, high, first, last in windows.get(app, ())):
             record["sendable"][app] += unit["unsent"]

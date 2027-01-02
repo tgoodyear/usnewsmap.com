@@ -2491,10 +2491,38 @@ class BoincDb {
             record = self.unsendable([(50, 108, 0, 200)], {"docker": {"docker": ""} | bound}, [("docker", 120)])
             self.assertEqual(record["workunits"], 0)
 
+    def test_the_batch_rule_matches_the_schedulers_shared_table(self):
+        table = json.loads((ROOT / "boinc/scripts/batch-rule-cases.json").read_text())
+        for case in table["cases"]:
+            plan = {key: str(case[key]) for key in ("min_batch", "max_batch") if case[key]}
+            if case["docker"]:
+                plan["docker"] = ""
+            with self.subTest(case=case):
+                ranges = C.batch_ranges(case["name"], plan)
+                self.assertEqual([b for b in table["batches"] if any(low <= b <= high for low, high in ranges)],
+                                 case["takes"])
+
+    def test_versions_of_a_deprecated_app_or_platform_are_not_read(self):
+        query = re.search(r'\$versions = rows\("(.*?)"\);', Path(C.__file__).read_text(), re.S).group(1)
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE app (id INT, name TEXT, deprecated INT);
+                CREATE TABLE platform (id INT, name TEXT, deprecated INT);
+                CREATE TABLE app_version (id INT, appid INT, version_num INT, platformid INT, plan_class TEXT,
+                                          deprecated INT);
+                INSERT INTO app VALUES (6,'usnm_qwen',0),(7,'usnm_ocr',1);
+                INSERT INTO platform VALUES (1,'linux',0),(2,'old',1);
+                INSERT INTO app_version VALUES (1,6,120,1,'',0),(2,6,120,1,'',1),(3,6,120,2,'',0),(4,7,120,1,'',0);
+            """)
+            self.assertEqual([row[1] for row in db.execute(query)], [1])
+
     def test_unsendable_work_leaves_out_targeted_units_and_survives_an_odd_policy(self):
         units = [(50, 108, 0, 700, {"assignments": 1}), (51, 108, 0, 700)]
         record = self.unsendable(units)
-        self.assertEqual((record["workunits"], record["sendable"]["usnm_qwen"]), (1, 1))
+        # The targeted unit is in neither count, whether or not a version could take it.
+        self.assertEqual((record["workunits"], record["sendable"]["usnm_qwen"]), (1, 0))
+        record = self.unsendable(units, {"open": {}}, [("open", 120)])
+        self.assertEqual((record["workunits"], record["sendable"]["usnm_qwen"]), (0, 1))
         # A live version whose class the policy doesn't have takes nothing and hides nothing.
         gone = self.unsendable([(50, 108, 0, 700), (51, 109, 0, 700)], {"open": {"max_batch": "108"}},
                                [("open", 120), ("dropped", 120)])

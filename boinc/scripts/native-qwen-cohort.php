@@ -741,7 +741,9 @@ function native_qwen_unsent_read($db_project, $seconds, $after = 0) {
     // Taken first: a result made during the reads below is then newer than this.
     $last = $rows("SELECT /*+ MAX_EXECUTION_TIME($limit) */ MAX(id) AS last FROM DBNAME.result");
     $versions = $rows("SELECT /*+ MAX_EXECUTION_TIME($limit) */ av.version_num,av.plan_class,av.platformid,a.min_version"
-        ." FROM DBNAME.app_version av JOIN DBNAME.app a ON a.id=av.appid WHERE av.deprecated=0 AND a.name='usnm_qwen'");
+        ." FROM DBNAME.app_version av JOIN DBNAME.app a ON a.id=av.appid JOIN DBNAME.platform p ON p.id=av.platformid"
+        // As the feeder loads them: a deprecated app or platform offers none of its versions.
+        ." WHERE av.deprecated=0 AND a.deprecated=0 AND p.deprecated=0 AND a.name='usnm_qwen'");
     // feed_collect.py's reading of unsent work, without the assigned (targeted) workunits.
     $units = $rows("SELECT /*+ MAX_EXECUTION_TIME($limit) */ w.id,w.batch,w.app_version_num,COUNT(*) AS unsent"
         ." FROM DBNAME.workunit w JOIN DBNAME.app a ON a.id=w.appid JOIN DBNAME.result r ON r.workunitid=w.id"
@@ -788,9 +790,28 @@ function native_qwen_unsent_inventory($db_project, $seconds, $after = 0) {
     }
 }
 
+// The batches a plan class takes, as [first, last] ranges. A class that sets neither bound follows
+// the patched scheduler's own table (patch-server-apple-gpu.py), which never refuses batch 0.
+// feed_collect.py's batch_ranges is the same rule; batch-rule-cases.json tests both.
+function native_qwen_batch_ranges($name, $docker, $first, $last) {
+    if (!$first && !$last) {
+        if ($docker) {
+            $expected = ["docker_mt_2b" => 12, "docker_nvidia_cuda_8b" => 18, "docker_intel_opencl_4b" => 104][$name] ?? 1;
+        } else {
+            $expected = str_contains($name, "_8b") ? 8 : (str_contains($name, "_2b") || $name === "mt" ? 2 : 0);
+        }
+        if ($expected) {
+            $ranges = [[0, 0], [$expected, $expected]];
+            if ($docker && $name === "docker") $ranges[] = [7301, 7301]; // trial readings
+            return $ranges;
+        }
+    }
+    return [[$first, $last ?: PHP_INT_MAX]];
+}
+
 // What each loaded Qwen version takes: [plan class, version number, first and last workunit, first
-// and last batch]. The feeder loads every live number from the app's min_version up, or only the
-// newest of each platform and class when that is 0.
+// and last batch], once for each of its batch ranges. The feeder loads every live number from the
+// app's min_version up, or only the newest of each platform and class when that is 0.
 function native_qwen_version_windows($xml, $versions) {
     $doc = new DOMDocument();
     if (!$doc->loadXML($xml, LIBXML_NONET)) throw new RuntimeException("Invalid plan XML");
@@ -798,10 +819,11 @@ function native_qwen_version_windows($xml, $versions) {
     foreach ($doc->getElementsByTagName("plan_class") as $node) {
         $name = trim($node->getElementsByTagName("name")->item(0)?->textContent ?? "");
         $bound = fn($tag) => intval(trim($node->getElementsByTagName($tag)->item(0)?->textContent ?? ""));
+        $docker = in_array(trim($node->getElementsByTagName("docker")->item(0)?->textContent ?? "0"), ["", "1"], true);
         $plans[$name] ??= [$bound("min_wu_id"), $bound("max_wu_id") ?: PHP_INT_MAX,
-            $bound("min_batch"), $bound("max_batch") ?: PHP_INT_MAX];
+            native_qwen_batch_ranges($name, $docker, $bound("min_batch"), $bound("max_batch"))];
     }
-    $plans[""] = [0, PHP_INT_MAX, 0, PHP_INT_MAX];
+    $plans[""] = [0, PHP_INT_MAX, [[0, PHP_INT_MAX]]];
     $newest = [];
     foreach ($versions as $v) {
         $key = $v["platformid"]." ".$v["plan_class"];
@@ -812,7 +834,10 @@ function native_qwen_version_windows($xml, $versions) {
         $number = intval($v["version_num"]);
         $least = intval($v["min_version"]) ?: $newest[$v["platformid"]." ".$v["plan_class"]];
         if ($number >= $least && isset($plans[$v["plan_class"]])) {
-            $out[$v["plan_class"]." ".$number] = [$v["plan_class"], $number, ...$plans[$v["plan_class"]]];
+            [$low, $high, $ranges] = $plans[$v["plan_class"]];
+            foreach ($ranges as [$first, $last]) {
+                $out[$v["plan_class"]." ".$number." ".$first] = [$v["plan_class"], $number, $low, $high, $first, $last];
+            }
         }
     }
     return array_values($out);

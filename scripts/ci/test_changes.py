@@ -1050,6 +1050,9 @@ class BuildInputs(unittest.TestCase):
 
     def test_the_tick_runs_the_tests_of_the_controller_that_follows_it(self):
         self.assertIn("rust", self.select("boinc/scripts/batch_scheduler.py", event="pull_request"))
+        self.assertIn(
+            "rust", self.select("boinc/scripts/batch-rule-cases.json", event="pull_request")
+        )
         self.assertNotIn("rust", self.select("boinc/scripts/archive_history.py", event="pull_request"))
 
     def test_index_html_runs_the_api_tests(self):

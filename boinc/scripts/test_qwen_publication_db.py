@@ -242,12 +242,16 @@ echo json_encode(["policy_sha256" => hash_file("sha256", $argv[2]),
 
     def test_the_unsent_work_report_reads_a_real_database(self):
         self.reset("InnoDB")
-        self.sql("ALTER TABLE app ADD COLUMN min_version INT NOT NULL DEFAULT 0")
+        self.sql("ALTER TABLE app ADD COLUMN min_version INT NOT NULL DEFAULT 0, "
+                 "ADD COLUMN deprecated INT NOT NULL DEFAULT 0")
+        self.sql("CREATE TABLE platform (id INT PRIMARY KEY, deprecated INT)")
+        self.sql("INSERT INTO platform VALUES (1,0),(2,1)")
         self.sql("CREATE TABLE app_version (id INT PRIMARY KEY, appid INT, version_num INT, platformid INT, "
                  "plan_class VARCHAR(64), deprecated INT)")
         self.sql("INSERT INTO app_version VALUES (1,6,115,1,'intel_vulkan_8b',0),(2,6,116,1,'nvidia_vulkan_8b',0),"
-                 "(3,6,117,1,'',1)")
-        # 90 is left below the window; 91 is assigned, so it is not ordinary work.
+                 "(3,6,117,1,'',1),(4,6,117,2,'',0)")
+        # Version 117 without a class would take all of it, but one row is deprecated and so is the
+        # other's platform. 90 is left below the window; 91 is assigned, so it is not ordinary work.
         for number in (90, 91):
             self.sql(f"INSERT INTO workunit VALUES ({number},6,8,19327352832,2,2,0,0,0,0,0,0)")
             self.sql(f"INSERT INTO result VALUES ({number}0,{number},2,0,0,0,0,0,0),({number}1,{number},2,0,0,0,0,0,0)")

@@ -914,7 +914,7 @@ fn check_a_class_is_open(opts: &Options, project: &Path) -> anyhow::Result<()> {
     let takers: Vec<_> = classes
         .iter()
         .filter(|(name, class)| {
-            opts.target.is_plan_class_compatible(name) && class.takes_batch(batch)
+            opts.target.is_plan_class_compatible(name) && class.takes_batch(name, batch)
         })
         .collect();
     let names: Vec<_> = takers.iter().map(|(name, _)| name.as_str()).collect();
@@ -1192,6 +1192,28 @@ mod tests {
         write_spec(tmp.path(), &format!("{before}{opened}"));
         check(Target::NativeXiaomi).unwrap();
         assert!(check(Target::NativeXiaomiCpu).is_err());
+    }
+
+    #[test]
+    fn an_open_class_without_batch_bounds_takes_only_the_schedulers_own_batch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let check = |bounds: &str, target| {
+            let spec = format!(
+                "<plan_classes><plan_class><name>apple_gpu_8b</name>{bounds}</plan_class></plan_classes>"
+            );
+            write_spec(tmp.path(), &spec);
+            check_a_class_is_open(&opening(tmp.path(), target), tmp.path())
+        };
+        check("", Target::Native8b).unwrap();
+        let error = format!("{:#}", check("", Target::Native8bFull).unwrap_err());
+        assert!(
+            error.contains("batch 9") && error.contains("none exists"),
+            "{error}"
+        );
+        // One bound of its own replaces that rule.
+        check("<min_batch>8</min_batch>", Target::Native8bFull).unwrap();
+        check("<max_batch>9</max_batch>", Target::Native8bFull).unwrap();
+        check("<max_batch>8</max_batch>", Target::Native8bFull).unwrap_err();
     }
 
     #[test]
