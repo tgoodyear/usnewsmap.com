@@ -16,7 +16,9 @@ One run does, in order:
               reason is in the state file.
   4. submit   when fewer than --max-in-flight pages are staged and unsettled, stages the next
               members chunk (`qwen stage --page-mode`) and submits it, two results a unit
-              (`qwen submit --target native-xiaomi-page`, the create_work quorum of 2).
+              (`qwen submit --target native-xiaomi-page`, the create_work quorum of 2). Submit
+              refuses while every page class is closed or missing; --before-opening sends the
+              chunk anyway, for a range opened over it straight after.
   5. log      one JSON line on stdout and in --log.
 
 Stop conditions (the first that holds is written to the state as `stopped`):
@@ -134,7 +136,8 @@ def submit_chunk(a, name, run=run_cmd):
          "--engine-llama", a.engine_llama, "--engine-weights", a.engine_weights,
          "--max-pages", str(a.chunk_pages), "--flush-short"])
     out = run([a.binary, "qwen", "submit", "--target", "native-xiaomi-page", "--members", members,
-               "--root", a.root, "--project", a.project, "--max-units", str(a.chunk_pages)])
+               "--root", a.root, "--project", a.project, "--max-units", str(a.chunk_pages),
+               *(["--before-opening"] if a.before_opening else [])])
     return submit_summary(out)
 
 
@@ -237,6 +240,8 @@ def parser():
     ap.add_argument("--engine-llama", required=True)
     ap.add_argument("--engine-weights", required=True)
     ap.add_argument("--chunk-pages", type=int, default=500, help="pages a run stages and submits at most")
+    ap.add_argument("--before-opening", action="store_true",
+                    help="submit although every page class is closed or missing; open the range straight after")
     ap.add_argument("--max-in-flight", type=int, default=1500, help="staged pages waiting for a result, at most")
     ap.add_argument("--min-returned", type=int, default=MIN_RETURNED)
     ap.add_argument("--max-invalid-share", type=float, default=MAX_INVALID_SHARE)

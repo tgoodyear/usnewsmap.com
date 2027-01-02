@@ -1310,6 +1310,8 @@ def version_windows(database):
         key = version["app"], version["platform"], version["plan_class"]
         loaded.setdefault(key, set()).add(version["version_num"])
     for (app, _, name), numbers in loaded.items():
+        if name and name not in database["plans"]:
+            continue  # the scheduler sends nothing for a class the policy doesn't have
         plan = database["plans"][name] if name else {}
         low, high, first, last = (int(plan.get(key) or 0) for key in (
             "min_wu_id", "max_wu_id", "min_batch", "max_batch"))

@@ -138,10 +138,11 @@ echo json_encode($result === true ? [] : $result->fetch_all(MYSQLI_ASSOC));
         self.assertTrue(line, child.stderr.read() if child.poll() is not None else "empty fixture output")
         return line
 
-    def publisher(self, pause_at=2):
+    def publisher(self, pause_at=2, apply=True):
         return self.start([
             "php", str(HELPER), "--project", str(self.project), "--plan-class", "shared_8b",
-            "--workunit", "100", "--fresh-pair", "--admit-until", str(int(time.time()) + 60), "--apply",
+            "--workunit", "100", "--fresh-pair", "--admit-until", str(int(time.time()) + 60),
+            *(["--apply"] if apply else []),
         ], FIXTURE_PAUSE_AT=str(pause_at))
 
     def writer(self, query):
@@ -251,7 +252,8 @@ echo json_encode(["policy_sha256" => hash_file("sha256", $argv[2]),
             self.sql(f"INSERT INTO workunit VALUES ({number},6,8,19327352832,2,2,0,0,0,0,0,0)")
             self.sql(f"INSERT INTO result VALUES ({number}0,{number},2,0,0,0,0,0,0),({number}1,{number},2,0,0,0,0,0,0)")
         self.sql("INSERT INTO assignment (workunitid) VALUES (91)")
-        publisher = self.publisher(pause_at=0)
+        # The preview reads it; this scope's --apply doesn't.
+        publisher = self.publisher(pause_at=0, apply=False)
         output, error = publisher.communicate(timeout=30)
         self.assertEqual(publisher.returncode, 0, error)
         self.assertEqual(json.loads(output)["stranded_unsent_workunits"],

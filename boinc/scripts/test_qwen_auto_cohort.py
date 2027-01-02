@@ -675,15 +675,17 @@ class BoincDb {
                   for number in (90, 100, 101)]
         known = json.dumps({"versions": versions, "units": unsent})
         unknown = {"status": "unknown", "workunits": None, "results": None, "ids": []}
+        # One read a tick: the whole tick has 20 seconds, so --apply doesn't read again.
+        not_read = unknown | {"status": "not_read"}
         closed, text = self.policy.read_bytes(), HELPER.read_text()
-        limit = "const STRANDED_READ_SECONDS = 5;"
+        limit = "const STRANDED_READ_SECONDS = 3;"
         self.assertEqual(text.count(limit), 1)
         self.args.helper = self.root / "helper.php"
         # The time limit is set so a busy runner can't reach it, or so a slow read does at once.
         for value, seconds, report in ((known, 60, {"status": "ok", "workunits": 1, "results": 2, "ids": [90]}),
                                        ("", 60, unknown), ("slow", 1, unknown)):
             with self.subTest(value=value[:5]):
-                self.args.helper.write_text(text.replace(limit, limit.replace("5", str(seconds))))
+                self.args.helper.write_text(text.replace(limit, limit.replace("3", str(seconds))))
                 self.args.helper_sha256 = R.sha(self.args.helper.read_bytes())
                 shutil.rmtree(self.project / "ops-issue-559", ignore_errors=True)
                 self.policy.write_bytes(closed)
@@ -691,10 +693,10 @@ class BoincDb {
                         patch.dict(os.environ, {"FIXTURE_UNSENT": value}):
                     receipt = R.run(self.args)
                 self.assertEqual(receipt["status"], "refilled-finite-window")
-                for step in ("preview", "applied"):
-                    self.assertEqual(receipt[step]["stranded_unsent_workunits"], report)
+                self.assertEqual(receipt["preview"]["stranded_unsent_workunits"], report)
+                self.assertEqual(receipt["applied"]["stranded_unsent_workunits"], not_read)
                 journal = json.loads(Path(receipt["applied"]["journal"]).read_text())
-                self.assertEqual(journal["stranded_unsent_workunits"], report)
+                self.assertEqual(journal["stranded_unsent_workunits"], not_read)
 
     @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
     def test_drained_window_advances_with_cumulative_budget_then_closes(self):

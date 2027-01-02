@@ -141,6 +141,22 @@ class Pilot(unittest.TestCase):
         self.assertNotIn("active_chunk", self.saved())
         self.assertEqual(self.saved()["next_chunk"], 1)
 
+    def test_a_chunk_refused_while_the_classes_are_closed_goes_out_with_before_opening(self):
+        class Closed(Fake):
+            def __call__(self, cmd):
+                if "submit" in cmd and "--before-opening" not in cmd:
+                    self.cmds.append(cmd)
+                    raise SystemExit("no open plan class")
+                return super().__call__(cmd)
+
+        with self.assertRaises(SystemExit):
+            xp.step(self.a, T0, Closed({"pages": 0}))
+        self.assertFalse(xp.parser().get_default("before_opening"))
+        self.a.before_opening = True
+        fake = Closed({"pages": 500, "pages_pending": 500})
+        self.assertEqual(xp.step(self.a, hours(1), fake)["action"], "submitted members-000.json")
+        self.assertEqual([c[2] for c in fake.cmds if "--before-opening" in c], ["submit"])
+
     def test_a_chunk_with_units_lacking_a_receipt_is_not_advanced_or_replayed(self):
         class Uncertain(Fake):
             def __call__(self, cmd):

@@ -2481,6 +2481,11 @@ class BoincDb {
         units = [(50, 108, 0, 700, {"assignments": 1}), (51, 108, 0, 700)]
         record = self.unsendable(units)
         self.assertEqual((record["workunits"], record["sendable"]["usnm_qwen"]), (1, 1))
+        # A live version whose class the policy doesn't have takes nothing and hides nothing.
+        gone = self.unsendable([(50, 108, 0, 700), (51, 109, 0, 700)], {"open": {"max_batch": "108"}},
+                               [("open", 120), ("dropped", 120)])
+        self.assertEqual((gone["status"], gone["workunits"], gone["sendable"]["usnm_qwen"]), ("ok", 1, 1))
+        self.assertEqual(self.unsendable(units, {"open": {}}, [("dropped", 120)])["workunits"], 1)
         odd = self.unsendable(units, {"apple_gpu_x08": {"min_wu_id": "many"}})
         self.assertEqual((odd["status"], odd["reason"], odd["sendable"]), ("unknown", "policy_unsupported", None))
         many = self.unsendable([(50 + n, 200 + n, 0, 700) for n in range(C.MAX_UNSENDABLE_GROUPS + 5)])
