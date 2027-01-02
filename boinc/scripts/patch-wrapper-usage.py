@@ -60,6 +60,12 @@ static int read_usage(const char *pid, PROC_USAGE &u) {
 // CPUs that the container is taken to use; negative if its use is measured
 //
 static double assumed_cpus = 0;
+// CPU time reported on that assumption
+//
+static double assumed_seconds = 0;
+// There is a figure for the container's memory
+//
+static bool have_usage = false;
 
 // Get the CPU time that the container has used since the last call, and its memory.
 // Return nonzero if its processes have never been found.
@@ -101,8 +107,10 @@ static int container_usage(double &seconds, double &rss, bool ask) {
     }
     if (!found) {
         // An earlier wrapper has reported what a container used that is older than this wrapper.
+        // What this one has reported on an assumption counts too.
         PROC_USAGE self;
-        if (!read_usage("self", self) && root_started < self.started) counted = ticks;
+        bool older = !read_usage("self", self) && root_started < self.started;
+        counted = older ? ticks : assumed_seconds * sysconf(_SC_CLK_TCK);
         found = true;
     }
     // A process that ends while we read can be missed, or count twice. That is made up for next time.
@@ -134,16 +142,19 @@ REPLACEMENTS = (
     ('                cpu_time += STATUS_PERIOD*ru.cpu_frac;\n',
      '#ifdef __linux__\n'
      '                assumed_cpus = (retval || seconds < 0) ? ru.cpu_frac : -1;\n'
-     '                cpu_time += assumed_cpus < 0 ? seconds : POLL_PERIOD*assumed_cpus;\n'
+     '                if (assumed_cpus >= 0) assumed_seconds += seconds = POLL_PERIOD*assumed_cpus;\n'
+     '                cpu_time += seconds;\n'
+     '                have_usage = true;\n'
      '#else\n'
      '                cpu_time += STATUS_PERIOD*ru.cpu_frac;\n'
      '#endif\n'),
     ('        if (i%STATUS_PERIOD == 0 && work_state != WORK_KILLED && !stop_pending && !resuming) {\n',
      '#ifdef __linux__\n'
      '        // The client compares this with the use of the whole computer, so keep it up to date\n'
-     '        if (i%STATUS_PERIOD && running && work_state != WORK_KILLED && !stop_pending && !resuming) {\n'
-     '            double seconds = POLL_PERIOD*assumed_cpus;\n'
+     '        if (i%STATUS_PERIOD && have_usage && running && work_state != WORK_KILLED && !stop_pending && !resuming) {\n'
+     '            double seconds;\n'
      '            if (assumed_cpus < 0) container_usage(seconds, ru.wss, false);\n'
+     '            else assumed_seconds += seconds = POLL_PERIOD*assumed_cpus;\n'
      '            cpu_time += seconds;\n'
      '            boinc_report_app_status_aux(cpu_time, cpu_time, get_fraction_done(), 0, 0, 0, ru.wss);\n'
      '        }\n'
