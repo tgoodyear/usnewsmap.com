@@ -2211,6 +2211,30 @@ class ArchiveTest(unittest.TestCase):
                              [pages[0]["doc_id"] + ".provenance.json", pages[0]["doc_id"] + ".xml"])
             self.assertTrue(quality.cached_alto(str(out), pages[0]["doc_id"]))
 
+    def test_a_thread_free_only_after_an_interrupt_opens_no_archive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pages = self.packed_archives(root, 2)
+            leaving = threading.Event()
+
+            class LatePool(ThreadPoolExecutor):
+                """Begins no scan before the pool is left."""
+                def submit(self, call, *args):
+                    if call.__name__ != "begin":
+                        return super().submit(call, *args)
+                    return super().submit(lambda: (leaving.wait(30), call(*args)))
+
+                def __exit__(self, kind, *rest):
+                    if kind is KeyboardInterrupt:
+                        leaving.set()
+                    return super().__exit__(kind, *rest)
+            with mock.patch.object(archive, "ThreadPoolExecutor", LatePool), \
+                    mock.patch.object(archive, "wait", side_effect=KeyboardInterrupt), \
+                    mock.patch.object(archive.tarfile, "open") as opened, self.assertRaises(KeyboardInterrupt):
+                archive.extract(pages, root, root / "cache")
+            self.assertTrue(leaving.is_set())
+            opened.assert_not_called()
+
     def test_a_damaged_receipt_still_raises(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

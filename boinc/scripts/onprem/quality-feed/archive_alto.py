@@ -134,10 +134,10 @@ def extract(pages, archives, out, max_seconds=1800):
     wanted, scans, running = {}, {}, set()
 
     def begin(archive, first):
-        """`scan`, or None if another has failed or the deadline has passed by the time a thread
-        is free. The deadline does not hold back the first archive."""
+        """`scan`, or None if another has failed, the run was interrupted or the deadline has passed
+        by the time a thread is free. The deadline does not hold back the first archive."""
         with admission:
-            if failed.is_set() or (not first and time.monotonic() >= deadline):
+            if stop.is_set() or failed.is_set() or (not first and time.monotonic() >= deadline):
                 return None
         try:
             return scan(archive, wanted[archive], out, stop)

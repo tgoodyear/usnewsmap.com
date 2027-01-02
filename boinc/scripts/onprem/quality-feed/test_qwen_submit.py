@@ -907,6 +907,41 @@ class ClientGoneTest(unittest.TestCase):
             self.assert_stops(self.start(
                 "print('ready', flush=True)\nwith qwen_submit.stage_roots_lock(share):\n    pass\n"))
 
+    # One read that never ends (a stalled share) among others that do. An idle thread in `read` stands
+    # in for it, as it does for a file operation: neither is interrupted by the signal.
+    STALLED = ("import os, threading\nstalled = os.pipe()[0]\nreached = threading.Event()\n"
+               "def read(n):\n    if n == 1:\n        reached.set()\n        os.read(stalled, 1)\n"
+               "    elif n == 0:\n        reached.wait()\n        first()\n    return n\n")
+
+    def test_a_stalled_read_keeps_neither_the_lock_nor_the_process(self):
+        # After the lock is released the child waits for a line, so the test can take the lock
+        # before the process ends.
+        child = self.start(
+            self.STALLED + "def first():\n    print('ready', flush=True)\n"
+            "try:\n    with qwen_submit.stage_roots_lock(share):\n        qwen_submit.in_threads(read, range(100))\n"
+            "finally:\n    (share / 'released').touch()\n    while not (share / 'go').exists():\n        time.sleep(0.02)\n")
+        time.sleep(0.2)
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
+            with qwen_submit.stage_roots_lock(self.share, wait_secs=0):
+                pass
+        child.stdin.close()
+        deadline = time.monotonic() + 20
+        while not (self.share / "released").exists():
+            self.assertLess(time.monotonic(), deadline, "the stalled read kept the staging lock")
+            time.sleep(0.02)
+        self.assertIsNone(child.poll())
+        with qwen_submit.stage_roots_lock(self.share, wait_secs=0):
+            pass
+        (self.share / "go").touch()
+        self.assertEqual(child.wait(20), 1)
+        self.assertIn(b"the shipper went away", child.stderr.read())
+
+    def test_a_failed_read_ends_the_process_though_another_is_stalled(self):
+        child = self.start(self.STALLED + "def first():\n    raise OSError('read failed')\n"
+                           "print('ready', flush=True)\nqwen_submit.in_threads(read, range(100))\n")
+        self.assertEqual(child.wait(20), 1)
+        self.assertIn(b"read failed", child.stderr.read())
+
     def test_a_step_that_has_begun_finishes_before_it_stops(self):
         # Killed half-way, a stage can leave a page a retry refuses, and a model copy its temporary file.
         stage = ("import sys, time; from pathlib import Path; share = Path(sys.argv[1]); "

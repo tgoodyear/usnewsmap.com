@@ -1,4 +1,6 @@
 """The per-root index of held pages in qwen_submit.py: cached, invalidated and equivalent to a walk."""
+import contextlib
+import errno
 import json
 import os
 from pathlib import Path
@@ -480,6 +482,66 @@ class ParallelReadTest(unittest.TestCase):
             return real(job)
         with mock.patch.object(qwen_submit, "documents", reject_meanwhile):
             self.assertEqual(qwen_submit.walk_held(self.root)[1], {"new-page", "new-unit"})
+
+    def test_a_page_rejected_beside_a_job_already_read_is_seen(self):
+        real = qwen_submit.in_threads
+        self.assertEqual(qwen_submit.walk_held(self.root)[1], set())
+
+        def reject_after_reading(call, items):
+            results = real(call, items)
+            if call.__name__ == "held":
+                self.reject(self.root / "pages/p05", "rejected-page")
+                self.reject(self.root / "units/bundle-00001-b", "rejected-unit")
+            return results
+        with mock.patch.object(qwen_submit, "in_threads", reject_after_reading):
+            self.assertEqual(qwen_submit.walk_held(self.root)[1], {"rejected-page", "rejected-unit"})
+
+    def scandir_with(self, name, error):
+        """os.scandir, on a file system that gives no entry types and fails to look up `name`."""
+        real = os.scandir
+
+        class Entry:
+            def __init__(self, entry):
+                self.entry, self.name, self.path = entry, entry.name, entry.path
+
+            def is_dir(self, **how):
+                if self.name == name:
+                    raise error
+                return self.entry.is_dir(**how)
+
+        @contextlib.contextmanager
+        def scandir(directory):
+            with real(directory) as listing:
+                yield [Entry(entry) for entry in listing]
+        return mock.patch.object(qwen_submit.os, "scandir", scandir)
+
+    def test_an_entry_of_unknown_type_hides_no_job(self):
+        paths = sorted(self.root.glob("**/qwen.json"))
+        self.assertEqual(len(paths), 61)
+        # A file whose type is unknown is looked into as well, and skipped.
+        (self.root / "pages/p00-file").touch()
+        for name in ("p20", "p00-file", "pages"):
+            with self.subTest(name=name), self.scandir_with(name, PermissionError(errno.EACCES, "denied")):
+                self.assertEqual(qwen_submit.find_jobs(self.root), paths)
+
+    def test_a_failing_share_raises_rather_than_shorten_the_list(self):
+        for code in (errno.EIO, errno.ESTALE, errno.ETIMEDOUT):
+            with self.subTest(code=code), self.scandir_with("p20", OSError(code, "share")), \
+                    self.assertRaises(OSError) as raised:
+                qwen_submit.walk_held(self.root)
+            self.assertEqual(raised.exception.errno, code)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_directories_hidden_by_permissions_are_reported(self):
+        with self.assertNoLogs(level="WARNING"):
+            qwen_submit.find_jobs(self.root)
+        for name, mode in (("p05", 0), ("p06", 0o400)):
+            (self.root / "pages" / name).chmod(mode)
+            self.addCleanup((self.root / "pages" / name).chmod, 0o700)
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertEqual(len(qwen_submit.find_jobs(self.root)), 59)
+        self.assertRegex(logs.output[0], "2 directories.*pages/p05")
+        self.assertEqual(len(logs.output), 1)
 
     def test_a_directory_removed_or_replaced_after_its_parent_is_listed_is_skipped(self):
         expected = qwen_submit.walk_held(self.root)
