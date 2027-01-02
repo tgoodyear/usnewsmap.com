@@ -259,8 +259,20 @@ replaced it.
   first Intel device in the list, whatever its `VulkanN` name. The app never takes a software
   device (llvmpipe, lavapipe, SwiftShader) or a device BOINC didn't assign. It runs `llama-server`
   with `--device VulkanN` for that device.
-- **No CPU fallback.** With no hardware Vulkan device, or less free device memory than the model
-  needs (7,000 MiB), the unit ends `no_gpu` with the reason in `diag.txt` and reads nothing.
+- **No CPU fallback.** With no hardware Vulkan device, or a device with less memory in total than
+  the model needs (7,000 MiB), the unit ends `no_gpu` with the reason in `diag.txt` and reads
+  nothing.
+- **Card in use by other programs.** When the device is large enough but too little of its memory
+  is free, the app postpones the task with `boinc_temporary_exit`, and BOINC Manager shows how
+  much is free and how much is needed. A task that has read nothing waits up to four times, 15
+  minutes apart. A task with saved readings waits up to 24 times, 30 minutes apart (12 hours), and
+  then goes on from `qwen_checkpoint.json`. The count, kept in the slot with the number of saved
+  readings, starts again only after new readings. A card that is still busy after the last try
+  ends the task as `no_gpu`. This holds for every Vulkan class, each with its own free-memory
+  limit. The CUDA classes never wait for memory.
+- **Server left behind.** On Linux the kernel kills `llama-server` when the app dies without
+  stopping it (a crash, SIGKILL or a plain SIGTERM), so it can't keep the card's memory from the
+  restarted task. The Windows and macOS apps have no such protection.
 - **Slow device probe.** The listing has a 300 s deadline. A probe that answers without a usable
   device ends `no_gpu` at once. So does a probe that fails, for example because Windows blocked
   `llama-server` or one of its libraries. `diag.txt` then gives the exit status, or the error that

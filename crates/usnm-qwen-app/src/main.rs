@@ -24,6 +24,7 @@ mod report;
 mod retry;
 mod server;
 mod shutdown;
+mod spawn;
 #[cfg(all(test, unix))]
 mod stub_tests;
 #[cfg(test)]
@@ -34,12 +35,13 @@ mod verified;
 use crate::locks::resolve_model;
 use crate::{
     boinc::{
-        boinc_info, postpone_driver_missing, postpone_probe_timeout, runtime_info,
-        start_boinc_control, DRIVER_POSTPONE_SECS, PROBE_POSTPONE_SECS, TEMPORARY_EXIT_FILE,
+        boinc_info, postpone_driver_missing, postpone_gpu_busy, postpone_probe_timeout,
+        runtime_info, start_boinc_control, DRIVER_POSTPONE_SECS, PROBE_POSTPONE_SECS,
+        TEMPORARY_EXIT_FILE,
     },
     checkpoint::{CurrentCrop, QwenCheckpoint, Saver, CHECKPOINT_FILE},
     clock::{millis, wait_while_suspended, ActiveClock},
-    gpu::{amd_plan, detect_gpu, gpu_used_mib, vulkan_refusal, GpuState},
+    gpu::{amd_plan, detect_gpu, gpu_used_mib, vulkan_busy, vulkan_refusal, GpuState},
     locks::{check_engine, resolve_model_logged},
     report::{diag_block, failure_report, redacted_tail, report_failure},
     retry::{
@@ -333,6 +335,34 @@ pub fn run_slot_with(
                 .is_some_and(|p| p.contains("vulkan"))
                 .then(|| vulkan_refusal(&gpu, &l.job))
                 .flatten();
+            let busy = vulkan_refused
+                .as_ref()
+                .and_then(|_| vulkan_busy(&gpu, &l.job, host.gpu_mem_total_mib));
+            if let Some((free, need)) = busy {
+                // Other programs hold the card now: a later try can go on from the checkpoint.
+                let saved = QwenCheckpoint::saved_readings(work, &l.job, &gpu.device_label);
+                match postpone_gpu_busy(work, free, need, saved)? {
+                    Some((attempt, wait)) => {
+                        diag.section(
+                            "boinc control",
+                            &format!(
+                                "GPU memory in use by other programs ({free} MiB free, {need} MiB \
+                                 needed), {saved} crops read; postponed {} s (attempt {attempt} \
+                                 of {}), exiting without boinc_finish_called",
+                                wait.secs, wait.max
+                            ),
+                            256,
+                        );
+                        write_atomic(&diag_out, &diag.finish())?;
+                        return Ok(());
+                    }
+                    None => diag.section(
+                        "gpu",
+                        "GPU memory in use by other programs on every allowed attempt",
+                        256,
+                    ),
+                }
+            }
             if let Some(reason) = vulkan_refused {
                 diag.section("skipped", &reason, MAX_SKIP_REASON);
                 empty_result(
@@ -1673,6 +1703,100 @@ mod tests {
             assert!(!slot.join(FINISH_FILE).exists());
             assert!(!slot.join(RESULT_FILE).exists());
         }
+        run_slot_with(slot, None, None).unwrap();
+        assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+        let result: ResultManifest =
+            serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+        assert_eq!(result.outcome, Outcome::NoGpu);
+    }
+
+    #[cfg(unix)]
+    fn busy_slot(slot: &Path, memory: &str) -> Job {
+        let job = write_qwen_unit(slot);
+        std::fs::write(
+            slot.join("init_data.xml"),
+            "<app_init_data><plan_class>nvidia_vulkan_8b</plan_class><gpu_type>NVIDIA</gpu_type><gpu_device_num>0</gpu_device_num></app_init_data>",
+        )
+        .unwrap();
+        usnm_test_support::write_executable(
+            slot.join("llama-server"),
+            format!("#!/bin/sh\necho '  Vulkan0: NVIDIA GeForce RTX 2060 SUPER ({memory})'\n"),
+        )
+        .unwrap();
+        job
+    }
+
+    /// The card is large enough, but something else holds its memory.
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_card_postpones_the_task_and_keeps_its_readings_before_it_ends_no_gpu() {
+        for (saved, secs, max) in [(0, 900, 4), (1, 1800, 24)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let slot = tmp.path();
+            let job = busy_slot(slot, "8192 MiB, 536 MiB free");
+            if saved > 0 {
+                QwenCheckpoint {
+                    v: VERSION,
+                    job_id: job.id.clone(),
+                    engine: job.engine.clone(),
+                    model: "qwen3-vl-8b-q4km".into(),
+                    device: "vulkan".into(),
+                    readings: vec![Reading {
+                        id: job.crops[0].id.clone(),
+                        ms: 1,
+                        text: "kept reading".into(),
+                        tokens: 2,
+                    }],
+                    generation_metadata: BTreeMap::new(),
+                    temporary_exits: 0,
+                    crop_exits: Default::default(),
+                    current: None,
+                    left_out: 0,
+                    llama_restarts: 0,
+                    gpu_ms: 0,
+                    run_ms: 0,
+                    active_clock: true,
+                    elapsed_ms: 0,
+                    restart_log: vec![],
+                    crop_errors: vec![],
+                    discarded_tokens: BTreeMap::new(),
+                }
+                .save(slot)
+                .unwrap();
+            }
+            let checkpoint = std::fs::read(slot.join(CHECKPOINT_FILE)).ok();
+            for attempt in 1..=max {
+                run_slot_with(slot, None, None).unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(slot.join(TEMPORARY_EXIT_FILE)).unwrap(),
+                    format!(
+                        "{secs}\nGPU memory in use by other programs: 536 MiB free, 7000 MiB \
+                         needed (try {attempt}/{max})\n"
+                    )
+                );
+                assert!(!slot.join(FINISH_FILE).exists());
+                assert!(!slot.join(RESULT_FILE).exists());
+                assert!(!slot.join(READINGS_FILE).exists());
+                assert_eq!(std::fs::read(slot.join(CHECKPOINT_FILE)).ok(), checkpoint);
+            }
+            run_slot_with(slot, None, None).unwrap();
+            assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+            let result: ResultManifest =
+                serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+            assert_eq!(result.outcome, Outcome::NoGpu);
+            let diag = diag_block(&std::fs::read(slot.join(DIAG_FILE)).unwrap());
+            assert!(diag.contains("on every allowed attempt"), "{diag}");
+            assert!(diag.contains("536 MiB free; the model needs 7000 MiB"));
+        }
+    }
+
+    /// No wait makes a card larger.
+    #[cfg(unix)]
+    #[test]
+    fn a_card_too_small_for_the_model_ends_no_gpu_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slot = tmp.path();
+        busy_slot(slot, "6144 MiB, 5600 MiB free");
         run_slot_with(slot, None, None).unwrap();
         assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
         let result: ResultManifest =

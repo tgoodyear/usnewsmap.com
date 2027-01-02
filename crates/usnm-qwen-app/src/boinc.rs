@@ -17,6 +17,65 @@ pub(crate) const DRIVER_MISSING_FILE: &str = "usnm_gpu_driver_missing";
 pub(crate) const MAX_DRIVER_POSTPONES: u32 = 3;
 pub(crate) const DRIVER_POSTPONE_SECS: u32 = 7200;
 
+/// Times this task has waited for other programs to free GPU memory, and the crops it had read
+/// then; kept in the slot across restarts.
+pub(crate) const GPU_BUSY_FILE: &str = "usnm_gpu_busy";
+/// A task that has read nothing loses nothing by ending: an hour, in short waits, outlasts a
+/// program that is closing or another task that is finishing.
+const GPU_BUSY_NEW: Wait = Wait { max: 4, secs: 900 };
+/// A task with saved readings waits out an evening of games or a working day (12 hours). The
+/// client aborts a task after 100 temporary exits of any kind, so the waits are longer, not more.
+const GPU_BUSY_SAVED: Wait = Wait {
+    max: 24,
+    secs: 1800,
+};
+
+/// How often a task may be postponed for one reason, and for how long each time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Wait {
+    pub(crate) max: u32,
+    pub(crate) secs: u32,
+}
+
+/// The assigned GPU is large enough, but other programs hold its memory now. Ending the task
+/// would throw away what it has read, so it waits, and BOINC Manager shows the volunteer why.
+/// `saved` is the number of crops the checkpoint holds. The count starts again only when crops
+/// were read since the last wait, so a card that stays busy still ends the task. Returns the
+/// attempt number and the wait, or `None` once the attempts are used and the refusal must stand
+/// as `no_gpu`.
+pub(crate) fn postpone_gpu_busy(
+    work: &Path,
+    free: u64,
+    need: u64,
+    saved: usize,
+) -> anyhow::Result<Option<(u32, Wait)>> {
+    let wait = if saved > 0 {
+        GPU_BUSY_SAVED
+    } else {
+        GPU_BUSY_NEW
+    };
+    let counter = work.join(GPU_BUSY_FILE);
+    let text = std::fs::read_to_string(&counter).unwrap_or_default();
+    let mut fields = text.split_whitespace();
+    let used = fields.next().and_then(|n| n.parse().ok()).unwrap_or(0u32);
+    let saved_then = fields.next().and_then(|n| n.parse().ok()).unwrap_or(0usize);
+    let used = if saved > saved_then { 0 } else { used };
+    if used >= wait.max {
+        return Ok(None);
+    }
+    let attempt = used + 1;
+    write_atomic(&counter, format!("{attempt} {saved}\n").as_bytes())?;
+    request_restart(
+        work,
+        wait.secs,
+        &format!(
+            "GPU memory in use by other programs: {free} MiB free, {need} MiB needed (try {attempt}/{})",
+            wait.max
+        ),
+    )?;
+    Ok(Some((attempt, wait)))
+}
+
 /// After a GPU device probe timed out, asks the client to restart the task later, as
 /// `boinc_temporary_exit()` does. The timed-out probe has read the driver libraries into the page
 /// cache, so the restart usually lists the device at once (#1252). Returns the attempt number, or
@@ -70,11 +129,16 @@ fn postpone(
     }
     let attempt = used + 1;
     write_atomic(&counter, format!("{attempt}\n").as_bytes())?;
+    request_restart(work, secs, &format!("{reason} {attempt}/{max})"))?;
+    Ok(Some(attempt))
+}
+
+/// Asks the client to restart the task after `secs`; BOINC Manager shows `reason` meanwhile.
+fn request_restart(work: &Path, secs: u32, reason: &str) -> anyhow::Result<()> {
     write_atomic(
         &work.join(TEMPORARY_EXIT_FILE),
-        format!("{secs}\n{reason} {attempt}/{max})\n").as_bytes(),
-    )?;
-    Ok(Some(attempt))
+        format!("{secs}\n{reason}\n").as_bytes(),
+    )
 }
 
 pub(crate) fn start_boinc_control(work: &Path) -> BoincControl {
@@ -210,5 +274,37 @@ mod tests {
         assert!(!tmp.path().join(TEMPORARY_EXIT_FILE).exists());
         std::fs::write(tmp.path().join(PROBE_TIMEOUTS_FILE), "99\n").unwrap();
         assert_eq!(postpone_probe_timeout(tmp.path()).unwrap(), None);
+    }
+
+    /// A card that stays busy ends the task, however often it is asked. Only new readings start
+    /// the count again: a run that read nothing more must not.
+    #[test]
+    fn a_busy_gpu_is_waited_for_longer_with_saved_readings_and_never_for_ever() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tries = |saved| {
+            let mut n = 0;
+            while let Some((attempt, wait)) =
+                postpone_gpu_busy(tmp.path(), 536, 7000, saved).unwrap()
+            {
+                n += 1;
+                assert_eq!(attempt, n);
+                assert_eq!(
+                    std::fs::read_to_string(tmp.path().join(TEMPORARY_EXIT_FILE)).unwrap(),
+                    format!(
+                        "{}\nGPU memory in use by other programs: 536 MiB free, 7000 MiB needed \
+                         (try {n}/{})\n",
+                        wait.secs, wait.max
+                    )
+                );
+            }
+            n
+        };
+        assert_eq!(tries(0), 4);
+        assert_eq!(tries(0), 0);
+        assert_eq!(tries(167), 24);
+        assert_eq!(tries(167), 0);
+        assert_eq!(tries(168), 24);
+        // A checkpoint that was lost is no progress.
+        assert_eq!(tries(0), 0);
     }
 }

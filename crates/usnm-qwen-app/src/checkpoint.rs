@@ -97,6 +97,15 @@ pub const MAX_RESTART_NOTES: usize = 16;
 pub const MAX_RESTART_NOTE: usize = 240;
 
 impl QwenCheckpoint {
+    /// How many readings this job has saved for `device`, before the model is chosen.
+    pub fn saved_readings(work: &Path, job: &Job, device: &str) -> usize {
+        std::fs::read(work.join(CHECKPOINT_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .and_then(|cp| Self::load_valid(work, job, &cp.model, device))
+            .map_or(0, |cp| cp.readings.len())
+    }
+
     pub fn load_valid(work: &Path, job: &Job, model: &str, device: &str) -> Option<Self> {
         let bytes = std::fs::read(work.join(CHECKPOINT_FILE)).ok()?;
         let mut cp: Self = serde_json::from_slice(&bytes).ok()?;
