@@ -27,23 +27,27 @@ Only one run at a time for each user. Nothing is fetched from or reported to the
 import argparse
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_old_podman  # noqa: E402
-from check_old_podman import CONTROL, Task, container, podman  # noqa: E402
+from check_old_podman import CHANNEL, CONTROL, Task, container, podman  # noqa: E402
 
 BASE = "ghcr.io/tgoodyear/mirror/debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587"
 MARK = f"usnm-suspend-check-{os.getuid()}."
-# Each turn is a new process, and writes a checkpoint. The file `finish` ends it, and with `long` a turn doesn't end.
+APP_STATUS = 5  # app_status in BOINC's SHARED_MEM
+# Each turn is a new process, and writes a checkpoint and the CPU time used so far. The file `finish`
+# ends it, with `long` a turn doesn't end, and with `slow` it rests between turns.
 BUSY = (f': {MARK}; echo run >> runs; n=$(cat turns 2>/dev/null || echo 0); '
         f'while [ ! -e finish ]; do sh -c ": {MARK}; i=0; while [ \\$i -lt 300000 ] || [ -e long ]; do i=\\$((i+1)); done"; '
-        'n=$((n+1)); echo $n > turns; done')
+        'n=$((n+1)); echo $n > turns; times > used.new; mv used.new used; [ ! -e slow ] || sleep 1; done')
 JOB = ('workdir = "/work"\ncreate_args = "--network=none --read-only --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt=no-new-privileges '
        '--cpus=1 --memory=1536m --memory-swap=1536m --pids-limit=64 --tmpfs=/tmp:rw,size=512m"\n')
 LIMITS = {"cpu.max": "100000 100000", "memory.max": str(1536 << 20), "memory.swap.max": "0", "pids.max": "64"}
@@ -179,6 +183,18 @@ class Scenario:
         else:
             self.check(dropped == (Path(runtime).name == "runc"), "limits are left out only for runc, which refuses them")
 
+    def reported(self, seconds=40):
+        """The CPU time and memory in the wrapper's next message to the client."""
+        at = APP_STATUS * CHANNEL
+        self.task.shared[at] = 0
+        self.check(self.task.wait(lambda: self.task.shared[at], seconds), "the wrapper reports the use")
+        message = bytes(self.task.shared[at + 1:at + CHANNEL]).split(b"\0")[0].decode()
+        return [float(re.search(f"<{name}>([^<]+)<", message)[1]) for name in ("current_cpu_time", "wss")]
+
+    def used(self):
+        """The container's CPU time by its own shell: for itself and for its children, user and system."""
+        return sum(60 * int(m) + float(s) for m, s in re.findall(r"(\d+)m([\d.]+)s", (self.task.dir / "used").read_text()))
+
     def send(self, message):
         self.task.send(CONTROL, f"<{message}/>")
 
@@ -258,6 +274,45 @@ def suspend(s):
         s.check(not s.task.exited(), "the wrapper stays")
         s.send("resume")
         s.works(f"the container works again after the {turn}")
+    s.finishes()
+
+
+def usage(s):
+    """What the client is told is what the container used, not what all of the service did."""
+    s.task.start()
+    s.works()
+    (s.task.dir / "slow").touch()
+    other = subprocess.Popen([sys.executable, "-c", "while True: pass"])  # another task of this service
+    try:
+        start, (first, _) = s.used(), s.reported()
+        s.task.wait(lambda: False, 40)
+        # The client looks every 10 seconds, and takes what isn't reported by then for other programs' use.
+        since = time.monotonic()
+        for _ in range(8):
+            cpu, wss = s.reported()
+        took = time.monotonic() - since
+        s.check(took < 18, f"a report comes about every second: 8 in {took:.1f} s")
+        if s.expect == "killed":
+            s.check(wss == 1e8 and cpu - first >= 30, f"one busy CPU is assumed: {cpu - first:.1f} s, {wss:.0f} bytes")
+        else:
+            used = s.used()
+            s.check(abs(cpu - used) < 3, f"the CPU time is the container's: {cpu:.1f} s, it used {used:.1f} s")
+            s.check(used - start > 1, "the container worked meanwhile")
+            s.check(1e5 < wss < 5e7, f"the memory is the container's: {wss:.0f} bytes")
+            # The next wrapper reports only its own time, as the client adds what it had before.
+            s.send("quit")
+            s.exits()
+            before = s.used()
+            s.start_again()
+            s.reported()
+            cpu, _ = s.reported()
+            extra = s.used() - before
+            s.check(0 < cpu < extra + 3, f"a new wrapper doesn't report it again: {cpu:.1f} s, {extra:.1f} s more used")
+    finally:
+        other.kill()
+        other.wait()
+    (s.task.dir / "slow").unlink()
+    s.works()
     s.finishes()
 
 
@@ -617,7 +672,7 @@ def abort_while_suspended(s):
 
 
 SCENARIOS = {f.__name__.strip("_"): f for f in (
-    suspend, suspend_before_start, quit_, quit_while_suspended, client_dies, signal_, signal_during_command,
+    suspend, usage, suspend_before_start, quit_, quit_while_suspended, client_dies, signal_, signal_during_command,
     signal_during_start, signal_during_resume, suspend_before_takeover, broken_podman_at_suspend,
     broken_podman_while_running, broken_podman_at_quit, broken_podman_at_abort, abort_while_suspended_and_broken,
     resume_fails, mark_is_removed_during_kill, signal_at_takeover, broken_podman_at_takeover, half_frozen_at_takeover, wrapper_dies, abort, abort_while_suspended)}
