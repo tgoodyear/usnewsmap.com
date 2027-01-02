@@ -564,6 +564,19 @@ class ParallelReadTest(unittest.TestCase):
             self.assertFalse(gone.exists())
             self.assertTrue(replaced.is_file())
 
+    def test_an_entry_whose_directory_was_replaced_before_its_type_is_read_is_skipped(self):
+        # A share that gives no type with the name needs one more call for it.
+        entry = mock.Mock()
+        entry.name = "odd"
+        with mock.patch.object(qwen_submit.os, "scandir") as scandir:
+            scandir.return_value.__enter__.return_value = [entry]
+            for error in (NotADirectoryError, FileNotFoundError):
+                entry.is_dir.side_effect = error
+                self.assertEqual(qwen_submit.look_in(self.root), (False, [], False))
+            entry.is_dir.side_effect = OSError(errno.ESTALE, "stale")
+            with self.assertRaises(OSError):
+                qwen_submit.look_in(self.root)
+
     def test_a_job_removed_after_it_is_found_still_raises(self):
         path = self.root / "pages/p20/qwen.json"
         real = qwen_submit.find_jobs

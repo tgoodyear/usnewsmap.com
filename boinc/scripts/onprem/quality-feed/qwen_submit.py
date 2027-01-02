@@ -169,6 +169,8 @@ def look_in(directory):
             folder = entry.is_dir(follow_symlinks=False)
         except PermissionError:
             folder = True  # unknown: look in it, and go on with the entries beside it
+        except (FileNotFoundError, NotADirectoryError):
+            folder = False  # gone, or `directory` itself was replaced by a file
         if folder:
             folders.append(directory / entry.name)
     return job, folders, hidden
