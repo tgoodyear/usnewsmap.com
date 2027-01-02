@@ -915,7 +915,7 @@ fn a_resumed_task_whose_server_does_not_start_keeps_its_readings() {
     let (_tmp, slot, state) = staged("text");
     let job = write_qwen_unit(&slot);
     let good = std::fs::read(slot.join("llama-server")).unwrap();
-    let broken = "#!/bin/sh\necho no device >&2\nexit 1\n";
+    let broken = "#!/bin/sh\nsleep 0.1\necho no device >&2\nexit 1\n";
     let run = || run_slot_with(&slot, None, Some(Duration::from_secs(120))).unwrap();
     let load = || QwenCheckpoint::load_valid(&slot, &job, "qwen3-vl-2b-q8", "cpu").unwrap();
     usnm_test_support::write_executable(slot.join("llama-server"), broken).unwrap();
@@ -960,7 +960,10 @@ fn a_resumed_task_whose_server_does_not_start_keeps_its_readings() {
         let t = std::fs::read_to_string(slot.join(TEMPORARY_EXIT_FILE)).unwrap();
         assert!(t.contains(&format!("({exit}/3)")), "{t}");
         assert!(!slot.join(RESULT_FILE).exists() && !slot.join(FINISH_FILE).exists());
-        assert_eq!(load().readings[0].text, "kept reading");
+        let saved = load();
+        assert_eq!(saved.readings[0].text, "kept reading");
+        // Each failed start's GPU time is kept for the next run.
+        assert!(saved.gpu_ms + saved.run_ms >= 100 * u64::from(exit));
     }
     clean();
     run();

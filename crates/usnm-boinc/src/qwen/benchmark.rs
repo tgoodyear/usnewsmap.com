@@ -16,7 +16,7 @@ use usnm_ocr_contract::{
     qwen::{
         BundlePage, Crop, Engine, Job, Outcome, Precut, Snippet, MAX_BUNDLE_CROPS,
         MAX_BUNDLE_PAGES, MAX_CROPS, MAX_DEADLINE_SECS, MAX_JOB_JSON, MAX_READINGS,
-        STAGE_MAX_BUNDLE_CROPS, VERSION,
+        STAGE_MAX_BUNDLE_CROPS, STAGE_MAX_JOB_JSON, STAGE_MAX_READINGS, VERSION,
     },
 };
 use usnm_ocr_quality::align::{align, Op};
@@ -191,11 +191,32 @@ fn merge_notices<'a>(notices: impl IntoIterator<Item = &'a Vec<u8>>) -> Vec<u8> 
     out
 }
 
-fn notice_limit(precut: bool) -> usize {
-    if precut {
-        MAX_NOTICE
-    } else {
-        MAX_PLAIN_NOTICE
+/// The limits units are packed to.
+#[derive(Clone, Copy)]
+struct Limits {
+    crops: usize,
+    notice: usize,
+    job_json: usize,
+    readings: usize,
+}
+
+impl Limits {
+    /// What the packing used before units could pass [`STAGE_MAX_BUNDLE_CROPS`] crops. A campaign
+    /// staged then is staged again to these, or its units would change.
+    const FIRST: Self = Self {
+        crops: STAGE_MAX_BUNDLE_CROPS,
+        notice: MAX_PLAIN_NOTICE,
+        job_json: STAGE_MAX_JOB_JSON,
+        readings: STAGE_MAX_READINGS,
+    };
+
+    fn current(precut: bool) -> Self {
+        Self {
+            crops: MAX_BUNDLE_CROPS,
+            notice: if precut { MAX_NOTICE } else { MAX_PLAIN_NOTICE },
+            job_json: MAX_JOB_JSON,
+            readings: MAX_READINGS,
+        }
     }
 }
 
@@ -230,6 +251,7 @@ fn group(
     images: &[Vec<u8>],
     notices: &[Vec<u8>],
     per_page: usize,
+    notice_limit: usize,
 ) -> anyhow::Result<Vec<Group>> {
     let same = |a: &Entry, b: &Entry| {
         a.job.language == b.job.language
@@ -250,7 +272,7 @@ fn group(
                 break "another language, group or dataset";
             } else if bytes + images[end].len() > MAX_SCAN {
                 break "image bytes";
-            } else if merge_notices(&notices[start..=end]).len() > notice_limit(per_page > 1) {
+            } else if merge_notices(&notices[start..=end]).len() > notice_limit {
                 break "NOTICE.txt bytes";
             }
             bytes += images[end].len();
@@ -334,17 +356,21 @@ fn unit_job(pages: &[Group], blob: Input, precut: bool) -> anyhow::Result<Job> {
 
 /// The limit `pages` pass as one unit, or `None` when the workers accept it: its crops, its
 /// images, its notices, its `qwen.json` and its longest `readings.json` each have one.
-fn limit_passed(pages: &[Group], precut: bool) -> anyhow::Result<Option<&'static str>> {
+fn limit_passed(
+    pages: &[Group],
+    precut: bool,
+    limits: Limits,
+) -> anyhow::Result<Option<&'static str>> {
     let jobs: Vec<Job> = pages.iter().map(|p| p.job.clone()).collect();
     let crops: usize = jobs.iter().map(|j| j.crops.len()).sum();
     let bytes: usize = pages.iter().map(|p| p.image.len()).sum();
-    if crops > MAX_BUNDLE_CROPS {
+    if crops > limits.crops {
         return Ok(Some("crops"));
     }
     if bytes > usnm_ocr_contract::quality::MAX_BUNDLE_SCAN {
         return Ok(Some("image bytes"));
     }
-    if merge_notices(pages.iter().flat_map(|p| &p.notices)).len() > notice_limit(precut) {
+    if merge_notices(pages.iter().flat_map(|p| &p.notices)).len() > limits.notice {
         return Ok(Some("NOTICE.txt bytes"));
     }
     let json = if precut {
@@ -358,10 +384,10 @@ fn limit_passed(pages: &[Group], precut: bool) -> anyhow::Result<Option<&'static
     } else {
         super::stage::bundle_json_len(&jobs)?
     };
-    if json > MAX_JOB_JSON {
+    if json > limits.job_json {
         return Ok(Some("qwen.json bytes"));
     }
-    if super::stage::longest_readings_len(&jobs)? > MAX_READINGS {
+    if super::stage::longest_readings_len(&jobs)? > limits.readings {
         return Ok(Some("readings.json bytes"));
     }
     Ok(None)
@@ -369,12 +395,12 @@ fn limit_passed(pages: &[Group], precut: bool) -> anyhow::Result<Option<&'static
 
 /// Packs `pages` into bundles of up to `size` consecutive pages, splitting early where a
 /// bundle would pass the workers' limits.
-fn pack(pages: &[Group], size: usize, precut: bool) -> anyhow::Result<Vec<Packed>> {
+fn pack(pages: &[Group], size: usize, precut: bool, limits: Limits) -> anyhow::Result<Vec<Packed>> {
     let mut out = Vec::new();
     let mut start = 0;
     while start < pages.len() {
         if precut {
-            if let Some(limit) = limit_passed(&pages[start..=start], precut)? {
+            if let Some(limit) = limit_passed(&pages[start..=start], precut, limits)? {
                 anyhow::bail!(
                     "{}: one page's crops pass a unit's limit on {limit}; use a smaller \
                      --crops-per-page",
@@ -388,7 +414,7 @@ fn pack(pages: &[Group], size: usize, precut: bool) -> anyhow::Result<Vec<Packed
                 break END_OF_CROPS;
             } else if end - start == size {
                 break "--bundle-size";
-            } else if let Some(limit) = limit_passed(&pages[start..=end], precut)? {
+            } else if let Some(limit) = limit_passed(&pages[start..=end], precut, limits)? {
                 break limit;
             }
             end += 1;
@@ -415,6 +441,11 @@ fn pack(pages: &[Group], size: usize, precut: bool) -> anyhow::Result<Vec<Packed
         start = end;
     }
     Ok(out)
+}
+
+/// Whether `packed` is the `staged` bundles, unit for unit.
+fn holds(staged: &[Bundle], packed: &[Packed]) -> bool {
+    staged.iter().eq(packed.iter().map(|p| &p.bundle))
 }
 
 /// How many crops the units hold, and what ended each unit and, pre-cut, each page: a unit far
@@ -610,12 +641,34 @@ fn stage_reporting(opts: &Options) -> anyhow::Result<(usize, Option<String>)> {
         images.push(bytes);
         notices.push(notice);
     }
+    let path = opts.root.join(MANIFEST);
+    let old: Option<Manifest> = if path.exists() {
+        Some(serde_json::from_slice(&std::fs::read(&path)?)?)
+    } else {
+        None
+    };
     let (packed, report) = if opts.bundle_size > 1 {
         let precut = opts.crops_per_page > 1;
-        let pages = group(&entries, &images, &notices, opts.crops_per_page)?;
-        let packed = pack(&pages, opts.bundle_size, precut)?;
-        let report = packing_report(&packed, &pages, precut);
-        (packed, Some(report))
+        let packed_to = |limits: Limits| -> anyhow::Result<_> {
+            let pages = group(
+                &entries,
+                &images,
+                &notices,
+                opts.crops_per_page,
+                limits.notice,
+            )?;
+            let packed = pack(&pages, opts.bundle_size, precut, limits)?;
+            let report = packing_report(&packed, &pages, precut);
+            Ok((packed, Some(report)))
+        };
+        let current = packed_to(Limits::current(precut))?;
+        match &old {
+            Some(old) if !holds(&old.bundles, &current.0) => packed_to(Limits::FIRST)
+                .ok()
+                .filter(|first| holds(&old.bundles, &first.0))
+                .unwrap_or(current),
+            _ => current,
+        }
     } else {
         (Vec::new(), None)
     };
@@ -634,9 +687,7 @@ fn stage_reporting(opts: &Options) -> anyhow::Result<(usize, Option<String>)> {
         unscored: opts.unscored,
     };
     std::fs::create_dir_all(&opts.root)?;
-    let path = opts.root.join(MANIFEST);
-    if path.exists() {
-        let old: Manifest = serde_json::from_slice(&std::fs::read(&path)?)?;
+    if let Some(old) = old {
         ensure!(old == manifest, "campaign is immutable; use a new --root");
     } else {
         ensure!(
@@ -1485,6 +1536,50 @@ mod tests {
         }
     }
 
+    /// A campaign staged before units could be larger keeps its units when it is staged again.
+    #[test]
+    fn a_campaign_packed_to_the_first_limits_is_staged_again_unchanged() {
+        const CROPS: usize = 256;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = fixture_n(tmp.path(), CROPS);
+        opts.bundle_size = MAX_BUNDLE_PAGES;
+        opts.crops_per_page = 64;
+        let sizes =
+            |m: &Manifest| -> Vec<usize> { m.bundles.iter().map(|b| b.job.crops.len()).collect() };
+        let new = staged(&opts);
+        assert_eq!(sizes(&new), [CROPS]);
+
+        let images: Vec<Vec<u8>> = (0..CROPS)
+            .map(|i| std::fs::read(tmp.path().join(format!("crop-{i:03}.jpg"))).unwrap())
+            .collect();
+        let notices: Vec<Vec<u8>> = (new.entries.iter())
+            .map(|e| notice(&e.provenance).unwrap())
+            .collect();
+        let first = Limits::FIRST;
+        let pages = group(&new.entries, &images, &notices, 64, first.notice).unwrap();
+        let old = Manifest {
+            bundles: (pack(&pages, MAX_BUNDLE_PAGES, true, first).unwrap())
+                .into_iter()
+                .map(|p| p.bundle)
+                .collect(),
+            ..staged(&opts)
+        };
+        assert_eq!(sizes(&old), [192, 64]);
+        opts.root = tmp.path().join("old");
+        std::fs::create_dir(&opts.root).unwrap();
+        let path = opts.root.join(MANIFEST);
+        std::fs::write(&path, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(stage(&opts).unwrap(), 2);
+        }
+        assert!(staged(&opts) == old);
+
+        // Another packing than either is still refused.
+        opts.bundle_size = 2;
+        let err = stage(&opts).unwrap_err().to_string();
+        assert!(err.contains("campaign is immutable"), "{err}");
+    }
+
     /// A crop that kept failing on one host's card does not fail a long unit's pair, and nothing
     /// else about the crops may differ.
     #[test]
@@ -1615,7 +1710,7 @@ mod tests {
             .map(|b| {
                 let dir = units(&opts.root).join(&b.job.id);
                 let notice = std::fs::read_to_string(dir.join(NOTICE_FILE)).unwrap();
-                assert!(notice.len() <= notice_limit(per_page > 1));
+                assert!(notice.len() <= Limits::current(per_page > 1).notice);
                 assert_eq!(
                     b.job.input.source,
                     format!("benchmark:{}", sha256(notice.as_bytes()))

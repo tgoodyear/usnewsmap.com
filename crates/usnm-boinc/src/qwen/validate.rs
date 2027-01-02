@@ -156,6 +156,14 @@ pub fn loc_blank_crops(job: &Path, job_id: &str) -> Option<BTreeMap<String, bool
     })
 }
 
+/// Whether the staged `job` is `job_id`'s and a benchmark's, by where its image came from. The
+/// crop ids a result reports can't hide it, as they can from [`is_benchmark`].
+fn staged_benchmark(job: Option<&Path>, job_id: &str) -> bool {
+    job.and_then(|j| read(j, qwen::MAX_JOB_JSON).ok())
+        .and_then(|b| serde_json::from_slice::<qwen::Job>(&b).ok())
+        .is_some_and(|j| j.id == job_id && j.input.source.starts_with("benchmark:"))
+}
+
 /// Finds the unit's `qwen.json` in a BOINC project's download tree with the
 /// project's own `bin/dir_hier_path`.
 pub fn project_job_file(project: &Path, job_id: &str) -> Option<PathBuf> {
@@ -197,18 +205,18 @@ pub struct Guard<'a> {
 /// (its outcome already says so) are not guarded.
 pub fn check_with(files: &[PathBuf], keep: Option<&Path>, guard: Guard<'_>) -> anyhow::Result<()> {
     let l = load(files)?;
-    let benchmark = is_benchmark(&l);
+    let job = guard.job.map(Path::to_path_buf).or_else(|| {
+        guard
+            .project
+            .and_then(|p| project_job_file(p, &l.result.job_id))
+    });
+    let benchmark = is_benchmark(&l) || staged_benchmark(job.as_deref(), &l.result.job_id);
     if let Some(dir) = keep.filter(|_| !benchmark) {
         super::retain::capture(files, &l, dir).map_err(super::retain::CaptureError)?;
     }
     if benchmark || l.result.outcome != qwen::Outcome::Ok {
         return Ok(());
     }
-    let job = guard.job.map(Path::to_path_buf).or_else(|| {
-        guard
-            .project
-            .and_then(|p| project_job_file(p, &l.result.job_id))
-    });
     let loc = job.and_then(|j| loc_blank_crops(&j, &l.result.job_id));
     let c = count_empty(&l, loc.as_ref());
     let invalid = c.too_empty();
@@ -380,7 +388,8 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
     };
     let (la, lb) = (load(a)?, load(b)?);
     // A benchmark pair is judged in memory only (see [`is_benchmark`]).
-    let benchmark = is_benchmark(&la) || is_benchmark(&lb);
+    let benchmark =
+        is_benchmark(&la) || is_benchmark(&lb) || staged_benchmark(guard_job, &la.result.job_id);
     let (log, pages, crop_states) = if benchmark {
         (None, None, None)
     } else {
@@ -1606,6 +1615,44 @@ pub(crate) mod tests {
         for v in both {
             judge(&partial, &partial, Some(&small), v).unwrap();
         }
+    }
+
+    /// Two results that name their crops as no benchmark does are still held to the benchmark job
+    /// they were sent, and neither they nor their pair leave a record.
+    #[test]
+    fn a_benchmark_job_is_known_by_its_source_whatever_ids_the_results_give() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = (0..32).map(|i| format!("c{i:03}")).collect();
+        let texts: Vec<(&str, &str)> = ids.iter().map(|id| (&**id, LONG_A)).collect();
+        let files = write_crops(tmp.path(), "bare", &texts, Some(32));
+        assert!(!is_benchmark(&load(&files).unwrap()));
+        let own: Vec<String> = (0..32)
+            .map(|i| format!("sample-synthetic-public_public-000:c{i:03}"))
+            .collect();
+        let path = job_of(tmp.path(), "bare", &files, &own);
+        let mut job: qwen::Job = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        job.input.source = format!("benchmark:{}", "0".repeat(64));
+        std::fs::write(&path, serde_json::to_vec(&job).unwrap()).unwrap();
+        let (kept, log) = (tmp.path().join("kept"), tmp.path().join("pairs.jsonl"));
+        for bundle_verdict in [BundleVerdict::Unit, BundleVerdict::PageV1] {
+            let opts = Compare {
+                min_dice: 0.7,
+                rule: Rule::StrictV1,
+                bundle_verdict,
+                log: Some(&log),
+                pages: Some(&kept),
+                crop_states: None,
+                guard_job: Some(&path),
+            };
+            let err = compare_with(&files, &files, opts).unwrap_err().to_string();
+            assert!(err.contains("not a crop of the job"), "{err}");
+        }
+        let guard = Guard {
+            job: Some(&path),
+            project: None,
+        };
+        check_with(&files, Some(&kept), guard).unwrap();
+        assert!(!kept.exists() && !log.exists());
     }
 
     /// A crop read as blank is as good as no reading to the strict rule, so a long pair whose

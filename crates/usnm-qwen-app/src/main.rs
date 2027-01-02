@@ -782,6 +782,14 @@ fn run_crops(
                 Ok(ms_loaded) => load_ms = ms_loaded,
                 Err(e) => {
                     diag.section("llama-server start failed", &format!("{e:#}"), 2048);
+                    // The next run adds this one's GPU time to the unit's, whoever ended it.
+                    let saved = saved.map(|mut cp| {
+                        cp.run_ms += gpu_load_ms;
+                        if let Err(e) = cp.save(work) {
+                            diag.section("checkpoint", &format!("GPU time not saved: {e:#}"), 256);
+                        }
+                        cp
+                    });
                     if control.should_exit().is_none() {
                         let budget = if l.job.page_mode.is_some() {
                             MAX_TEMPORARY_EXITS
