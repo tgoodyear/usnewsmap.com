@@ -1475,31 +1475,35 @@ mod guard_tests {
 mod completion_tests {
     use super::*;
 
+    /// Reads one whole request: closing with unread bytes would reset the connection and discard
+    /// the reply.
+    fn read_request(s: &mut TcpStream) {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut want = usize::MAX;
+        while seen.len() < want {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+            if let Some(sep) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&seen[..sep]).to_ascii_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                    .unwrap_or(0usize);
+                want = sep + 4 + len;
+            }
+        }
+    }
+
     /// Serves one connection: reads the request, writes `reply` (when given) and closes.
     fn serve_once(reply: Option<&'static [u8]>) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            // The whole request first: closing with unread bytes would reset the connection and
-            // discard the reply.
-            let mut seen = Vec::new();
-            let mut buf = [0u8; 4096];
-            let mut want = usize::MAX;
-            while seen.len() < want {
-                match s.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => seen.extend_from_slice(&buf[..n]),
-                }
-                if let Some(sep) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&seen[..sep]).to_ascii_lowercase();
-                    let len = head
-                        .lines()
-                        .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
-                        .unwrap_or(0usize);
-                    want = sep + 4 + len;
-                }
-            }
+            read_request(&mut s);
             if let Some(reply) = reply {
                 let _ = s.write_all(reply);
             }
@@ -1694,7 +1698,7 @@ mod completion_tests {
     #[cfg(unix)]
     #[test]
     fn another_programs_health_answer_does_not_pass_for_a_server_that_ended() {
-        use std::io::{Read as _, Write as _};
+        use std::io::Write as _;
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path();
         let bin = work.join("llama-server");
@@ -1710,7 +1714,7 @@ mod completion_tests {
         let (pid_file, end_file) = (work.join("llama-server.pid"), work.join("llama-server.end"));
         let other = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.read(&mut [0; 1024]);
+            read_request(&mut stream);
             let pid = loop {
                 match std::fs::read_to_string(&pid_file) {
                     Ok(pid) => break pid.trim().to_owned(),
