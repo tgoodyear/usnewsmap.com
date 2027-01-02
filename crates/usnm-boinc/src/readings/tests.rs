@@ -594,6 +594,19 @@ fn a_start_failure_says_whether_the_program_was_blocked_or_missing() {
         purged::reason("client_error", Some(1), "CreateProcess() failed - (0x11c7)"),
         Some("unknown")
     );
+    // Windows did not find a library of the program, and wrote no log.
+    assert_eq!(
+        purged::reason("client_error", Some(-1_073_741_515), ""),
+        Some("program_missing")
+    );
+    assert_eq!(
+        purged::reason(
+            "client_error",
+            Some(1),
+            "Vulkan plan class assigned, but llama-server lists no hardware Vulkan device"
+        ),
+        Some("no_usable_gpu")
+    );
 }
 
 #[test]

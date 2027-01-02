@@ -1,9 +1,11 @@
 //! Holding back an app version from a computer that cannot start it (#2891,
 //! docs/boinc/server/batch-scheduler.md). When a computer's three newest finished results of one
 //! app version all say that the program was blocked or missing, its `max_jobs_per_day` for that
-//! version is set to 1. BOINC then sends it one task of that version a day, whatever its number
-//! of CPUs or GPUs, and sends the other versions as before. Each success doubles the number again
-//! (`got_good_result` in BOINC's scheduler) and a new app version starts with the whole quota, so
+//! version is set to 1. The same is done when they say that there was no usable GPU, but only once
+//! the version has failed for `NO_GPU_SECS` without a break, since that often passes. BOINC then
+//! sends it one task of that version a day, whatever its number of CPUs or GPUs, and sends the other
+//! versions as before. Each success doubles the number again (`got_good_result` in BOINC's
+//! scheduler) and a new app version starts with the whole quota, so
 //! nothing here lifts the limit. BOINC's own quota takes off only 1 per failure.
 use crate::{failed_result::unhex, readings::purged, recall::Database};
 use anyhow::{ensure, Context};
@@ -18,6 +20,10 @@ const FAILURES: usize = 3;
 /// database 24 hours after its last write (`DEFAULT_MIN_AGE_HOURS`) and keeps a failure for longer,
 /// so older failures can look as if they came in a row.
 const WITHIN_SECS: u64 = 24 * 3600;
+/// How long a version must have failed without a break before a missing GPU counts. In the two days
+/// before 2 Jan 2027 many computers lost their GPU for minutes, or for an hour or two, and then
+/// worked again. A limit holds one of those back until the next day.
+const NO_GPU_SECS: u64 = 4 * 3600;
 /// No statement starts later than this. The bridge ends the command after 120 seconds.
 const DEADLINE: Duration = Duration::from_secs(90);
 /// Results in one query for their logs, each at most 128 KiB of hex.
@@ -62,6 +68,22 @@ fn logs_sql(results: &[u64]) -> String {
         "SELECT id, exit_status, COALESCE(HEX(RIGHT(stderr_out,65536)),'') \
          FROM result WHERE id IN ({})",
         ids.join(",")
+    )
+}
+
+/// The time of the first failure of the unbroken run that a pair's newest results belong to. A
+/// failure with another exit status than 1 breaks the run too. Results that share the second of
+/// the last break are left out, which makes the run shorter and never longer.
+fn failing_since_sql(host: u64, version: u64) -> String {
+    let finished = format!(
+        "FROM result r WHERE r.hostid={host} AND r.app_version_id={version} \
+         AND r.server_state=5 AND r.outcome IN (1,{CLIENT_ERROR},6) \
+         AND r.received_time>UNIX_TIMESTAMP()-{WITHIN_SECS}"
+    );
+    format!(
+        "SELECT COALESCE(MIN(r.received_time),UNIX_TIMESTAMP()) {finished} \
+         AND r.received_time>(SELECT COALESCE(MAX(r.received_time),0) {finished} \
+         AND NOT (r.outcome={CLIENT_ERROR} AND r.exit_status=1))"
     )
 }
 
@@ -111,9 +133,10 @@ struct Attempt {
 }
 
 /// Whether an attempt with this exit status can be a start failure, before its log is read: BOINC
-/// could not start the program (-185), or a worker could not start the one it needs (1).
+/// could not start the program (-185), Windows did not find a library of it (0xC0000135), or a
+/// worker could not start the one it needs or got no GPU (1).
 fn may_be_start_failure(outcome: u8, exit_status: i64) -> bool {
-    outcome == CLIENT_ERROR && matches!(exit_status, -185 | 1)
+    outcome == CLIENT_ERROR && matches!(exit_status, -185 | -1_073_741_515 | 1)
 }
 
 /// Lists the limits as JSON lines, with a summary last; sets them only with `--apply`.
@@ -175,10 +198,23 @@ where
         let said: Vec<&str> = results
             .iter()
             .filter_map(|a| reasons.get(&a.id).copied().flatten())
-            .filter(|reason| matches!(*reason, "program_blocked" | "program_missing"))
+            .filter(|reason| {
+                matches!(
+                    *reason,
+                    "program_blocked" | "program_missing" | "no_usable_gpu"
+                )
+            })
             .collect();
         if said.len() < results.len() {
             continue;
+        }
+        if said.contains(&"no_usable_gpu") {
+            let out = query(failing_since_sql(host, version)).await?;
+            let since: u64 = out.trim().parse().context("unexpected time")?;
+            let newest = results.iter().map(|a| a.received).max().unwrap_or(0);
+            if newest.saturating_sub(since) < NO_GPU_SECS {
+                continue;
+            }
         }
         let action = if apply {
             let out = query(limit_sql(host, version, &results)).await?;
@@ -235,6 +271,13 @@ mod tests {
         r#"USNM_QWEN_FAILURE {"outcome":"no_gpu","program":"blocked"}"#,
     );
     const NO_GPU: Report = (3, 1, r#"USNM_QWEN_FAILURE {"outcome":"no_gpu"}"#);
+    /// As 1.22 of `usnm_qwen` reports it.
+    const NO_DEVICE: Report = (
+        3,
+        1,
+        "Vulkan plan class assigned, but llama-server lists no hardware Vulkan device",
+    );
+    const NO_LIBRARY: Report = (3, -1073741515, "");
     const GOOD: Report = (1, 0, "");
     const CRASH: Report = (3, -1073741819, "");
     const OTHER_START: Report = (
@@ -246,8 +289,15 @@ mod tests {
     const ABORTED: Report = (3, 203, "");
 
     /// Runs the rule on the pairs and returns the pairs it limits. Each result came in its own
-    /// second.
+    /// second, and the computers have only just begun to fail.
     async fn limits(pairs: &[Pair<'_>], apply: bool) -> Vec<(u64, u64)> {
+        limits_after(pairs, apply, 0).await
+    }
+
+    /// The same for computers that had failed for `failing` seconds when the newest result of a
+    /// pair with three came in.
+    async fn limits_after(pairs: &[Pair<'_>], apply: bool, failing: u64) -> Vec<(u64, u64)> {
+        const START: u64 = 1_000_000;
         let updated = RefCell::new(vec![]);
         let mut rows = String::new();
         let mut logs = BTreeMap::new();
@@ -255,7 +305,10 @@ mod tests {
             for (at, (outcome, exit_status, log)) in results.iter().enumerate().rev().take(FAILURES)
             {
                 let id = host * 1_000_000 + version * 1_000 + at as u64;
-                rows += &format!("{host}\t{version}\t{id}\t{outcome}\t{exit_status}\t{at}\n");
+                rows += &format!(
+                    "{host}\t{version}\t{id}\t{outcome}\t{exit_status}\t{}\n",
+                    START + at as u64
+                );
                 let hex: String = log.bytes().map(|b| format!("{b:02X}")).collect();
                 logs.insert(id, format!("{id}\t{exit_status}\t{hex}\n"));
             }
@@ -266,6 +319,8 @@ mod tests {
             } else if sql.contains("UPDATE") {
                 updated.borrow_mut().push(sql);
                 "1\n".to_owned()
+            } else if sql.contains("MIN(r.received_time)") {
+                format!("{}\n", START + 2 - failing)
             } else {
                 let (_, ids) = sql.split_once("IN (").unwrap();
                 ids.trim_end_matches(')')
@@ -311,6 +366,23 @@ mod tests {
         // The main program runs, but Windows blocks the one it starts.
         assert!(is_limited(&[BLOCKED, ENGINE_BLOCKED, ENGINE_BLOCKED]).await);
         assert!(is_limited(&[GOOD, GOOD, BLOCKED, BLOCKED, BLOCKED]).await);
+        assert!(is_limited(&[NO_LIBRARY, NO_LIBRARY, NO_LIBRARY]).await);
+    }
+
+    #[tokio::test]
+    async fn a_missing_gpu_counts_only_after_hours_without_a_break() {
+        for results in [
+            [NO_DEVICE, NO_DEVICE, NO_DEVICE],
+            [NO_GPU, NO_GPU, NO_GPU],
+            [ENGINE_BLOCKED, NO_GPU, NO_DEVICE],
+        ] {
+            let pairs: &[Pair<'_>] = &[((7, 2), &results)];
+            assert!(limits_after(pairs, true, NO_GPU_SECS - 1).await.is_empty());
+            assert_eq!(limits_after(pairs, true, NO_GPU_SECS).await, [(7, 2)]);
+        }
+        // The trial found the GPU again.
+        let back: &[Pair<'_>] = &[((7, 2), &[NO_DEVICE, NO_DEVICE, NO_DEVICE, GOOD])];
+        assert!(limits_after(back, true, NO_GPU_SECS).await.is_empty());
     }
 
     #[tokio::test]
@@ -330,7 +402,7 @@ mod tests {
 
     #[tokio::test]
     async fn other_errors_do_not_count() {
-        for other in [CRASH, NO_GPU, OTHER_START, ABORTED] {
+        for other in [CRASH, OTHER_START, ABORTED] {
             assert!(!is_limited(&[other, other, other]).await, "{other:?}");
             assert!(!is_limited(&[BLOCKED, BLOCKED, other]).await, "{other:?}");
         }

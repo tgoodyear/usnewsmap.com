@@ -761,10 +761,11 @@ The tests are `boinc/images/server/test_single_page_timeouts.py`. With `USNM_WOR
 
 ### A computer that cannot start an app version (#2891)
 
-Windows can refuse to start one of our programs (error `0x11c7`), or its file can be gone (error `0x2`, then `Task file ... : file missing`). Every task of that app version then fails within a second. BOINC's own quota does not stop this: `max_jobs_per_day` starts at `daily_result_quota`, 50,000, and each failure takes off 1. The [technical note](../../notes/2027-01-01-programs-that-do-not-start.md) has the figures.
+Windows can refuse to start one of our programs (error `0x11c7`), or its file can be gone (error `0x2`, then `Task file ... : file missing`), or a library that it needs is not installed (exit status `0xC0000135`). Every task of that app version then fails within a second. BOINC's own quota does not stop this: `max_jobs_per_day` starts at `daily_result_quota`, 50,000, and each failure takes off 1. The [technical note](../../notes/2027-01-01-programs-that-do-not-start.md) has the figures.
 
 `usnm-boinc start-failures` runs in the bridge's `batch-inventory` step, before the inventory is written. For each pair of computer and app version whose last report was a failure it reads the three newest finished results, and any others reported in the same second as the third. Only reports of the last 24 hours count. When all of them say that the program was blocked or missing, it sets the pair's `max_jobs_per_day` to 1.
 
+- A picture-reading task can also fail because the computer shows no usable GPU (`no_usable_gpu`). That often passes: in the two days before 2 January 2027 several computers failed this way for a few minutes to a few hours and then worked again. So it counts only when that version has done nothing but fail for 4 hours, with at least three failures. The newest three logs must name the cause. For the older failures of the run the exit status 1 is enough.
 - BOINC then sends the computer one task of that version a day, whatever its number of CPUs or GPUs. That task is the trial: when the program starts again, each success doubles the number, up to 50,000.
 - Other app versions have their own row and go out as before. A new app version starts with the whole quota, so a release that Windows accepts reaches the computer at once.
 - One or two failures change nothing. A success, an invalid result or any other error among those results changes nothing either, and neither does a start failure with another number or a report that comes in while the step runs.
