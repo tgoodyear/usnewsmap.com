@@ -1,9 +1,12 @@
 """The per-root index of held pages in qwen_submit.py: cached, invalidated and equivalent to a walk."""
+import contextlib
+import errno
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -311,6 +314,344 @@ class HeldIndexTest(unittest.TestCase):
                          ["bundle-full", "bundle-half", "mine"])
         self.assertFalse(any(p.name == qwen_submit.HELD_INDEX for p, _ in qwen_submit.jobs(self.qwen)))
         self.assertEqual(qwen_submit.qwen_roots(self.share / "missing"), [])
+
+
+def serial_walk(root):
+    """walk_held as it was when it read one file at a time."""
+    docs = set()
+    for _, job in qwen_submit.jobs(root):
+        docs.update(qwen_submit.documents(job))
+    too_large = set()
+    for marker in root.glob("*/*/too_large"):
+        evidence = marker.parent / "rejected-qwen.json"
+        if evidence.exists():
+            too_large.update(qwen_submit.documents(json.loads(evidence.read_text())))
+    return docs, too_large
+
+
+class ParallelReadTest(unittest.TestCase):
+    """The threaded reads find the same files, in the same order, and fail as the serial ones did."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "root"
+        for n in range(60):
+            write_job(self.root / f"pages/p{n:02d}/qwen.json", f"p{n}")
+        write_job(self.root / "units/bundle-00001-b/qwen.json", "b", "c")
+
+    def reject(self, directory, doc, evidence=True):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "too_large").touch()
+        if evidence:
+            (directory / "rejected-qwen.json").write_text(json.dumps({"doc_id": doc}))
+
+    def odd_tree(self):
+        write_job(self.root / "qwen.json", "shallow0")
+        write_job(self.root / "pages/qwen.json", "shallow1")
+        write_job(self.root / "pages/p01/deeper/still/qwen.json", "deep")
+        write_job(self.root / ".hidden/x/qwen.json", "hidden")
+        (self.root / "pages/empty").mkdir()
+        (self.root / "pages/a-file").touch()
+        self.reject(self.root / "pages/large", "large")
+        self.reject(self.root / "pages/p02", "large-with-job")
+        self.reject(self.root / "pages/no-evidence", "-", evidence=False)
+        self.reject(self.root / "units/u/too-deep", "too-deep")
+        self.reject(self.root / "shallow", "too-shallow")
+        outside = self.root.parent / "outside"
+        write_job(outside / "x/qwen.json", "behind-a-link")
+        self.reject(outside / "y", "large-behind-a-link")
+        (self.root / "linked").symlink_to(outside)
+        (self.root / "pages/linked").symlink_to(outside / "y")
+        (self.root / "pages/linked-job").symlink_to(outside / "x")
+        (self.root / "pages/broken").symlink_to(outside / "none")
+        (self.root / "broken").symlink_to(outside / "none")
+        (self.root / "pages/file-link").mkdir()
+        (self.root / "pages/file-link/qwen.json").symlink_to(outside / "x/qwen.json")
+
+    def same_as_serial(self):
+        paths = sorted(self.root.glob("**/qwen.json"))
+        found = qwen_submit.jobs_once(self.root)
+        self.assertEqual([p for p, _, _ in found], paths)
+        self.assertEqual(found, [(p, p.read_bytes(), json.loads(p.read_bytes())) for p in paths])
+        self.assertEqual(qwen_submit.walk_held(self.root), serial_walk(self.root))
+
+    def test_a_job_that_is_a_broken_symlink_is_not_found(self):
+        # As with glob up to Python 3.12; from 3.13 it gives such a path.
+        expected = qwen_submit.walk_held(self.root)
+        (self.root / "pages/dangling").mkdir()
+        (self.root / "pages/dangling/qwen.json").symlink_to(self.root / "none")
+        self.assertEqual(qwen_submit.walk_held(self.root), expected)
+
+    def test_nested_shallow_symlinked_and_missing_files(self):
+        self.odd_tree()
+        self.same_as_serial()
+        docs, too_large = qwen_submit.walk_held(self.root)
+        self.assertLessEqual({"shallow0", "shallow1", "deep", "hidden", "b", "c", "p59"}, docs)
+        self.assertEqual(too_large, {"large", "large-with-job", "large-behind-a-link"})
+        # A publication's audit starts at units/, one level further down.
+        units = self.root / "units"
+        self.assertEqual([p for p, _, _ in qwen_submit.jobs_once(units)], sorted(units.glob("**/qwen.json")))
+        for gone in (self.root / "none", self.root / "qwen.json"):
+            self.assertEqual(qwen_submit.walk_held(gone), (set(), set()))
+            self.assertEqual(qwen_submit.jobs_once(gone), [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_directories_without_permission_are_skipped(self):
+        self.odd_tree()
+        self.reject(self.root / "pages/unlisted", "unlisted")
+        write_job(self.root / "pages/unlisted/qwen.json", "unlisted-job")
+        for name, mode in (("pages/p05", 0), ("pages/unlisted", 0o100), ("pages/p06", 0o400), (".hidden", 0)):
+            (self.root / name).chmod(mode)
+            self.addCleanup((self.root / name).chmod, 0o700)
+        self.same_as_serial()
+        docs, too_large = qwen_submit.walk_held(self.root)
+        self.assertFalse(docs & {"p5", "p6", "hidden"})
+        self.assertIn("unlisted-job", docs)
+        self.assertIn("unlisted", too_large)
+
+    def test_the_first_bad_file_in_order_gives_its_error(self):
+        bad = self.root / "pages/p20/qwen.json"
+        later = self.root / "pages/p40/qwen.json"
+        later.write_text("later")
+
+        def raised(call):
+            try:
+                return call()
+            except Exception as error:
+                return type(error), str(error)
+
+        def text():
+            bad.write_text("{not json")
+
+        def not_utf8():
+            bad.write_bytes(b"\xff")
+
+        def no_identity():
+            bad.write_text("{}")
+
+        def directory():
+            bad.unlink()
+            bad.mkdir()
+
+        def serial():
+            return [(p, p.read_bytes(), json.loads(p.read_bytes().decode()))
+                    for p in sorted(self.root.glob("**/qwen.json"))]
+
+        for broken, kind in ((text, json.JSONDecodeError), (not_utf8, UnicodeDecodeError),
+                             (no_identity, KeyError), (directory, IsADirectoryError)):
+            with self.subTest(broken=broken.__name__):
+                broken()
+                expected = raised(lambda: serial_walk(self.root))
+                self.assertEqual(expected[0], kind)
+                self.assertEqual(raised(lambda: qwen_submit.walk_held(self.root)), expected)
+                self.assertEqual(raised(lambda: qwen_submit.jobs_once(self.root)), raised(serial))
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_an_unreadable_job_raises(self):
+        path = self.root / "pages/p20/qwen.json"
+        path.chmod(0)
+        for call in (qwen_submit.jobs_once, qwen_submit.walk_held, serial_walk):
+            with self.assertRaises(PermissionError) as raised:
+                call(self.root)
+            self.assertEqual(raised.exception.filename, str(path))
+
+    def test_bad_evidence_raises(self):
+        self.reject(self.root / "pages/large", "large")
+        (self.root / "pages/large/rejected-qwen.json").write_text("{not json")
+        with self.assertRaises(json.JSONDecodeError):
+            qwen_submit.walk_held(self.root)
+
+    def test_a_page_rejected_while_the_jobs_are_read_is_seen(self):
+        (self.root / "pages/late").mkdir()
+        real = qwen_submit.documents
+
+        def reject_meanwhile(job):
+            self.reject(self.root / "pages/late", "late")
+            return real(job)
+        with mock.patch.object(qwen_submit, "documents", reject_meanwhile):
+            self.assertEqual(qwen_submit.walk_held(self.root)[1], {"late"})
+
+    def test_a_page_rejected_in_a_new_directory_while_the_jobs_are_read_is_seen(self):
+        real = qwen_submit.documents
+
+        def reject_meanwhile(job):
+            if "doc_id" not in job or not job["doc_id"].startswith("new-"):  # not while evidence is read
+                self.reject(self.root / "pages/new", "new-page")
+                self.reject(self.root / "units/new", "new-unit")
+            return real(job)
+        with mock.patch.object(qwen_submit, "documents", reject_meanwhile):
+            self.assertEqual(qwen_submit.walk_held(self.root)[1], {"new-page", "new-unit"})
+
+    def test_a_page_rejected_beside_a_job_already_read_is_seen(self):
+        real = qwen_submit.in_threads
+        self.assertEqual(qwen_submit.walk_held(self.root)[1], set())
+
+        def reject_after_reading(call, items):
+            results = real(call, items)
+            if call.__name__ == "held":
+                self.reject(self.root / "pages/p05", "rejected-page")
+                self.reject(self.root / "units/bundle-00001-b", "rejected-unit")
+            return results
+        with mock.patch.object(qwen_submit, "in_threads", reject_after_reading):
+            self.assertEqual(qwen_submit.walk_held(self.root)[1], {"rejected-page", "rejected-unit"})
+
+    def scandir_with(self, name, error, link_error=None):
+        """os.scandir, on a file system that gives no entry types and fails to look up `name`."""
+        real = os.scandir
+
+        class Entry:
+            def __init__(self, entry):
+                self.entry, self.name, self.path = entry, entry.name, entry.path
+
+            def is_dir(self, **how):
+                if self.name == name:
+                    raise error
+                return self.entry.is_dir(**how)
+
+            def is_symlink(self):
+                if self.name == name and link_error:
+                    raise link_error
+                return self.entry.is_symlink()
+
+        @contextlib.contextmanager
+        def scandir(directory):
+            with real(directory) as listing:
+                yield [Entry(entry) for entry in listing]
+        return mock.patch.object(qwen_submit.os, "scandir", scandir)
+
+    def test_an_entry_of_unknown_type_hides_no_job(self):
+        paths = sorted(self.root.glob("**/qwen.json"))
+        self.assertEqual(len(paths), 61)
+        # A file whose type is unknown is looked into as well, and skipped.
+        (self.root / "pages/p00-file").touch()
+        for name in ("p20", "p00-file", "pages"):
+            with self.subTest(name=name), self.scandir_with(name, PermissionError(errno.EACCES, "denied")):
+                self.assertEqual(qwen_submit.find_jobs(self.root), paths)
+
+    def test_an_entry_of_unknown_type_that_is_a_link_is_not_entered(self):
+        paths = sorted(self.root.glob("**/qwen.json"))
+        (self.root / "pages/link").symlink_to(self.root / "units", target_is_directory=True)
+        with self.scandir_with("link", PermissionError(errno.EACCES, "denied")), \
+                self.assertNoLogs(level="WARNING"):
+            self.assertEqual(qwen_submit.find_jobs(self.root), paths)
+
+    def test_an_entry_that_may_be_a_link_is_skipped_with_a_warning(self):
+        paths = [p for p in sorted(self.root.glob("**/qwen.json")) if p.parent.name != "p20"]
+        denied = PermissionError(errno.EACCES, "denied")
+        with self.scandir_with("p20", denied, denied), self.assertLogs(level="WARNING") as logs:
+            self.assertEqual(qwen_submit.find_jobs(self.root), paths)
+        self.assertRegex(logs.output[0], "1 directories.*pages")
+
+    def test_a_failing_share_raises_rather_than_shorten_the_list(self):
+        for code in (errno.EIO, errno.ESTALE, errno.ETIMEDOUT):
+            with self.subTest(code=code), self.scandir_with("p20", OSError(code, "share")), \
+                    self.assertRaises(OSError) as raised:
+                qwen_submit.walk_held(self.root)
+            self.assertEqual(raised.exception.errno, code)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_directories_hidden_by_permissions_are_reported(self):
+        with self.assertNoLogs(level="WARNING"):
+            qwen_submit.find_jobs(self.root)
+        for name, mode in (("p05", 0), ("p06", 0o400)):
+            (self.root / "pages" / name).chmod(mode)
+            self.addCleanup((self.root / "pages" / name).chmod, 0o700)
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertEqual(len(qwen_submit.find_jobs(self.root)), 59)
+        self.assertRegex(logs.output[0], "2 directories.*pages/p05")
+        self.assertEqual(len(logs.output), 1)
+
+    def test_a_directory_removed_or_replaced_after_its_parent_is_listed_is_skipped(self):
+        expected = qwen_submit.walk_held(self.root)
+        gone, replaced = self.root / "pages/gone", self.root / "pages/replaced"
+        real = os.scandir
+
+        def scandir(directory):
+            if directory == gone:
+                gone.rmdir()
+            elif directory == replaced:
+                replaced.rmdir()
+                replaced.touch()
+            return real(directory)
+        for call in (lambda: qwen_submit.walk_held(self.root), lambda: len(qwen_submit.jobs_once(self.root))):
+            replaced.unlink(missing_ok=True)
+            gone.mkdir()
+            replaced.mkdir()
+            with mock.patch.object(qwen_submit.os, "scandir", scandir):
+                self.assertIn(call(), (expected, 61))
+            self.assertFalse(gone.exists())
+            self.assertTrue(replaced.is_file())
+
+    def test_an_entry_whose_directory_was_replaced_before_its_type_is_read_is_skipped(self):
+        # A share that gives no type with the name needs one more call for it.
+        entry = mock.Mock()
+        entry.name = "odd"
+        with mock.patch.object(qwen_submit.os, "scandir") as scandir:
+            scandir.return_value.__enter__.return_value = [entry]
+            for error in (NotADirectoryError, FileNotFoundError):
+                entry.is_dir.side_effect = error
+                self.assertEqual(qwen_submit.look_in(self.root), (False, [], False))
+            entry.is_dir.side_effect = OSError(errno.ESTALE, "stale")
+            with self.assertRaises(OSError):
+                qwen_submit.look_in(self.root)
+
+    def test_a_job_removed_after_it_is_found_still_raises(self):
+        path = self.root / "pages/p20/qwen.json"
+        real = qwen_submit.find_jobs
+
+        def find_then_remove(root):
+            found = real(root)
+            path.unlink(missing_ok=True)
+            return found
+        for call in (qwen_submit.walk_held, qwen_submit.jobs_once):
+            write_job(path, "p20")
+            with mock.patch.object(qwen_submit, "find_jobs", find_then_remove), \
+                    self.assertRaises(FileNotFoundError) as raised:
+                call(self.root)
+            self.assertEqual(raised.exception.filename, str(path))
+
+    def test_a_failure_behind_a_slow_read_stops_the_rest(self):
+        release, begun = threading.Event(), []
+        self.addCleanup(release.set)
+
+        def call(n):
+            begun.append(n)
+            if n == 0:
+                release.wait(1)
+                raise OSError("first")
+            raise OSError("later")
+        # The first error in order is raised, though others came sooner.
+        with self.assertRaisesRegex(OSError, "first"):
+            qwen_submit.in_threads(call, range(5000))
+        self.assertLessEqual(len(begun), qwen_submit.READ_THREADS)
+
+    def test_only_a_window_of_items_is_read_past_a_slow_one(self):
+        begun, past_the_slow_one = [], []
+
+        def call(n):
+            begun.append(n)
+            if n == 0:
+                time.sleep(0.5)
+                past_the_slow_one.extend(begun)
+            return n
+        self.assertEqual(qwen_submit.in_threads(call, range(5000)), list(range(5000)))
+        self.assertLessEqual(len(past_the_slow_one), qwen_submit.READ_AHEAD)
+
+    def test_work_runs_at_the_same_time_and_stops_at_a_failure(self):
+        together = threading.Barrier(qwen_submit.READ_THREADS, timeout=30)
+        self.assertEqual(qwen_submit.in_threads(lambda n: (together.wait(), n)[1], range(32)), list(range(32)))
+        begun = []
+
+        def fail(n):
+            begun.append(n)
+            if n == 0:
+                raise OSError("first")
+            time.sleep(0.01)
+        with self.assertRaisesRegex(OSError, "first"):
+            qwen_submit.in_threads(fail, range(5000))
+        self.assertLess(len(begun), 2500)
+        self.assertEqual(qwen_submit.in_threads(fail, []), [])
 
 
 if __name__ == "__main__":

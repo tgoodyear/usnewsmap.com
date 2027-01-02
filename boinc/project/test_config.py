@@ -222,6 +222,49 @@ class DaemonConfig(unittest.TestCase):
                                  "usnm_ocr_check", "usnm_quality_check", "usnm_quality_compare", "usnm_qwen_check",
                                  "usnm_qwen_compare"])
 
+    def test_qwen_compare_wrapper_names_the_project_under_every_rule(self):
+        # A benchmark pair settles only against its staged job, which the validator finds in the project.
+        source = (Path(__file__).parents[1] / "images/bridge/usnm_qwen_compare").read_text()
+        files = [f"f{i}" for i in range(6)]
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve()
+            for name in ("bin", "qwen", "tmp_host"):
+                (project / name).mkdir()
+            wrapper, binary = project / "bin/usnm_qwen_compare", project / "bin/usnm-boinc"
+            wrapper.write_text(source)
+            wrapper.chmod(0o755)
+
+            def run(known, **rules):
+                binary.write_text('#!/bin/sh\ncase "$*" in *--help) echo "%s" ;; *) printf "%%s\\n" "$@" ;; esac\n'
+                                  % known)
+                binary.chmod(0o755)
+                for name in ("validator-rule", "bundle-verdict", "page-mode-rule"):
+                    path = project / "qwen" / name
+                    path.unlink(missing_ok=True)
+                    if name.replace("-", "_") in rules:
+                        path.write_text(rules[name.replace("-", "_")] + "\n")
+                done = subprocess.run([str(wrapper), *files], cwd=project / "tmp_host", check=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                return done.stdout.splitlines()
+
+            logs = ["--log", f"{project}/qwen/pairs.jsonl", "--pages", f"{project}/qwen/pages"]
+            base = ["qwen", "compare", "--files", *files[:3], "--files2", *files[3:], *logs]
+            known = "--bundle-verdict --page-rule --project"
+            named = [*base, "--project", str(project)]
+            page_v1 = ["--bundle-verdict", "page-v1"]
+            crop = ["--rule", "crop-consensus-v2", "--crop-states", f"{project}/qwen/crop-states"]
+            self.assertEqual(run(known), named)
+            self.assertEqual(run(known, bundle_verdict="page-v1"), [*named, *page_v1])
+            self.assertEqual(run(known, validator_rule="strict-v2", bundle_verdict="page-v1"),
+                             [*named, *page_v1, "--rule", "strict-v2"])
+            self.assertEqual(
+                run(known, validator_rule="crop-consensus-v2", bundle_verdict="page-v1",
+                    page_mode_rule="page-blocks-v1"),
+                [*named, "--page-rule", "page-blocks-v1", *page_v1, *crop])
+            # A binary from before these options is called without them.
+            self.assertEqual(run("", validator_rule="crop-consensus-v2", bundle_verdict="page-v1",
+                                 page_mode_rule="page-blocks-v1"), [*base, *crop])
+
     def test_db_purge_runs_continuously_with_thirty_day_retention_and_bounded_exports(self):
         root = ET.parse(Path(__file__).with_name("config.xml.template"))
         commands = [
@@ -327,6 +370,27 @@ class DaemonConfig(unittest.TestCase):
             self.assertIn(name, cohort)
         # mt takes batch-2 units only, so the scheduler cannot send it a batch-108 or batch-8 unit it would refuse.
         self.assertEqual((plans["mt"].findtext("min_batch"), plans["mt"].findtext("max_batch")), ("2", "2"))
+
+    def test_the_cuda_class_leaves_out_systems_its_program_cannot_start_on(self):
+        # The Linux CUDA program needs glibc 2.38; BOINC matches os_regex against the client's os_version.
+        root = Path(__file__).parent
+        plans = {p.findtext("name"): p for p in ET.parse(root / "plan_class_spec.xml").findall("plan_class")}
+        rule = plans["nvidia_cuda_8b"].findtext("os_regex")
+        for version, admitted in (
+                ("Linux Mint 21.3 [6.8.0-163-generic|libc 2.35]", False),
+                ("Linux Mint 21.3 [6.8.0-163-generic|libc  2.35]", False),
+                ("Debian GNU/Linux 12 (bookworm) [6.1.0-38-amd64|libc 2.36]", False),
+                ("Fedora Linux 38 [6.14.0|libc 2.37]", False),
+                ("Fedora Linux 39 [6.14.0|libc 2.38]", True),
+                ("Ubuntu 24.04.2 LTS [6.8.0-50-generic|libc  2.39]", True),
+                ("Ubuntu 26.04.1 LTS [7.0.0-14-generic|libc 2.43]", True),
+                ("Professional x64 Edition, (10.00.19045.00)", True),
+                ("Core x64 Edition, (10.00.26300.00)", True),
+                ("Core x64 Edition, (06.03.9600.00)", False)):
+            with self.subTest(version=version):
+                self.assertEqual(re.search(rule, version) is not None, admitted)
+        # Vulkan stays open to the systems left out here.
+        self.assertIsNone(plans["nvidia_vulkan_8b"].find("os_regex"))
 
     def test_the_xiaomi_cpu_class_is_closed_and_alone_in_batch_110(self):
         # #1776: a CPU reading and a GPU reading of one unit are never paired, so the CPU has its own batch.

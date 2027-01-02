@@ -131,6 +131,9 @@
 #                               onprem-step.sh runs that step before it takes the step lock)
 #                               [QWEN_BEFORE_OPENING=1] (send although every plan class for the
 #                               target is closed; only for a set whose range is opened next)
+#                               [QWEN_LARGE_UNITS=1] (--large-units: also submit units that app
+#                               versions up to 1.23 refuse; without it, or with a container
+#                               target, such a unit stops the step)
 #   BRIDGE_STEP=qwen-summary    writes <campaign>/summary.md from <project>/qwen
 #   BRIDGE_STEP=qwen-benchmark-stage QWEN_CROPS=<campaign>/test/crops.jsonl
 #                               QWEN_ENGINE=<campaign>/engine.json [QWEN_MAX=20]
@@ -140,6 +143,8 @@
 #                               [QWEN_PROMPT_VERSION=<n>] (--prompt-version; default 1)
 #                               [QWEN_MODEL=<engine's one model>] (--model; pins every job to it)
 #                               [QWEN_BUNDLE_SIZE=<1-32>] (--bundle-size; default 1, a unit per crop)
+#                               [QWEN_CROPS_PER_PAGE=<1-64>] (--crops-per-page; default 1; more
+#                               needs QWEN_BUNDLE_SIZE over 1)
 #                               [QWEN_UNSCORED=1] (--unscored: crops carry no reference text and
 #                               collect writes readings and coverage, no CER/WER; #2309's canary)
 #                               Each unset keeps usnm-boinc's default; a campaign keeps the values
@@ -813,6 +818,11 @@ case "$step" in
         fail "QWEN_BUNDLE_SIZE must be 1 to 32"
       reader_args+=(--bundle-size "$QWEN_BUNDLE_SIZE")
     fi
+    if [ -n "${QWEN_CROPS_PER_PAGE:-}" ]; then
+      [[ "$QWEN_CROPS_PER_PAGE" =~ ^[1-9][0-9]?$ ]] && [ "$QWEN_CROPS_PER_PAGE" -le 64 ] ||
+        fail "QWEN_CROPS_PER_PAGE must be 1 to 64"
+      reader_args+=(--crops-per-page "$QWEN_CROPS_PER_PAGE")
+    fi
     case "${QWEN_UNSCORED:-0}" in
       0) ;;
       1) reader_args+=(--unscored) ;;
@@ -1385,23 +1395,26 @@ case "$step" in
     rm -f "$stamp" "$PROJ/html/cache/f2/server_status.php_job_status" 2>/dev/null || true
     exit "$rc" ;;
   qwen-submit)
-    models_args=()
+    submit_args=()
     case "${QWEN_MODELS_PRECHECKED:-0}" in
       0) ;;
-      1) models_args=(--models-prechecked) ;;
+      1) submit_args+=(--models-prechecked) ;;
       *) fail "QWEN_MODELS_PRECHECKED must be 0 or 1" ;;
     esac
-    opening_args=()
     case "${QWEN_BEFORE_OPENING:-0}" in
       0) ;;
-      1) opening_args=(--before-opening) ;;
+      1) submit_args+=(--before-opening) ;;
       *) fail "QWEN_BEFORE_OPENING must be 0 or 1" ;;
+    esac
+    case "${QWEN_LARGE_UNITS:-0}" in
+      0) ;;
+      1) submit_args+=(--large-units) ;;
+      *) fail "QWEN_LARGE_UNITS must be 0 or 1" ;;
     esac
     stamp="$(mktemp)"
     rc=0
     usnm-boinc qwen submit --root "$QWEN" --project "$PROJ" --target "${QWEN_TARGET:-container}" \
-      --max-units "${QWEN_MAX:-20}" ${models_args[@]+"${models_args[@]}"} \
-      ${opening_args[@]+"${opening_args[@]}"} || rc=$?
+      --max-units "${QWEN_MAX:-20}" ${submit_args[@]+"${submit_args[@]}"} || rc=$?
     # Not the download tree: a unit's files, the models and new directories there are readable by
     # everybody before their names are visible, as for submit below. Walking it held the step
     # lock for longer the more was queued.

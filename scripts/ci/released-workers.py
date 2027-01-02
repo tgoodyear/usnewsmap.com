@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKERS = ROOT / "boinc/project/served-ocr-workers.json"
@@ -22,6 +23,20 @@ WORKERS = ROOT / "boinc/project/served-ocr-workers.json"
 
 def call(runtime, *args):
     return subprocess.run([runtime, *map(str, args)], capture_output=True, text=True)
+
+
+def pull(runtime, image, wait):
+    """Why the image could not be pulled, or None. The registry sometimes drops a connection, so a
+    failed pull is tried again after `wait` seconds, then after two and four times as long."""
+    for pause in (wait, 2 * wait, 4 * wait, None):
+        done = call(runtime, "pull", "--quiet", image)
+        if done.returncode == 0:
+            return None
+        why = " ".join(done.stderr.split())
+        if pause is not None:
+            print(f"cannot pull {image}, trying again in {pause:g} s: {why}", flush=True)
+            time.sleep(pause)
+    return why
 
 
 def finished(checker, work):
@@ -64,6 +79,8 @@ def main():
     p.add_argument("--jobs", type=Path, required=True, help="the job set the pilot test wrote")
     p.add_argument("--checker", type=Path, required=True,
                    help="usnm-ocr-contract's check_job_outputs example, built from this commit")
+    p.add_argument("--pull-wait", type=float, default=10,
+                   help="seconds before a failed image pull is tried again")
     a = p.parse_args()
     workers = json.loads(a.workers.read_text())["workers"]
     if not workers:
@@ -73,9 +90,9 @@ def main():
         version, image = worker["app_version_num"], worker["image"]
         if not worker["kinds"]:
             errors.append(f"::error::worker {version} is sent no kind of job")
-        pulled = call(a.runtime, "pull", "--quiet", image)
-        if pulled.returncode:
-            errors.append(f"::error::worker {version}: cannot pull {image}: {pulled.stderr.strip()}")
+        why = pull(a.runtime, image, a.pull_wait)
+        if why is not None:
+            errors.append(f"::error::worker {version}: cannot pull {image}: {why}")
             continue
         for kind, refusal in [*dict.fromkeys(worker["kinds"]).items(), *worker["refuses"].items()]:
             job = a.jobs / str(version) / kind

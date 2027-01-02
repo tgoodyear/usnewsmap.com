@@ -331,6 +331,19 @@ class QwenSubmit(unittest.TestCase):
         self.assertEqual((code, out), (64, []))
         self.assertIn("QWEN_BEFORE_OPENING must be 0 or 1", err)
 
+    def test_units_too_large_for_released_versions_are_submitted_only_when_asked(self):
+        submit = "qwen submit --root /q --project /p --target native-xiaomi --max-units 20"
+        for env, extra in (({}, ""), ({"QWEN_LARGE_UNITS": "0"}, ""),
+                           ({"QWEN_LARGE_UNITS": "1"}, " --large-units"),
+                           ({"QWEN_LARGE_UNITS": "1", "QWEN_MODELS_PRECHECKED": "1"},
+                            " --models-prechecked --large-units")):
+            with self.subTest(env=env):
+                code, out, _ = self.run_step("qwen-submit", QWEN_TARGET="native-xiaomi", **env)
+                self.assertEqual((code, out[0]), (0, submit + extra))
+        code, out, err = self.run_step("qwen-submit", QWEN_LARGE_UNITS="yes")
+        self.assertEqual((code, out), (64, []))
+        self.assertIn("QWEN_LARGE_UNITS must be 0 or 1", err)
+
     def test_a_failed_submission_still_shares_the_templates_and_fails(self):
         code, out, _ = self.run_step("qwen-submit", status=3)
         self.assertEqual((code, out[-1]), (3, "walked /p/templates"))

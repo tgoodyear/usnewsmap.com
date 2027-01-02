@@ -414,7 +414,10 @@ fn searched_sets() -> Vec<(&'static str, IndexSet)> {
 fn filter_cases() -> Vec<(&'static str, Filters)> {
     let all = filters("1895-01-01", "1897-12-31");
     let mut states = all.clone();
-    states.states = vec!["GA".into(), "SC".into()];
+    // `IN` and `OR` are also words of Quickwit's query language. The fixtures
+    // have no pages from Indiana or Oregon, so only Georgia's and South
+    // Carolina's match.
+    states.states = ["IN", "GA", "OR", "SC"].map(String::from).to_vec();
     let mut lccn = all.clone();
     lccn.lccns = vec!["sn99000002".into()];
     let mut front = all.clone();

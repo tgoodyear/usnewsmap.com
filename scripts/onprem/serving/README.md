@@ -187,7 +187,7 @@ To apply a changed `api.env` without downtime, run `usnm-serving-update --regist
 
 The on-prem service logs do not record a client address or a query string (09 §9.4.2):
 
-- cloudflared runs at `--loglevel info`, since debug logs every URI, and `run-cloudflared.sh` cuts the query string from the URL in its error lines;
+- cloudflared runs at `--loglevel info`, since debug logs every URI, and `run-cloudflared.sh` cuts everything from a `?` to the next space in its error lines (a [drill](../../../docs/notes/2027-01-02-search-words-in-tunnel-logs.md) on 2 January 2027 found that stopping at a quote let words through);
 - Caddy has no access log, and its error log drops each line's request field (the URI and the headers, `CF-Connecting-IP` among them);
 - Quickwit keeps the `RUST_LOG` filter from `containerapp.bicep`;
 - the API logs no query strings.

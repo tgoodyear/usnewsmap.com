@@ -113,6 +113,9 @@ pub fn reason(outcome: &str, exit_status: Option<i64>, log: &str) -> Option<&'st
     match exit_status {
         Some(-186) => return Some("download"),
         Some(-185) => return Some(start_failure(&plain(log))),
+        // Windows could not start the program because a library it needs is not there
+        // (`STATUS_DLL_NOT_FOUND`).
+        Some(-1_073_741_515) => return Some("program_missing"),
         // BOINC's codes for any limit, the disk limit and the memory limit.
         Some(-177 | 196 | 198) => return Some("resource_limit"),
         Some(-226) => return Some("too_many_exits"),
@@ -143,7 +146,11 @@ pub fn reason(outcome: &str, exit_status: Option<i64>, log: &str) -> Option<&'st
         ("gpu_lost", &["errordevicelost", "vk::queue::submit"]),
         (
             "no_usable_gpu",
-            &["amd identity refusal", "device probe timed out"],
+            &[
+                "amd identity refusal",
+                "device probe timed out",
+                "lists no hardware vulkan device",
+            ],
         ),
         (
             "model_start",

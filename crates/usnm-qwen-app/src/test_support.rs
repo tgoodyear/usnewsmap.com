@@ -127,6 +127,73 @@ pub(crate) fn write_unit(
     job
 }
 
+/// A pre-cut unit of 32 pages with `per_page` crops each, as `qwen benchmark-stage
+/// --crops-per-page` makes one. Every crop is 40 by 24 pixels, but crop `wide` is 41 wide.
+#[cfg(unix)]
+pub(crate) fn write_precut_unit(dir: &Path, per_page: usize, wide: usize) -> Job {
+    use usnm_ocr_contract::{
+        boinc::sha256,
+        quality::BundleSlice,
+        qwen::{BundlePage, Precut, Snippet},
+    };
+    let mut job = write_qwen_unit(dir);
+    let (usual, odd) = (synthetic_jpeg(40, 24), synthetic_jpeg(41, 24));
+    let (mut blob, mut snippets) = (Vec::new(), Vec::new());
+    job.crops.clear();
+    for p in 0..32 {
+        let doc_id = format!("sample-synthetic-public_public-{p:03}");
+        let start = blob.len();
+        let mut crops = Vec::new();
+        for c in 0..per_page {
+            let (file, w) = if p * per_page + c == wide {
+                (&odd, 41)
+            } else {
+                (&usual, 40)
+            };
+            snippets.push(Snippet {
+                bytes: file.len() as u64,
+                offset: blob.len() as u64,
+                sha256: sha256(file),
+            });
+            blob.extend_from_slice(file);
+            crops.push(Crop {
+                rect: [0, 0, w, 24],
+                id: format!("c{c:02}"),
+                loc_text: "some text".into(),
+                stratum: "benchmark".into(),
+            });
+        }
+        job.crops.extend(crops.iter().map(|c| Crop {
+            id: format!("{doc_id}:{}", c.id),
+            ..c.clone()
+        }));
+        job.pages.push(BundlePage {
+            crops,
+            doc_id,
+            group: job.group.clone(),
+            input: BundleSlice {
+                bytes: (blob.len() - start) as u64,
+                offset: start as u64,
+                sha256: sha256(&blob[start..]),
+                source: "local:page".into(),
+            },
+            language: job.language.clone(),
+        });
+    }
+    job.doc_id = job.pages[0].doc_id.clone();
+    job.input = Input::of(&blob, "local:bundle");
+    let job = job
+        .with_precut(Precut {
+            input: Input::of(&blob, "local:precut"),
+            snippets,
+        })
+        .unwrap();
+    job.validate().unwrap();
+    std::fs::write(dir.join(PAGE_FILE), &blob).unwrap();
+    std::fs::write(dir.join(JOB_FILE), serde_json::to_vec_pretty(&job).unwrap()).unwrap();
+    job
+}
+
 /// A page-mode unit pinned to Xiaomi-OCR-0: `regions` regions of one page, each its own crop,
 /// with `slots` forced when given. Longer regions have longer LoC text.
 #[cfg(unix)]

@@ -125,9 +125,9 @@ fn vulkan_device(list: &str, vendor: &str, wanted: u32) -> Option<VulkanDevice> 
 }
 
 /// Bounds GPU enumeration. Cold Vulkan driver loading on a busy volunteer host can take more
-/// than a minute (65 s measured for a correct NVIDIA listing, #1252), so this matches the
-/// model-load deadline instead of misreporting a slow but healthy GPU as `no_gpu`.
-pub(crate) const DEVICE_PROBE_DEADLINE: Duration = crate::server::LOAD_DEADLINE;
+/// than a minute (65 s measured for a correct NVIDIA listing, #1252), so this leaves
+/// room for that instead of misreporting a slow but healthy GPU as `no_gpu`.
+pub(crate) const DEVICE_PROBE_DEADLINE: Duration = Duration::from_secs(300);
 
 #[cfg(test)]
 thread_local! {

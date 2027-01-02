@@ -4605,13 +4605,15 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         r = subprocess.run(
             [bridge_copy], cwd=ROOT,
             env={**base, "BRIDGE_STEP": "qwen-benchmark-stage", "QWEN_PROMPT_VERSION": "3",
-                 "QWEN_MODEL": "qwen3-vl-8b-q4km", "QWEN_BUNDLE_SIZE": "16", "QWEN_UNSCORED": "1"},
+                 "QWEN_MODEL": "qwen3-vl-8b-q4km", "QWEN_BUNDLE_SIZE": "16",
+                 "QWEN_CROPS_PER_PAGE": "64", "QWEN_UNSCORED": "1"},
             capture_output=True, text=True,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         (call,) = self.calls()[before:]
         self.assertTrue(
-            call.endswith("--max-crops 20 --prompt-version 3 --model qwen3-vl-8b-q4km --bundle-size 16 --unscored"),
+            call.endswith("--max-crops 20 --prompt-version 3 --model qwen3-vl-8b-q4km --bundle-size 16"
+                          " --crops-per-page 64 --unscored"),
             call,
         )
         r = subprocess.run(
@@ -4628,6 +4630,8 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
             ("QWEN_MODEL", "Qwen3", "QWEN_MODEL must be 1-32 of [a-z0-9-]"),
             ("QWEN_BUNDLE_SIZE", "33", "QWEN_BUNDLE_SIZE must be 1 to 32"),
             ("QWEN_BUNDLE_SIZE", "08", "QWEN_BUNDLE_SIZE must be 1 to 32"),
+            ("QWEN_CROPS_PER_PAGE", "65", "QWEN_CROPS_PER_PAGE must be 1 to 64"),
+            ("QWEN_CROPS_PER_PAGE", "0", "QWEN_CROPS_PER_PAGE must be 1 to 64"),
             ("QWEN_UNSCORED", "yes", "QWEN_UNSCORED must be 0 or 1"),
         ]:
             before = len(self.calls())
