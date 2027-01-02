@@ -28,7 +28,8 @@ const NO_GPU_SECS: u64 = 4 * 3600;
 const DEADLINE: Duration = Duration::from_secs(90);
 /// Results in one query for their logs, each at most 128 KiB of hex.
 const LOGS_PER_QUERY: usize = 24;
-/// BOINC's `RESULT_OUTCOME_CLIENT_ERROR`.
+/// BOINC's `RESULT_OUTCOME_CLIENT_ERROR`. The statements in `start_failures/` have it as 3, beside
+/// a success (1) and a failed validation (6).
 const CLIENT_ERROR: u8 = 3;
 
 #[derive(Debug, clap::Args)]
@@ -50,15 +51,9 @@ pub struct StartFailuresArgs {
 /// next failure sets it back to 0.
 fn newest_sql() -> String {
     format!(
-        "SELECT h.host_id, h.app_version_id, n.id, n.outcome, n.exit_status, n.received_time \
-         FROM host_app_version h JOIN LATERAL (\
-         SELECT r.id, r.outcome, r.exit_status, r.received_time, \
-         RANK() OVER (ORDER BY r.received_time DESC) AS place FROM result r \
-         WHERE r.hostid=h.host_id AND r.app_version_id=h.app_version_id \
-         AND r.server_state=5 AND r.outcome IN (1,{CLIENT_ERROR},6) \
-         AND r.received_time>UNIX_TIMESTAMP()-{WITHIN_SECS}) n ON n.place<={FAILURES} \
-         WHERE h.app_version_id>0 AND h.consecutive_valid=0 AND h.max_jobs_per_day>1 \
-         ORDER BY h.host_id, h.app_version_id, n.received_time DESC, n.id DESC"
+        include_str!("start_failures/newest.sql"),
+        within = WITHIN_SECS,
+        failures = FAILURES
     )
 }
 
@@ -75,40 +70,39 @@ fn logs_sql(results: &[u64]) -> String {
 /// failure with another exit status than 1 breaks the run too. Results that share the second of
 /// the last break are left out, which makes the run shorter and never longer.
 fn failing_since_sql(host: u64, version: u64) -> String {
-    let finished = format!(
-        "FROM result r WHERE r.hostid={host} AND r.app_version_id={version} \
-         AND r.server_state=5 AND r.outcome IN (1,{CLIENT_ERROR},6) \
-         AND r.received_time>UNIX_TIMESTAMP()-{WITHIN_SECS}"
-    );
     format!(
-        "SELECT COALESCE(MIN(r.received_time),UNIX_TIMESTAMP()) {finished} \
-         AND r.received_time>(SELECT COALESCE(MAX(r.received_time),0) {finished} \
-         AND NOT (r.outcome={CLIENT_ERROR} AND r.exit_status=1))"
+        include_str!("start_failures/failing_since.sql"),
+        host = host,
+        version = version,
+        within = WITHIN_SECS
     )
 }
 
 /// Sets the limit unless the computer has another report from the oldest second of `seen` on. BOINC
 /// stamps a report before it saves it, so one that wasn't there when `seen` was read can carry a
 /// time between theirs. The isolation level keeps the check from locking the results that the
-/// scheduler writes.
+/// scheduler writes. With `no_gpu` it also works out the time of the first failure again: such a
+/// report can carry a time before all of `seen` and break the run there.
 ///
 /// A scheduler request that read the quota before this statement and ends after it writes its own
 /// copy back. Nothing here remembers a limit, so the next run finds the pair again with the quota
 /// above 1 and sets it again.
-fn limit_sql(host: u64, version: u64, seen: &[Attempt]) -> String {
-    let oldest = seen.iter().map(|a| a.received).min().unwrap_or(0);
+fn limit_sql(host: u64, version: u64, seen: &[Attempt], no_gpu: bool) -> String {
     let ids: Vec<String> = seen.iter().map(|a| a.id.to_string()).collect();
     format!(
-        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED; \
-         UPDATE host_app_version SET max_jobs_per_day=1 WHERE host_id={host} \
-         AND app_version_id={version} AND consecutive_valid=0 AND max_jobs_per_day>1 \
-         AND NOT EXISTS (SELECT 1 FROM result r WHERE r.hostid={host} \
-         AND r.app_version_id={version} AND r.server_state=5 \
-         AND r.outcome IN (1,{CLIENT_ERROR},6) AND r.received_time>={oldest} \
-         AND r.id NOT IN ({})); \
-         SELECT ROW_COUNT()",
-        ids.join(",")
+        include_str!("start_failures/limit.sql"),
+        host = host,
+        version = version,
+        oldest = seen.iter().map(|a| a.received).min().unwrap_or(0),
+        newest = newest_of(seen),
+        seen = ids.join(","),
+        no_gpu = if no_gpu { NO_GPU_SECS } else { 0 },
+        failing_since = failing_since_sql(host, version)
     )
+}
+
+fn newest_of(seen: &[Attempt]) -> u64 {
+    seen.iter().map(|a| a.received).max().unwrap_or(0)
 }
 
 /// The statement with its time limits on the server, or an error once `elapsed` is past the
@@ -208,16 +202,16 @@ where
         if said.len() < results.len() {
             continue;
         }
-        if said.contains(&"no_usable_gpu") {
+        let no_gpu = said.contains(&"no_usable_gpu");
+        if no_gpu {
             let out = query(failing_since_sql(host, version)).await?;
             let since: u64 = out.trim().parse().context("unexpected time")?;
-            let newest = results.iter().map(|a| a.received).max().unwrap_or(0);
-            if newest.saturating_sub(since) < NO_GPU_SECS {
+            if newest_of(&results).saturating_sub(since) < NO_GPU_SECS {
                 continue;
             }
         }
         let action = if apply {
-            let out = query(limit_sql(host, version, &results)).await?;
+            let out = query(limit_sql(host, version, &results, no_gpu)).await?;
             let rows: u8 = out.trim().parse().context("unexpected row count")?;
             ensure!(rows <= 1, "more than one row for a host and version");
             if rows == 1 {
@@ -348,7 +342,7 @@ mod tests {
         let updated = updated.into_inner();
         assert_eq!(updated.len(), if apply { found.len() } else { 0 });
         for (sql, (host, version)) in updated.iter().zip(&found) {
-            let row = format!("WHERE host_id={host} AND app_version_id={version} AND");
+            let row = format!("WHERE host_id={host} AND app_version_id={version}\n");
             assert!(sql.contains(&row), "{sql}");
         }
         found
@@ -475,10 +469,10 @@ mod tests {
         let hex: String = BLOCKED.2.bytes().map(|b| format!("{b:02X}")).collect();
         let query = async |sql: String| {
             Ok(if sql == newest_sql() {
-                assert!(sql.contains("AND h.max_jobs_per_day>1 "));
+                assert!(sql.contains("AND h.max_jobs_per_day>1\n"));
                 let rows = (1..=3).map(|id| format!("7\t2\t{id}\t3\t-185\t5{id}\n"));
                 rows.filter(|_| quota.get() > 1).collect()
-            } else if sql.contains("UPDATE host_app_version SET max_jobs_per_day=1 ") {
+            } else if sql.contains("UPDATE host_app_version SET max_jobs_per_day=1\n") {
                 quota.set(1);
                 "1\n".to_owned()
             } else {
@@ -501,7 +495,7 @@ mod tests {
     /// The archive removes a published success after a day and keeps the failures around it.
     #[test]
     fn failures_older_than_a_day_do_not_count() {
-        assert!(newest_sql().contains("AND r.received_time>UNIX_TIMESTAMP()-86400) n ON"));
+        assert!(newest_sql().contains("AND r.received_time>UNIX_TIMESTAMP()-86400\n) n ON"));
     }
 
     #[test]
