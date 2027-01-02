@@ -2431,6 +2431,115 @@ class BoincDb {
                 self.assertEqual(C.general_admission(root, open_plans),
                                  {"status": "unknown", "reason": "journal_unreadable", "plan_classes": []})
 
+    def unsendable(self, units, plans=None, versions=None, minimum=0):
+        """unsendable_work over (id, batch, pin, age in hours, extra fields) workunits of usnm_qwen."""
+        data = {"minimum_versions": {"usnm_ocr": 0, "usnm_qwen": minimum},
+                "plans": plans or {"apple_gpu_x08": {"min_batch": "108", "max_batch": "108", "min_wu_id": "2",
+                                                     "max_wu_id": "1"}},
+                "versions": [{"app": "usnm_qwen", "platform": "mac", "plan_class": plan, "version_num": number}
+                             for plan, number in versions or [("apple_gpu_x08", 120)]],
+                "units": [{"app": "usnm_qwen", "id": uid, "batch": batch, "app_version_num": pin, "unsent": 1,
+                           "assignments": 0} | dict(*extra) for uid, batch, pin, _, *extra in units]}
+        record = C.unsendable_work(data, {unit[0]: NOW - int(unit[3] * 3600) for unit in units}, NOW)
+        C.validate_unsendable(record, NOW)
+        return record
+
+    def test_work_submitted_while_every_class_was_closed_is_unsendable_after_the_grace_time(self):
+        record = self.unsendable([(50, 108, 0, 700), (51, 108, 0, 800, {"unsent": 2}), (52, 108, 0, 5.9)])
+        self.assertEqual(record, {
+            "status": "ok", "reason": None, "workunits": 2, "results": 3, "oldest_created_at": NOW - 800 * 3600,
+            "groups": [{"app": "usnm_qwen", "batch": 108, "workunits": 2, "results": 3,
+                        "oldest_created_at": NOW - 800 * 3600}],
+            "sendable": {"usnm_ocr": 0, "usnm_qwen": 0}})
+        # Just at the limit is not yet over it.
+        self.assertEqual(self.unsendable([(50, 108, 0, C.UNSENDABLE_GRACE_S / 3600)])["workunits"], 0)
+
+    def test_work_left_below_a_moved_window_is_unsendable(self):
+        plans = {"apple_gpu_x08": {"min_batch": "108", "max_batch": "108", "min_wu_id": "60", "max_wu_id": "90"},
+                 "amd_vulkan_x08": {"min_batch": "108", "max_batch": "108", "min_wu_id": "2", "max_wu_id": "1"}}
+        versions = [("apple_gpu_x08", 120), ("amd_vulkan_x08", 120)]
+        units = [(59, 108, 0, 200), (60, 108, 0, 200), (90, 108, 0, 200), (91, 108, 0, 200), (70, 110, 0, 200)]
+        record = self.unsendable(units, plans, versions)
+        self.assertEqual((record["workunits"], record["sendable"]["usnm_qwen"]), (3, 2))
+        self.assertEqual([(g["batch"], g["workunits"]) for g in record["groups"]], [(108, 2), (110, 1)])
+        # Another open class that takes them is enough, and so is a version without a plan class.
+        plans["amd_vulkan_x08"] = {"max_wu_id": "0"}
+        self.assertEqual(self.unsendable(units, plans, versions)["workunits"], 0)
+        plans["amd_vulkan_x08"] = {"max_wu_id": "1"}
+        self.assertEqual(self.unsendable(units, plans, versions + [("", 120)])["workunits"], 0)
+
+    def test_unsendable_work_follows_pins_and_the_apps_min_version(self):
+        plans = {"open": {}}
+        units = [(10, 108, 0, 200), (11, 108, 119, 200), (12, 108, 120, 200), (13, 108, 121, 200)]
+        versions = [("open", 119), ("open", 120)]
+        # Without min_version only the highest version is loaded; with it, every one from there up.
+        for minimum, stuck in ((0, 2), (119, 1), (120, 2), (121, 4)):
+            with self.subTest(minimum=minimum):
+                self.assertEqual(self.unsendable(units, plans, versions, minimum)["workunits"], stuck)
+
+    def test_unsendable_work_leaves_out_targeted_units_and_survives_an_odd_policy(self):
+        units = [(50, 108, 0, 700, {"assignments": 1}), (51, 108, 0, 700)]
+        record = self.unsendable(units)
+        self.assertEqual((record["workunits"], record["sendable"]["usnm_qwen"]), (1, 1))
+        odd = self.unsendable(units, {"apple_gpu_x08": {"min_wu_id": "many"}})
+        self.assertEqual((odd["status"], odd["reason"], odd["sendable"]), ("unknown", "policy_unsupported", None))
+        many = self.unsendable([(50 + n, 200 + n, 0, 700) for n in range(C.MAX_UNSENDABLE_GROUPS + 5)])
+        self.assertEqual((many["workunits"], len(many["groups"])),
+                         (C.MAX_UNSENDABLE_GROUPS + 5, C.MAX_UNSENDABLE_GROUPS))
+
+    def test_the_server_source_reports_unsendable_work_without_the_creation_times(self):
+        with server_fixture() as root:
+            php = root / "html/inc/boinc_db.inc"
+            text = php.read_text()
+            row = ("['app'=>'usnm_qwen','id'=>'%d','batch'=>'108','create_time'=>'%d','app_version_num'=>'0',"
+                   "'hr_class'=>'0','rsc_memory_bound'=>'1','rsc_disk_bound'=>'1','unsent'=>'1',"
+                   "'assignments'=>'0','hosts'=>null]")
+            units = ",".join(row % (uid, NOW - 30 * 86400) for uid in (5, 50))
+            versions = ("['app'=>'usnm_qwen','id'=>'1','version_num'=>'117','plan_class'=>'intel',"
+                        "'platform'=>'linux']")
+            php.write_text(text.replace("return new Result([]);", (
+                f"if (str_contains($sql,'w.create_time,w.app_version_num')) return new Result([{units}]);\n"
+                f"if (str_contains($sql,'FROM app_version')) return new Result([{versions}]);\n"
+                "return new Result([]);")))
+            with patch.object(C.time, "time", return_value=NOW):
+                result = C.server(root, root / "window.env")
+            # The fixture's one class takes workunits 2 to 10.
+            self.assertEqual((result["unsendable_work"]["workunits"], result["unsendable_work"]["sendable"]),
+                             (1, {"usnm_ocr": 0, "usnm_qwen": 1}))
+            self.assertNotIn("create_time", result["units"][0])
+
+    def test_unsendable_work_is_opt_in_and_absent_from_an_older_source(self):
+        docs = self.documents()
+        config = {"server": "/server", "controller": "/controller"}
+        watched = config | {"unsendable_work": True, "main_timer_stopped": True}
+        good = self.unsendable([(50, 108, 0, 700)]) | {"sendable": {"usnm_ocr": 7, "usnm_qwen": 0}}
+        with patch.object(C, "read_source", side_effect=lambda path: deepcopy(docs[path])), \
+                patch.object(C.time, "time", return_value=NOW):
+            self.assertNotIn("unsendable_work", C.collect(config))
+            facts = C.collect(watched)
+            self.assertEqual((facts["unsendable_work"]["status"], facts["unsendable_work"]["reason"]),
+                             ("unknown", "not_reported"))
+            self.assertNotIn("sendable", facts["main_timer_stopped"])
+            self.assertNotIn("server", facts["errors"])
+            docs["/server"]["unsendable_work"] = good
+            facts = C.collect(watched)
+            self.assertEqual(facts["unsendable_work"], good)
+            # Beside the total of unsent work, whose meaning stays.
+            self.assertEqual(facts["main_timer_stopped"], {"timer_active": None, "unsent": 0, "sendable": 7})
+            self.assertNotIn("unsendable_work", C.collect(config))
+            for bad in ("x", good | {"extra": 1}, good | {"status": "bad"}, good | {"reason": "x"},
+                        good | {"workunits": 0}, good | {"results": 0}, good | {"groups": []},
+                        good | {"groups": good["groups"] * 17}, good | {"sendable": {"usnm_ocr": 1}},
+                        good | {"oldest_created_at": NOW + 1}, good | {"status": "unknown", "reason": "x"}):
+                with self.subTest(bad=bad):
+                    docs["/server"]["unsendable_work"] = bad
+                    facts = C.collect(watched)
+                    self.assertIn("server", facts["errors"])
+                    self.assertEqual(facts["unsendable_work"]["reason"], "server_unavailable")
+            for value in ("yes", 1, None):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    C.collect(config | {"unsendable_work": value})
+
     def test_php_server_reports_general_admission_only_when_asked(self):
         with server_fixture() as root:
             output = root / "status.json"

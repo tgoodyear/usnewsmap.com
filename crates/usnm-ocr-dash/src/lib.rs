@@ -712,6 +712,7 @@ mod tests {
             "general_admission",
             "tick_trend",
             "gpu_unusable",
+            "unsendable_work",
         ]
         .map(|code| {
             let mut check = serde_json::json!({
@@ -754,6 +755,11 @@ mod tests {
             } else if code == "gpu_unusable" {
                 check["state"] = "firing".into();
                 check["missing_gpus"] = serde_json::json!(["host 9: NVIDIA"]);
+            } else if code == "unsendable_work" {
+                check["state"] = "firing".into();
+                check["workunits"] = 121.into();
+                check["seconds"] = (35 * 86400).into();
+                check["batches"] = serde_json::json!(["usnm_qwen batch 108: 121"]);
             } else if code == "usnm_ocr_no_work" {
                 check["state"] = "unknown".into();
                 check["cause"] = "source:server".into();
@@ -775,6 +781,9 @@ mod tests {
         assert!(html.contains("gpu_memory_packing"));
         assert!(html.contains("registry_changed: app IDs 3, 7"));
         assert!(html.contains("not found by BOINC: host 9: NVIDIA"));
+        assert!(html.contains(
+            "121 unsent workunits no app version can take, oldest 35.0 days: usnm_qwen batch 108: 121"
+        ));
         assert!(html.contains("closed_without_journal: intel_vulkan_8b"));
         assert!(html.contains(
             "dispatch_journals at 96.1% (alert at 85%); +120.5 an hour, 3.2 h to the cap at that rate"

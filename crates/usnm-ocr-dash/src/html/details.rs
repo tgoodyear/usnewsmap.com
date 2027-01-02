@@ -286,6 +286,15 @@ fn feed_panel(v: &crate::feed::FeedView, o: &mut String) {
                 Some(gpus) => Some(format!("not found by BOINC: {}", gpus.join(", "))),
                 None => check.reason.clone(),
             },
+            // Old unsent work that no live app version can take, or why that isn't known.
+            "unsendable_work" => match (check.workunits, check.seconds) {
+                (Some(units), Some(oldest)) => Some(format!(
+                    "{units} unsent workunits no app version can take, oldest {:.1} days: {}",
+                    oldest / 86400.0,
+                    check.batches.as_deref().unwrap_or_default().join(", ")
+                )),
+                _ => check.reason.clone(),
+            },
             "general_admission" => check.reason.as_ref().map(|reason| {
                 let classes = check.plan_classes.as_deref().unwrap_or_default();
                 if classes.is_empty() {
