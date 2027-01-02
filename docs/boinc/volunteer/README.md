@@ -489,6 +489,8 @@ or work around an enforced Group Policy; ask your administrator instead.
   vendor and memory size from the Windows registry and checks for the driver's
   `vulkan-1.dll`. It cannot see free video memory; the app needs 7,000 MiB free
   when a task starts (5,120 MiB for the 6 GB class), so close GPU-heavy applications.
+  If less is free, the task waits and BOINC Manager shows why; if the memory stays in use, the
+  task ends with an error.
   The 6 GB class keeps part of the model on the CPU and is about 13 times slower per
   page than full offload; a card with 7,000 MB or more always gets the full build. Hardware checks are not a
   guarantee that a particular GPU and driver can execute work.

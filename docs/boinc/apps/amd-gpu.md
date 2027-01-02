@@ -78,7 +78,8 @@ readings.
   7,000 MB device RAM. Keep ordinary GPU-use preferences under the volunteer's
   control; no account flag, attachment change or preference edit enables this class.
 - **Memory/disk:** the 16 GB device capacity is not a guarantee of free memory.
-  The app refuses below 7,000 MiB free Vulkan memory. Leave room for the desktop
+  The app doesn't read below 7,000 MiB free Vulkan memory: the task waits and then ends
+  `no_gpu` ([card in use](intel-gpu.md#how-a-host-is-chosen-and-checked)). Leave room for the desktop
   and other workloads, run one Qwen task at a time for acceptance, and leave
   adequate host RAM headroom (16 GiB host RAM is a conservative starting point,
   not an AMD measurement). The native 8B cold disk envelope is 18 GiB;
@@ -490,8 +491,9 @@ Vulkan device it sees has the same one. The app looks for that name in
 `llama-server`'s own listing: on a laptop with GPUs from two vendors, Windows can
 number them differently for each program. The name must be listed exactly once;
 without a name the numbers must agree. A missing helper/assignment, unverifiable
-identity, failed probe or insufficient free memory ends `no_gpu`; it never
-selects another adapter or falls back to CPU.
+identity, failed probe or too small a card ends `no_gpu`; it never
+selects another adapter or falls back to CPU. If the card is large enough but other
+programs hold its memory, the task waits first.
 
 If OpenCL no longer lists the assigned GPU, the task waits before it fails. The BOINC
 client looks for GPUs only when it starts, so it keeps assigning a GPU that was

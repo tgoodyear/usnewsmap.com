@@ -6,12 +6,11 @@
 //! already done that [`MAX_TEMPORARY_EXITS`] times fails as before, so a broken host cannot
 //! loop forever.
 use crate::{
-    boinc::TEMPORARY_EXIT_FILE,
+    boinc::request_restart,
     server::{classify, transport, FailureClass},
 };
 use std::{path::Path, time::Duration};
 use usnm_ocr_contract::qwen::CROPS_PER_LEFT_OUT;
-use usnm_ocr_quality::slot::write_atomic;
 
 /// Restarts of `llama-server`, each followed by another try, before a crop gives up its slot run.
 pub(crate) const MAX_CROP_RETRIES: u32 = 2;
@@ -123,7 +122,8 @@ pub(crate) fn run_crop<S, T>(
 
 /// Writes the file that asks the BOINC client to restart the task after a delay, as
 /// `boinc_temporary_exit()` does; `attempt` is this task's count of such exits, this one
-/// included, of the `budget` it has.
+/// included, of the `budget` it has. Fails when the task has had all the temporary exits of any
+/// kind it may have.
 pub(crate) fn write_temporary_exit(
     work: &Path,
     attempt: u32,
@@ -138,13 +138,12 @@ pub(crate) fn write_temporary_exit(
         .chars()
         .take(160)
         .collect();
-    write_atomic(
-        &work.join(TEMPORARY_EXIT_FILE),
-        format!(
-            "{TEMPORARY_EXIT_DELAY_SECS}\nllama-server connection failed ({attempt}/{budget}): {first_line}\n"
-        )
-        .as_bytes(),
-    )
+    let reason = format!("llama-server connection failed ({attempt}/{budget}): {first_line}");
+    anyhow::ensure!(
+        request_restart(work, TEMPORARY_EXIT_DELAY_SECS, &reason)?,
+        "the task has used all its temporary exits"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -462,7 +461,7 @@ mod tests {
             "c07: malformed HTTP response\nsecond line",
         )
         .unwrap();
-        let file = std::fs::read_to_string(tmp.path().join(TEMPORARY_EXIT_FILE)).unwrap();
+        let file = std::fs::read_to_string(tmp.path().join(crate::TEMPORARY_EXIT_FILE)).unwrap();
         let mut lines = file.lines();
         assert_eq!(lines.next(), Some("60"));
         assert_eq!(
