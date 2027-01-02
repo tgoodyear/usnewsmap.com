@@ -2,6 +2,7 @@
 rule itself with a stand-in for the database."""
 import os
 import subprocess
+import time
 import unittest
 from pathlib import Path
 
@@ -18,13 +19,16 @@ class StartFailuresSQLTests(unittest.TestCase):
     DATABASE = f"usnm_start_failures_{os.getpid()}"
     HOST, VERSION = 7, 2
 
+    @staticmethod
+    def command(statement, database):
+        return ["mysql", "--no-defaults", "--protocol=TCP", "--host=127.0.0.1",
+                f"--port={os.environ['USNM_WORK_VOLUME_MYSQL_PORT']}", "--user=root",
+                f"--database={database}", "--batch", "--skip-column-names", "--execute", statement]
+
     @classmethod
     def client(cls, statement, database="mysql"):
-        out = subprocess.run(
-            ["mysql", "--no-defaults", "--protocol=TCP", "--host=127.0.0.1",
-             f"--port={os.environ['USNM_WORK_VOLUME_MYSQL_PORT']}", "--user=root",
-             f"--database={database}", "--batch", "--skip-column-names", "--execute", statement],
-            text=True, capture_output=True, check=True).stdout
+        out = subprocess.run(cls.command(statement, database),
+                             text=True, capture_output=True, check=True).stdout
         return [[int(value) for value in line.split("\t")] for line in out.splitlines() if line]
 
     def sql(self, statement):
@@ -55,14 +59,20 @@ INSERT INTO host_app_version VALUES ({self.HOST},{self.VERSION},50000,0),({self.
         """How long before the test began the unbroken run of failures started."""
         return self.now - self.sql(self.text("failing_since"))[0][0]
 
-    def limit(self, no_gpu=NO_GPU_SECS):
-        """Sets the limit as the command does, from the newest three results it read before."""
+    def limit_text(self, no_gpu=NO_GPU_SECS):
         rows = [row for row in self.newest if row[:2] == [self.HOST, self.VERSION]]
         times = [row[5] for row in rows]
-        changed = self.sql(self.text("limit", oldest=min(times), newest=max(times), no_gpu=no_gpu,
-                                     seen=",".join(str(row[2]) for row in rows),
-                                     failing_since=self.text("failing_since")))
-        quotas = self.sql("SELECT max_jobs_per_day FROM host_app_version ORDER BY host_id, app_version_id")
+        return self.text("limit", oldest=min(times), newest=max(times), no_gpu=no_gpu,
+                         seen=",".join(str(row[2]) for row in rows),
+                         failing_since=self.text("failing_since"))
+
+    def quotas(self):
+        return self.sql("SELECT max_jobs_per_day FROM host_app_version ORDER BY host_id, app_version_id")
+
+    def limit(self, no_gpu=NO_GPU_SECS):
+        """Sets the limit as the command does, from the newest three results it read before."""
+        changed = self.sql(self.limit_text(no_gpu))
+        quotas = self.quotas()
         self.assertEqual(quotas[1:], [[50000], [50000]])
         self.assertEqual(quotas[0], [1 if changed == [[1]] else 50000])
         return changed == [[1]]
@@ -137,6 +147,32 @@ INSERT INTO host_app_version VALUES ({self.HOST},{self.VERSION},50000,0),({self.
             self.three_without_a_gpu()
             self.report(5, 15 * 60, FAILED)
             self.assertFalse(self.limit(no_gpu))
+
+    def connections(self, state=""):
+        return self.client("SELECT COUNT(*) FROM information_schema.processlist "
+                           f"WHERE db='{self.DATABASE}' {state}")[0][0]
+
+    def wait_for(self, condition, what):
+        end = time.monotonic() + 30
+        while not condition():
+            self.assertLess(time.monotonic(), end, what)
+            time.sleep(0.1)
+
+    def test_an_update_that_outlasts_its_client_is_taken_back(self):
+        self.three_without_a_gpu()
+        self.sql("CREATE TRIGGER slow AFTER UPDATE ON host_app_version FOR EACH ROW SET @slept=SLEEP(3)")
+        client = subprocess.Popen(self.command(self.limit_text(), self.DATABASE),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(client.wait)
+        self.addCleanup(client.kill)
+        self.wait_for(lambda: self.connections("AND state='User sleep'"), "the update never ran")
+        client.kill()
+        client.wait()
+        self.assertTrue(self.connections(), "the server goes on without the client")
+        self.wait_for(lambda: not self.connections(), "the server never ended the update")
+        self.assertEqual(self.quotas(), [[50000]] * 3)
+        # The same slow update is kept when its client waits for it.
+        self.assertTrue(self.limit())
 
 
 if __name__ == "__main__":

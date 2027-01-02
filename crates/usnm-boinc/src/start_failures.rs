@@ -84,6 +84,10 @@ fn failing_since_sql(host: u64, version: u64) -> String {
 /// scheduler writes. With `no_gpu` it also works out the time of the first failure again: such a
 /// report can carry a time before all of `seen` and break the run there.
 ///
+/// `max_execution_time` does not bound an `UPDATE`. The client sends each statement only after the
+/// one before it has ended, so if it was stopped while the update ran, `COMMIT` is never sent and
+/// the server takes the change back.
+///
 /// A scheduler request that read the quota before this statement and ends after it writes its own
 /// copy back. Nothing here remembers a limit, so the next run finds the pair again with the quota
 /// above 1 and sets it again.
@@ -106,8 +110,8 @@ fn newest_of(seen: &[Attempt]) -> u64 {
 }
 
 /// The statement with its time limits on the server, or an error once `elapsed` is past the
-/// deadline. Ending the client doesn't end its statement on the server, so without them a limit
-/// that waited for a lock could be set after the step had already reported that it failed.
+/// deadline. Ending the client doesn't end its statement on the server, so without them a long read
+/// or a wait for a lock would go on there after the step had already reported that it failed.
 fn bounded(sql: &str, elapsed: Duration) -> anyhow::Result<String> {
     ensure!(
         elapsed < DEADLINE,
