@@ -212,7 +212,25 @@ pub fn find_llama_server(work: &Path) -> anyhow::Result<PathBuf> {
     )
 }
 
+/// Below the ports that Linux (from 32768), Windows and macOS (from 49152) hand to programs that
+/// ask for any port.
+const SERVER_PORTS: std::ops::Range<u16> = 20_000..32_000;
+
+/// A port for `llama-server`. Nothing holds it until the server binds it, so one from the system's
+/// own range could go to another program first, and that program's answer to `/health` would pass
+/// for the server's.
 fn free_port() -> anyhow::Result<u16> {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    for _ in 0..100 {
+        // Every `RandomState` has its own keys: random enough for two tasks to differ.
+        let random = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let port = SERVER_PORTS.start + (random % SERVER_PORTS.len() as u64) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
@@ -1034,7 +1052,11 @@ impl Server {
             if let Ok((200, _)) =
                 http_request(port, "GET", "/health", None, &until(Duration::from_secs(2)))
             {
-                return Ok((srv, ms(started)));
+                // Not the answer of another program on the port of a server that has ended.
+                if shutdown::try_reap(&mut srv.child)?.is_none() {
+                    return Ok((srv, ms(started)));
+                }
+                continue;
             }
             if *active_elapsed > load_deadline {
                 let log_tail = std::fs::read_to_string(&srv.log_path).unwrap_or_default();
@@ -1615,6 +1637,13 @@ mod completion_tests {
             classify(&anyhow::anyhow!("chat response JSON")),
             FailureClass::Other
         );
+    }
+
+    #[test]
+    fn a_server_port_is_never_one_the_system_hands_out() {
+        let ports: std::collections::HashSet<u16> = (0..20).map(|_| free_port().unwrap()).collect();
+        assert!(ports.iter().all(|p| SERVER_PORTS.contains(p)), "{ports:?}");
+        assert!(ports.len() > 10, "{ports:?}");
     }
 
     #[cfg(unix)]
