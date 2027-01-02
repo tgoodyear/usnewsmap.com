@@ -275,7 +275,17 @@ opening one replaces general admission with that window's bounds.
 
 `nvidia_cuda_8b` (#2314) has a window of its own, so it opens and closes while the Vulkan classes
 stay as they are. A card that both the CUDA class and the Vulkan class admit gets whichever version the scheduler expects to be faster, and
-closing CUDA leaves that card on Vulkan. Open it in three steps, each previewed first:
+closing CUDA leaves that card on Vulkan.
+
+The class also has an `<os_regex>`, which BOINC matches against the operating system version the
+client reports. The pinned Linux CUDA archive needs glibc 2.38, while the Vulkan one needs 2.34. On an
+older system (Ubuntu 22.04, Linux Mint 21, Debian 12) the CUDA program ends before it reads
+anything, and those computers get the Vulkan version instead. When `llama.lock` pins a new CUDA
+archive, look up the glibc it needs with
+`objdump -T libllama-server-impl.so | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1` and change the
+rule if the number moved.
+
+Open the class in three steps, each previewed first:
 
 1. One workunit on project computers. Stage it with `create_work --no_new_results` and
    `--app_version_num` set to a loaded version that only the CUDA class has; the window refuses a
@@ -976,7 +986,8 @@ podman exec usnm-boinc-server php /usr/local/lib/usnm-boinc/app-version-hold.php
 ```
 
 - `--action hold` and `--action release` set `deprecated` on one `usnm_ocr` or `usnm_gold`
-  container (`docker`) version. `--action min-version` sets `usnm_ocr`'s `min_version`, which
+  container (`docker`) version, or on one native `usnm_qwen`, `usnm_ocr_native` or
+  `usnm_gold_native` version. `--action min-version` sets `usnm_ocr`'s `min_version`, which
   keeps every version from that number up loaded, so units pinned to an older version are still
   sent after a newer one is released. Registration keeps it: `register-apps.php` writes the
   database's `min_version` into `project.xml` for each app already registered before BOINC's
@@ -996,7 +1007,7 @@ podman exec usnm-boinc-server php /usr/local/lib/usnm-boinc/app-version-hold.php
   many the change strands as `stranded_trial_workunits`.
 - A `usnm_gold` release also needs `/usr/local/lib/usnm-boinc/gold-engine-platforms.json` (or
   `--gold-bindings FILE`) to bind the worker that the version's `Dockerfile` pins on its
-  platform.
+  platform. A `usnm_gold_native` release needs the same for its native build.
 
 The controller checks the other side. Before it submits bundles, it refuses a tick whose
 `bundle_app_version` the scheduler wouldn't send: held, unpublished, or outranked on a
