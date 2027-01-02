@@ -240,7 +240,8 @@ static int thaw_container() {
     return root ? continue_processes(root) : -1;
 }
 
-// Podman names the container's first process, and there is no such process
+// Podman names the container's first process, and there is no such process. Only for a Podman on
+// this computer: a remote one's process numbers say nothing here.
 //
 static bool container_dead() {
     char cmd[1024], state;
@@ -248,6 +249,10 @@ static bool container_dead() {
     int pid, ppid;
     string name;
 
+    strcpy(cmd, "info --format \"remote={{.Host.ServiceIsRemote}}\"");
+    if (docker_conn.command(cmd, out, verbose_all())) return false;
+    if (!output_has_str(out, "remote=false")) return false;
+    out.clear();
     snprintf(cmd, sizeof(cmd), "inspect --format \"{{.State.Pid}}\" %s", container_name);
     if (docker_conn.command(cmd, out, verbose_all())) return false;
     for (const string& line: out) {
@@ -301,6 +306,8 @@ static bool replace_dead_container() {
 #endif
     }
     fprintf(stderr, "removed the dead container; the task goes on from its checkpoint\n");
+    // A worker that was still alive after kill_container() may have removed the mark
+    mark_suspended();
     sent_stop = false;
     create_container();     // if that fails, so does the start
     return true;
