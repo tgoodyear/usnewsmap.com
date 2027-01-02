@@ -991,11 +991,19 @@ class Static(unittest.TestCase):
         line = ('ERR  error="Unable to reach the origin service: Get \\"http://127.0.0.1:8080/v1/aggregate'
                 '?q=secret+words&from=1900\\": dial tcp 127.0.0.1:8080: connect: connection refused" '
                 'dest=https://usnewsmap.com/v1/hits?q=other+secret&page=2 ip=198.41.200.13 type=http')
+        # A search with an unescaped backslash or quote: cloudflared quotes and escapes the URL. The
+        # two dest= forms were logged by cloudflared 2026.10.6 in the #2901 drill, the Get form follows
+        # the line above.
+        line += ('\nERR Request failed error="Get \\"http://127.0.0.1:8080/?q=a\\\\secret\\": EOF" event=0'
+                 '\nERR Request failed dest="https://usnewsmap.com/?q=a\\\\secret" event=1'
+                 '\nERR Request failed dest="https://usnewsmap.com/?q=\\"secret\\"" event=2')
         out = subprocess.run(["sed", "-E", program], input=line + "\nINF Registered tunnel connection\n",
                              capture_output=True, text=True, check=True).stdout
         self.assertNotIn("secret", out)
-        self.assertIn('/v1/aggregate?[query removed]\\": dial tcp', out)
+        self.assertIn('/v1/aggregate?[query removed] dial tcp', out)
         self.assertIn("dest=https://usnewsmap.com/v1/hits?[query removed] ip=198.41.200.13", out)
+        for event in range(3):
+            self.assertIn(f"?[query removed] {'EOF' + chr(34) + ' ' if event == 0 else ''}event={event}\n", out)
         self.assertIn("INF Registered tunnel connection\n", out)
 
     def test_no_private_addresses(self):
