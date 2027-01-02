@@ -1655,3 +1655,84 @@ fn page_mode_fails_a_region_whose_reading_was_cut_at_the_size_limit() {
         )
         .unwrap();
 }
+
+/// An app that is killed, crashes or gets a plain SIGTERM stops nothing itself. Its server must
+/// still go at once, or it holds the GPU's memory and the restarted task finds the card full.
+/// The app here is this test binary, started again to run only this test.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_server_dies_with_an_app_that_was_killed() {
+    use std::os::unix::process::ExitStatusExt as _;
+    const SLOT: &str = "USNM_TEST_KILLED_APP_SLOT";
+    const NAME: &str = "stub_tests::the_server_dies_with_an_app_that_was_killed";
+    const HANG_STUB: &str = r#"#!/usr/bin/env python3
+import http.server, os, sys, time
+port = int(sys.argv[sys.argv.index("--port") + 1])
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers()
+        self.wfile.write(b"ok")
+    def do_POST(self):
+        open("__STATE__/pid.new", "w").write(str(os.getpid()))
+        os.rename("__STATE__/pid.new", "__STATE__/pid")
+        time.sleep(120)
+
+http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+"#;
+    if let Some(slot) = std::env::var_os(SLOT) {
+        let _ = run_slot_with(Path::new(&slot), None, Some(Duration::from_secs(600)));
+        return;
+    }
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    // Gone, or a zombie that whoever inherited it has not reaped yet.
+    let dead = |pid: &str| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+            stat.rsplit(')').next().unwrap().trim().starts_with('Z')
+        })
+    };
+    let wait_for = |what: &str, limit: u64, done: &mut dyn FnMut() -> bool| {
+        let started = std::time::Instant::now();
+        while !done() {
+            if started.elapsed() > Duration::from_secs(limit) {
+                return Err(format!("no {what} within {limit} s"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    };
+    for signal in [rustix::process::Signal::KILL, rustix::process::Signal::TERM] {
+        let (_tmp, slot, state) = staged("text");
+        let script = HANG_STUB.replace("__STATE__", &state.to_string_lossy());
+        usnm_test_support::write_executable(slot.join("llama-server"), script).unwrap();
+        let mut app = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env(SLOT, &slot)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let reading = wait_for("request", 60, &mut || state.join("pid").exists());
+        let alive = app.try_wait().unwrap().is_none();
+        let app_pid = rustix::process::Pid::from_raw(app.id() as i32).unwrap();
+        if alive {
+            rustix::process::kill_process(app_pid, signal).unwrap();
+        }
+        let status = app.wait().unwrap();
+        reading.unwrap();
+        assert_eq!(status.signal(), Some(signal.as_raw()));
+        let server = std::fs::read_to_string(state.join("pid")).unwrap();
+        let ended = wait_for("end of the server", 10, &mut || dead(&server));
+        if ended.is_err() {
+            // Ours still: nothing has reaped it. Don't leave it behind a failed test.
+            let pid = rustix::process::Pid::from_raw(server.parse().unwrap()).unwrap();
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+        ended.unwrap();
+    }
+}

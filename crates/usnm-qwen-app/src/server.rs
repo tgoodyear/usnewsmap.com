@@ -1018,7 +1018,7 @@ impl Server {
         }
 
         let started = Instant::now();
-        let child = cmd.spawn().with_context(|| {
+        let child = crate::spawn::spawn(cmd).with_context(|| {
             // `gpu::program_not_started` looks for the first words.
             format!(
                 "llama-server did not start: spawning {}",

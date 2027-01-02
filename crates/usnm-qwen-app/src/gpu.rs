@@ -251,8 +251,8 @@ fn device_probe_within(
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let mut child = cmd
-        .spawn()
+    // A probe that hangs in the driver must not outlive an app that is killed meanwhile.
+    let mut child = crate::spawn::spawn(std::mem::replace(cmd, Command::new("")))
         .map_err(|e| format!("{program} did not start: {e}"))?;
     let started = Instant::now();
     loop {
@@ -367,19 +367,19 @@ fn assigned_amd_device(work: &Path, host: &Host, list: &str) -> Result<VulkanDev
     Ok(matches[0].clone())
 }
 
-/// Why a Vulkan unit can't run on this host, if it can't: no hardware device, or less free
-/// device memory than the job's largest model needs (#786).
-pub(crate) fn vulkan_refusal(gpu: &GpuState, job: &Job) -> Option<String> {
+/// The free device memory (MiB) the job's model needs on this Vulkan device, or why no amount
+/// of it would do. `None` for a job with no models.
+fn vulkan_need(gpu: &GpuState, job: &Job) -> Option<Result<u64, String>> {
     if let Some(error) = &gpu.probe_error {
-        return Some(format!("Vulkan plan class assigned, but {error}"));
+        return Some(Err(format!("Vulkan plan class assigned, but {error}")));
     }
     if gpu.vulkan_device.is_none() {
-        return Some(
+        return Some(Err(
             "Vulkan plan class assigned, but llama-server lists no hardware Vulkan device"
                 .to_string(),
-        );
+        ));
     }
-    let need = if gpu.partial_offload {
+    Some(Ok(if gpu.partial_offload {
         // Native manifests may also list the CPU class's 2B payload.
         let mut candidates = job
             .engine
@@ -393,9 +393,9 @@ pub(crate) fn vulkan_refusal(gpu: &GpuState, job: &Job) -> Option<String> {
                 && model.mmproj == "mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf"
         }) && candidates.next().is_none();
         if !reviewed {
-            return Some(
+            return Some(Err(
                 "NVIDIA 6 GB profile requires one unambiguous reviewed 8B Q4_K_M model".into(),
-            );
+            ));
         }
         NVIDIA_6GB_FREE_MIB
     } else if gpu.nvidia_2b {
@@ -413,9 +413,9 @@ pub(crate) fn vulkan_refusal(gpu: &GpuState, job: &Job) -> Option<String> {
                 && model.mmproj == "mmproj-Qwen3-VL-2B-Instruct-Q8_0.gguf"
         }) && candidates.next().is_none();
         if !reviewed {
-            return Some(
+            return Some(Err(
                 "NVIDIA 2B profile requires one unambiguous reviewed 2B Q8_0 model".into(),
-            );
+            ));
         }
         NVIDIA_2B_FREE_MIB
     } else if let Some(pinned) = job.pinned_model() {
@@ -427,6 +427,15 @@ pub(crate) fn vulkan_refusal(gpu: &GpuState, job: &Job) -> Option<String> {
             .iter()
             .map(|m| u64::from(m.min_gpu_mb))
             .max()?
+    }))
+}
+
+/// Why a Vulkan unit can't run on this host, if it can't: no hardware device, or less free
+/// device memory than the job's largest model needs (#786).
+pub(crate) fn vulkan_refusal(gpu: &GpuState, job: &Job) -> Option<String> {
+    let need = match vulkan_need(gpu, job)? {
+        Ok(need) => need,
+        Err(reason) => return Some(reason),
     };
     match gpu.free_mb {
         Some(free) if free < need => Some(format!(
@@ -438,6 +447,15 @@ pub(crate) fn vulkan_refusal(gpu: &GpuState, job: &Job) -> Option<String> {
         None if gpu.nvidia_2b => Some("NVIDIA 2B profile requires known free GPU memory".into()),
         _ => None,
     }
+}
+
+/// The free and the needed memory (MiB) when all that [`vulkan_refusal`] has against this card
+/// is that other programs use it now: the card's `total_mb` would be enough. A card that is too
+/// small, or whose size is unknown, is not busy.
+pub(crate) fn vulkan_busy(gpu: &GpuState, job: &Job, total_mb: Option<u64>) -> Option<(u64, u64)> {
+    let need = vulkan_need(gpu, job)?.ok()?;
+    let free = gpu.free_mb?;
+    (free < need && total_mb? >= need).then_some((free, need))
 }
 
 #[derive(Debug, Clone)]

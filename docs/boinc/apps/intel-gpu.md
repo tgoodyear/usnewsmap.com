@@ -259,8 +259,28 @@ replaced it.
   first Intel device in the list, whatever its `VulkanN` name. The app never takes a software
   device (llvmpipe, lavapipe, SwiftShader) or a device BOINC didn't assign. It runs `llama-server`
   with `--device VulkanN` for that device.
-- **No CPU fallback.** With no hardware Vulkan device, or less free device memory than the model
-  needs (7,000 MiB), the unit ends `no_gpu` with the reason in `diag.txt` and reads nothing.
+- **No CPU fallback.** With no hardware Vulkan device, or a device with less memory in total than
+  the model needs (7,000 MiB), the unit ends `no_gpu` with the reason in `diag.txt` and reads
+  nothing.
+- **Card in use by other programs.** When the device is large enough but too little of its memory
+  is free, the app postpones the task with `boinc_temporary_exit`, and BOINC Manager shows how
+  much is free and how much is needed. A task that has read nothing tries again every 15 minutes
+  for an hour. A task with saved readings tries every 30 minutes for 12 hours, and goes on from
+  `qwen_checkpoint.json` once the memory is free. The client ends such a wait early when another
+  GPU task finishes, and a computer may be off for a night, so the app gives up only when both
+  the time and that many tries (4 or 24) are used. The wait, kept in the slot with the number of
+  saved readings, starts again only after new readings. A card that is still busy then ends the
+  task as `no_gpu`. A task that has already read everything needs no card and gives its result
+  at once, also when the card is missing or its driver does not answer. This holds for every Vulkan class, each with its own free-memory limit. The CUDA
+  classes never wait for memory. During a wait the client asks the project for no new work for
+  that GPU type, also on a computer with several such GPUs; tasks it already has go on.
+- **Limit on temporary exits.** The client aborts a task at its 101st temporary exit, counting
+  every reason, and also exits the app did not ask for, such as a lost heartbeat. The app counts
+  its requests (`usnm_temporary_exits`) and its starts (`usnm_starts`, without those that ended because
+  the client told the app to quit) in the slot, and asks for no more once either shows 90 exits.
+- **Server left behind.** On Linux the kernel kills `llama-server` when the app dies without
+  stopping it (a crash, SIGKILL or a plain SIGTERM), so it can't keep the card's memory from the
+  restarted task. The device listing is covered too. The Windows and macOS apps have no such protection.
 - **Slow device probe.** The listing has a 300 s deadline. A probe that answers without a usable
   device ends `no_gpu` at once. So does a probe that fails, for example because Windows blocked
   `llama-server` or one of its libraries. `diag.txt` then gives the exit status, or the error that

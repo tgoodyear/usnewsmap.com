@@ -34,6 +34,7 @@ use usnm_ocr_contract::{
 mod control;
 mod diag;
 mod gpu_cache;
+mod parent_death;
 
 #[cfg(windows)]
 pub use control::WinShmem;
@@ -47,6 +48,7 @@ pub use gpu_cache::{
     apply_gpu_cache_env, gpu_threads, persistent_gpu_cache_dir, DEFAULT_CUDA_CACHE_MAXSIZE,
     DEFAULT_MESA_SHADER_CACHE_MAX_SIZE,
 };
+pub use parent_death::kill_with_parent;
 
 #[cfg(all(test, unix))]
 use gpu_cache::ensure_writable_cache_pair;

@@ -24,6 +24,7 @@ mod report;
 mod retry;
 mod server;
 mod shutdown;
+mod spawn;
 #[cfg(all(test, unix))]
 mod stub_tests;
 #[cfg(test)]
@@ -34,12 +35,13 @@ mod verified;
 use crate::locks::resolve_model;
 use crate::{
     boinc::{
-        boinc_info, postpone_driver_missing, postpone_probe_timeout, runtime_info,
-        start_boinc_control, DRIVER_POSTPONE_SECS, PROBE_POSTPONE_SECS, TEMPORARY_EXIT_FILE,
+        boinc_info, count_start, forget_quit_start, postpone_driver_missing, postpone_gpu_busy,
+        postpone_probe_timeout, runtime_info, start_boinc_control, DRIVER_POSTPONE_SECS,
+        PROBE_POSTPONE_SECS, TEMPORARY_EXIT_FILE,
     },
     checkpoint::{CurrentCrop, QwenCheckpoint, Saver, CHECKPOINT_FILE},
     clock::{millis, wait_while_suspended, ActiveClock},
-    gpu::{amd_plan, detect_gpu, gpu_used_mib, vulkan_refusal, GpuState},
+    gpu::{amd_plan, detect_gpu, gpu_used_mib, vulkan_busy, vulkan_refusal, GpuState},
     locks::{check_engine, resolve_model_logged},
     report::{diag_block, failure_report, redacted_tail, report_failure},
     retry::{
@@ -127,10 +129,15 @@ pub struct Loaded {
     pub pages: QwenPages,
 }
 
-pub fn prepare(work: &Path) -> anyhow::Result<Loaded> {
+fn read_job(work: &Path) -> anyhow::Result<Job> {
     let job_path = resolve_slot_file(work, JOB_FILE);
     let job: Job = serde_json::from_slice(&read_bounded(&job_path, MAX_JOB_JSON)?)?;
     job.validate()?;
+    Ok(job)
+}
+
+pub fn prepare(work: &Path) -> anyhow::Result<Loaded> {
+    let job = read_job(work)?;
     check_engine(work, &job)?;
     let max_scan = if job.pages.is_empty() {
         MAX_SCAN
@@ -225,6 +232,21 @@ pub fn run_slot_with(
     existing_port: Option<u16>,
     deadline_override: Option<Duration>,
 ) -> anyhow::Result<()> {
+    count_start(work)?;
+    let control = start_boinc_control(work);
+    let ended = run_unit(work, existing_port, deadline_override, &control);
+    if ended.is_ok() && control.should_exit() == Some("quit") {
+        forget_quit_start(work)?;
+    }
+    ended
+}
+
+fn run_unit(
+    work: &Path,
+    existing_port: Option<u16>,
+    deadline_override: Option<Duration>,
+    control: &BoincControl,
+) -> anyhow::Result<()> {
     let readings_out = resolve_slot_file(work, READINGS_FILE);
     let result_out = resolve_slot_file(work, RESULT_FILE);
     let diag_out = resolve_slot_file(work, DIAG_FILE);
@@ -246,13 +268,16 @@ pub fn run_slot_with(
     }
     write_atomic(&fraction_out, b"0.0\n")?;
 
-    let control = start_boinc_control(work);
     let mut diag = Diag::new();
     let mut host = Host::default();
     boinc_info(work, &mut host, &mut diag);
     runtime_info(&mut host, &mut diag);
-    let gpu = detect_gpu(work, &mut host, &mut diag);
-    if gpu.probe_timed_out {
+    let mut gpu = detect_gpu(work, &mut host, &mut diag);
+    // With every crop read, the card is not needed again: a missing, slow or busy one must not
+    // hold the result back. The readings keep the name of the device that made them.
+    let all_read = (read_job(work).ok()).and_then(|job| QwenCheckpoint::load_all_read(work, &job));
+    let all_read = all_read.map(|cp| gpu.device_label = cp.device).is_some();
+    if gpu.probe_timed_out && !all_read {
         // A slow cold driver load is not a missing GPU: retry it a bounded number of times.
         match postpone_probe_timeout(work)? {
             Some(attempt) => {
@@ -275,7 +300,7 @@ pub fn run_slot_with(
         }
     }
 
-    if gpu.driver_missing {
+    if gpu.driver_missing && !all_read {
         let amd = host.plan_class.as_deref().is_some_and(amd_plan);
         let missing = if amd {
             "assigned AMD GPU not listed by OpenCL"
@@ -327,12 +352,52 @@ pub fn run_slot_with(
                 .plan_class
                 .as_deref()
                 .is_some_and(|p| p.contains("cuda"));
-            let vulkan_refused = host
-                .plan_class
-                .as_deref()
-                .is_some_and(|p| p.contains("vulkan"))
-                .then(|| vulkan_refusal(&gpu, &l.job))
-                .flatten();
+            let deadline = deadline_override.unwrap_or_else(|| {
+                Duration::from_secs(u64::from(if gpu.use_gpu {
+                    l.job.gpu_timeout_secs
+                } else {
+                    l.job.cpu_timeout_secs
+                }))
+            });
+            // A checkpoint that needs no server needs no free memory either.
+            let saved = QwenCheckpoint::load_any_model(work, &l.job, &gpu.device_label);
+            let finished =
+                (saved.as_ref()).is_some_and(|cp| cp.needs_no_server(l.job.crops.len(), deadline));
+            let vulkan_refused = (!finished
+                && host
+                    .plan_class
+                    .as_deref()
+                    .is_some_and(|p| p.contains("vulkan")))
+            .then(|| vulkan_refusal(&gpu, &l.job))
+            .flatten();
+            let busy = vulkan_refused
+                .as_ref()
+                .and_then(|_| vulkan_busy(&gpu, &l.job, host.gpu_mem_total_mib));
+            if let Some((free, need)) = busy {
+                // Other programs hold the card now: a later try can go on from the checkpoint.
+                let saved = saved.map_or(0, |cp| cp.readings.len());
+                match postpone_gpu_busy(work, free, need, saved)? {
+                    Some((attempt, wait)) => {
+                        diag.section(
+                            "boinc control",
+                            &format!(
+                                "GPU memory in use by other programs ({free} MiB free, {need} MiB \
+                                 needed), {saved} crops read; postponed {} s (attempt \
+                                 {attempt}), exiting without boinc_finish_called",
+                                wait.secs
+                            ),
+                            256,
+                        );
+                        write_atomic(&diag_out, &diag.finish())?;
+                        return Ok(());
+                    }
+                    None => diag.section(
+                        "gpu",
+                        "GPU memory still in use by other programs; no more waits",
+                        256,
+                    ),
+                }
+            }
             if let Some(reason) = vulkan_refused {
                 diag.section("skipped", &reason, MAX_SKIP_REASON);
                 empty_result(
@@ -343,7 +408,7 @@ pub fn run_slot_with(
                     None,
                     l.job.prompt_version,
                 )
-            } else if want_cuda_only && gpu.cuda_device.is_none() {
+            } else if want_cuda_only && gpu.cuda_device.is_none() && !all_read {
                 let error = gpu.probe_error.as_deref();
                 let error = error.unwrap_or("nvidia-smi sees no GPU");
                 let reason = format!("CUDA plan class assigned, but {error}");
@@ -357,13 +422,6 @@ pub fn run_slot_with(
                     l.job.prompt_version,
                 )
             } else {
-                let deadline = deadline_override.unwrap_or_else(|| {
-                    Duration::from_secs(u64::from(if gpu.use_gpu {
-                        l.job.gpu_timeout_secs
-                    } else {
-                        l.job.cpu_timeout_secs
-                    }))
-                });
                 match run_crops(
                     work,
                     &mut l,
@@ -371,7 +429,7 @@ pub fn run_slot_with(
                     &gpu,
                     existing_port,
                     deadline,
-                    &control,
+                    control,
                     &mut diag,
                 ) {
                     Some(done) => done,
@@ -576,7 +634,11 @@ fn give_up(
             return GaveUp::Restarting;
         }
         let _ = std::fs::remove_file(work.join(TEMPORARY_EXIT_FILE));
-        diag.section("temporary exit", "could not save the exit count", 256);
+        diag.section(
+            "temporary exit",
+            "could not save the exit count, or the task has used all its exits",
+            256,
+        );
     } else {
         diag.section(
             "temporary exit",
@@ -634,7 +696,11 @@ fn start_failed(
         return true;
     }
     let _ = std::fs::remove_file(work.join(TEMPORARY_EXIT_FILE));
-    diag.section("temporary exit", "could not save the exit count", 256);
+    diag.section(
+        "temporary exit",
+        "could not save the exit count, or the task has used all its exits",
+        256,
+    );
     false
 }
 
@@ -729,14 +795,8 @@ fn run_crops(
     let mut gpu_load_ms = 0u64;
     let mut load_ms = 0;
     let saved = QwenCheckpoint::load_valid(work, &l.job, &model.name, &gpu.device_label);
-    // A task ended after its last crop and before its result was written has nothing left to ask a
-    // server, so one that no longer starts costs it nothing.
-    let all_saved = (saved.as_ref())
-        .is_some_and(|cp| cp.readings.len() + cp.crop_errors.len() == l.job.crops.len());
-    // Nor does one whose earlier runs used all its time: it ends as out of time below, and must not
-    // hold the card for the minutes a server takes to load.
-    let no_server = all_saved
-        || (saved.as_ref()).is_some_and(|cp| Duration::from_millis(cp.elapsed_ms) >= deadline);
+    let no_server =
+        (saved.as_ref()).is_some_and(|cp| cp.needs_no_server(l.job.crops.len(), deadline));
     let mut llama = match existing_port.or(no_server.then_some(0)) {
         Some(p) => Llama {
             srv: None,
@@ -1680,6 +1740,173 @@ mod tests {
         assert_eq!(result.outcome, Outcome::NoGpu);
     }
 
+    #[cfg(unix)]
+    fn busy_slot(slot: &Path, memory: &str) -> Job {
+        let job = write_qwen_unit(slot);
+        std::fs::write(
+            slot.join("init_data.xml"),
+            "<app_init_data><plan_class>nvidia_vulkan_8b</plan_class><gpu_type>NVIDIA</gpu_type><gpu_device_num>0</gpu_device_num></app_init_data>",
+        )
+        .unwrap();
+        usnm_test_support::write_executable(
+            slot.join("llama-server"),
+            format!("#!/bin/sh\necho '  Vulkan0: NVIDIA GeForce RTX 2060 SUPER ({memory})'\n"),
+        )
+        .unwrap();
+        job
+    }
+
+    /// The checkpoint of an earlier run that read the first `read` crops.
+    #[cfg(unix)]
+    fn save_read_crops(slot: &Path, job: &Job, read: usize) {
+        let reading = |c: &usnm_ocr_contract::qwen::Crop| Reading {
+            id: c.id.clone(),
+            ms: 1,
+            text: "kept reading".into(),
+            tokens: 2,
+        };
+        QwenCheckpoint {
+            v: VERSION,
+            job_id: job.id.clone(),
+            engine: job.engine.clone(),
+            model: "qwen3-vl-8b-q4km".into(),
+            device: "vulkan".into(),
+            readings: job.crops[..read].iter().map(reading).collect(),
+            generation_metadata: BTreeMap::new(),
+            temporary_exits: 0,
+            crop_exits: Default::default(),
+            current: None,
+            left_out: 0,
+            llama_restarts: 0,
+            gpu_ms: 0,
+            run_ms: 0,
+            active_clock: true,
+            elapsed_ms: 0,
+            restart_log: vec![],
+            crop_errors: vec![],
+            discarded_tokens: BTreeMap::new(),
+        }
+        .save(slot)
+        .unwrap();
+    }
+
+    /// With every crop read there is nothing left to do on the card, so a busy one is no reason
+    /// to wait, or to throw the readings away.
+    #[cfg(unix)]
+    #[test]
+    fn a_task_that_has_read_everything_gives_its_result_though_the_card_is_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slot = tmp.path();
+        let job = busy_slot(slot, "8192 MiB, 536 MiB free");
+        save_read_crops(slot, &job, job.crops.len());
+        write_model_files(slot, &crate::test_support::qwen_models());
+        run_slot_with(slot, None, None).unwrap();
+        assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+        let result: ResultManifest =
+            serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+        let diag = diag_block(&std::fs::read(slot.join(DIAG_FILE)).unwrap());
+        assert_eq!(result.outcome, Outcome::Ok, "{diag}");
+        let readings: Readings =
+            serde_json::from_slice(&std::fs::read(slot.join(READINGS_FILE)).unwrap()).unwrap();
+        assert_eq!(readings.readings.len(), job.crops.len());
+    }
+
+    /// The same when the card is gone altogether, for each kind of NVIDIA app.
+    #[cfg(unix)]
+    #[test]
+    fn a_task_that_has_read_everything_gives_its_result_though_the_card_is_gone() {
+        for (class, device) in [
+            ("nvidia_vulkan_8b", "vulkan"),
+            ("nvidia_cuda_8b", "NVIDIA GeForce RTX 2060 SUPER"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let slot = tmp.path();
+            let job = busy_slot(slot, "8192 MiB, 536 MiB free");
+            usnm_test_support::write_executable(slot.join("llama-server"), "#!/bin/sh\n").unwrap();
+            let init = std::fs::read_to_string(slot.join("init_data.xml")).unwrap();
+            std::fs::write(
+                slot.join("init_data.xml"),
+                init.replace("nvidia_vulkan_8b", class),
+            )
+            .unwrap();
+            save_read_crops(slot, &job, job.crops.len());
+            let mut saved = QwenCheckpoint::load_all_read(slot, &job).unwrap();
+            saved.device = device.into();
+            saved.save(slot).unwrap();
+            write_model_files(slot, &crate::test_support::qwen_models());
+            run_slot_with(slot, None, None).unwrap();
+            assert!(!slot.join(TEMPORARY_EXIT_FILE).exists(), "{class}");
+            let diag = diag_block(&std::fs::read(slot.join(DIAG_FILE)).unwrap());
+            let result: ResultManifest =
+                serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+            assert_eq!(result.outcome, Outcome::Ok, "{class}: {diag}");
+            let readings: Readings =
+                serde_json::from_slice(&std::fs::read(slot.join(READINGS_FILE)).unwrap()).unwrap();
+            assert_eq!(readings.device, device);
+            assert_eq!(readings.readings.len(), job.crops.len());
+        }
+    }
+
+    /// The card is large enough, but something else holds its memory.
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_card_postpones_the_task_and_keeps_its_readings_before_it_ends_no_gpu() {
+        for (saved, secs, max) in [(0, 900, 4), (1, 1800, 24)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let slot = tmp.path();
+            let job = busy_slot(slot, "8192 MiB, 536 MiB free");
+            if saved > 0 {
+                save_read_crops(slot, &job, 1);
+            }
+            let checkpoint = std::fs::read(slot.join(CHECKPOINT_FILE)).ok();
+            for attempt in 1..=max {
+                run_slot_with(slot, None, None).unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(slot.join(TEMPORARY_EXIT_FILE)).unwrap(),
+                    format!(
+                        "{secs}\nGPU memory in use by other programs: 536 MiB free, 7000 MiB \
+                         needed (try {attempt})\n"
+                    )
+                );
+                assert!(!slot.join(FINISH_FILE).exists());
+                assert!(!slot.join(RESULT_FILE).exists());
+                assert!(!slot.join(READINGS_FILE).exists());
+                assert_eq!(std::fs::read(slot.join(CHECKPOINT_FILE)).ok(), checkpoint);
+            }
+            // As if the waits had taken their time.
+            let state = std::fs::read_to_string(slot.join(crate::boinc::GPU_BUSY_FILE)).unwrap();
+            let (since, rest) = state.split_once(' ').unwrap();
+            let since = since.parse::<u64>().unwrap() - max * secs;
+            std::fs::write(
+                slot.join(crate::boinc::GPU_BUSY_FILE),
+                format!("{since} {rest}"),
+            )
+            .unwrap();
+            run_slot_with(slot, None, None).unwrap();
+            assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+            let result: ResultManifest =
+                serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+            assert_eq!(result.outcome, Outcome::NoGpu);
+            let diag = diag_block(&std::fs::read(slot.join(DIAG_FILE)).unwrap());
+            assert!(diag.contains("no more waits"), "{diag}");
+            assert!(diag.contains("536 MiB free; the model needs 7000 MiB"));
+        }
+    }
+
+    /// No wait makes a card larger.
+    #[cfg(unix)]
+    #[test]
+    fn a_card_too_small_for_the_model_ends_no_gpu_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slot = tmp.path();
+        busy_slot(slot, "6144 MiB, 5600 MiB free");
+        run_slot_with(slot, None, None).unwrap();
+        assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+        let result: ResultManifest =
+            serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+        assert_eq!(result.outcome, Outcome::NoGpu);
+    }
+
     /// Windows can block the engine or one of its libraries: nothing reaches stderr then, so the
     /// report must say what happened itself. The outcome stays `no_gpu`, and nothing is postponed.
     #[cfg(unix)]
@@ -2583,6 +2810,11 @@ mod tests {
         run_slot_with(&quit_slot, None, Some(Duration::from_secs(5))).unwrap();
         assert!(!quit_slot.join(FINISH_FILE).exists());
         assert_eq!(std::fs::read(&quit_mmap).unwrap()[0], 0);
+        // The client does not count a quit it asked for, so neither does the app.
+        let starts = || std::fs::read_to_string(quit_slot.join(boinc::STARTS_FILE)).unwrap();
+        assert_eq!(starts().trim(), "0");
+        run_slot_with(&quit_slot, None, Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(starts().trim(), "1");
     }
 
     /// How a scripted `llama-server` answers one request.
