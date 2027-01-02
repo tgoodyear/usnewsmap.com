@@ -5,6 +5,7 @@ fn sauvola() -> Settings {
     Settings {
         psm: 4,
         dpi: 400,
+        preparation: Preparation::None,
         binarisation: Binarisation::Sauvola {
             window_size_milli: 330,
             kfactor_milli: 340,
@@ -68,6 +69,7 @@ fn job() -> Job {
             reading("first", "first", PRODUCTION),
             reading("eng_sauvola", "eng", "sauvola"),
         ],
+        measure_pages: true,
         budget_secs: 21_600,
         page_margin_secs: 43_200,
         reading_margin_secs: 14_400,
@@ -282,7 +284,7 @@ fn settings_outside_their_ranges_are_refused() {
 /// Another language makes the same sum with sorted keys and no spaces.
 #[test]
 fn a_variants_sum_is_that_of_its_canonical_json() {
-    let canonical = r#"{"binarisation":{"sauvola":{"kfactor_milli":340,"window_size_milli":330}},"dpi":400,"hocr":true,"hocr_char_boxes":true,"invert_threshold_milli":0,"psm":4,"tsv":true}"#;
+    let canonical = r#"{"binarisation":{"sauvola":{"kfactor_milli":340,"window_size_milli":330}},"dpi":400,"hocr":true,"hocr_char_boxes":true,"invert_threshold_milli":0,"preparation":"none","psm":4,"tsv":true}"#;
     assert_eq!(sauvola().sha256().unwrap(), sha256(canonical.as_bytes()));
 }
 
@@ -360,6 +362,13 @@ fn unknown_fields_are_refused() {
     let settings = v.pointer_mut("/variants/1/settings").unwrap();
     settings.as_object_mut().unwrap().remove("psm");
     assert!(serde_json::from_value::<Job>(v).is_err());
+    let mut v = serde_json::to_value(job()).unwrap();
+    let settings = v.pointer_mut("/variants/1/settings").unwrap();
+    settings["preparation"] = "flat90".into();
+    assert!(serde_json::from_value::<Job>(v.clone()).is_err());
+    let settings = v.pointer_mut("/variants/1/settings").unwrap();
+    settings.as_object_mut().unwrap().remove("preparation");
+    assert!(serde_json::from_value::<Job>(v).is_err());
 }
 
 #[test]
@@ -387,6 +396,25 @@ fn push(all: &mut Vec<u8>, bytes: &[u8]) -> Packed {
     let (mut packed, gz) = Packed::pack(bytes).unwrap();
     packed.gzip = Span::push(all, &gz);
     packed
+}
+
+fn prepared() -> Prepared {
+    Prepared {
+        sha256: "f".repeat(64),
+        seconds: 0.1 + 0.2,
+    }
+}
+
+fn measures() -> Measures {
+    Measures {
+        capital: Some(33.5),
+        letters: u64::MAX,
+        paper: 0.1 + 0.2,
+        unevenness: 0.1 + 0.2,
+        ink_share: 0.1 + 0.2,
+        contrast: -0.1 - 0.2,
+        stroke: 0.1 + 0.2,
+    }
 }
 
 /// The first page is read, except that `first` failed. The second was not.
@@ -422,6 +450,7 @@ fn result(job: &Job) -> (Result, Vec<u8>, Vec<u8>) {
                 seconds: Some(1.5),
                 cpu_seconds: Some(1.25),
                 peak_rss_kib: None,
+                preparation: None,
             }
         })
         .collect();
@@ -449,6 +478,7 @@ fn result(job: &Job) -> (Result, Vec<u8>, Vec<u8>) {
             .map(|(p, (state, readings))| PageResult {
                 doc_id: p.doc_id.clone(),
                 r#try: p.r#try,
+                measures: (state == PageState::Read).then(measures),
                 state,
                 readings,
             })
@@ -469,7 +499,7 @@ fn a_result_round_trips_and_is_checked_against_its_job() {
     assert_eq!(back, r);
 
     type Change = fn(&mut Result);
-    let bad: [(&str, Change); 20] = [
+    let bad: [(&str, Change); 25] = [
         ("version", |r| r.kind = "trial".into()),
         ("another job", |r| r.job_sha256 = "0".repeat(64)),
         ("engine version", |r| r.engine_version = "5.4.0".into()),
@@ -529,6 +559,24 @@ fn a_result_round_trips_and_is_checked_against_its_job() {
         ("must be null", |r| {
             r.pages[0].readings[0].seconds = Some(0.0)
         }),
+        ("unasked preparation", |r| {
+            r.pages[0].readings[2].preparation = Some(prepared())
+        }),
+        ("out of its range", |r| {
+            r.pages[0].measures.as_mut().unwrap().ink_share = 1.1
+        }),
+        ("out of its range", |r| {
+            r.pages[0].measures.as_mut().unwrap().capital = Some(f64::NAN)
+        }),
+        ("out of its range", |r| {
+            r.pages[0].measures.as_mut().unwrap().stroke = f64::INFINITY
+        }),
+        ("bad scan has no measures", |r| {
+            r.pages[1].measures = Some(measures());
+            r.pages[1].state = PageState::BadScan {
+                detail: "cut".into(),
+            };
+        }),
     ];
     for (says, change) in bad {
         let mut r = r.clone();
@@ -536,12 +584,78 @@ fn a_result_round_trips_and_is_checked_against_its_job() {
         let error = format!("{:#}", r.check(&j).unwrap_err());
         assert!(error.contains(says), "{says}: {error}");
     }
+    let mut unasked = j.clone();
+    unasked.measure_pages = false;
+    let mut other = r.clone();
+    other.job_sha256 = unasked.identity().unwrap();
+    let error = format!("{:#}", other.check(&unasked).unwrap_err());
+    assert!(error.contains("did not ask"), "{error}");
     let mut more = texts.clone();
     more.push(b'x');
     assert!(r.check_bytes(&more, &layouts).is_err());
     let mut other = layouts.clone();
     other[30] ^= 1;
     assert!(r.check_bytes(&texts, &other).is_err());
+}
+
+#[test]
+fn a_preparation_changes_the_sum_and_is_no_parameter_of_tesseract() {
+    let all = [
+        (Preparation::None, "none"),
+        (Preparation::Flat80, "flat80"),
+        (Preparation::Wolf, "wolf"),
+        (Preparation::Clahewolf, "clahewolf"),
+        (Preparation::Bilateral, "bilateral"),
+    ];
+    let mut sums = BTreeSet::new();
+    for (preparation, name) in all {
+        let s = Settings {
+            preparation,
+            ..Settings::production()
+        };
+        s.validate().unwrap();
+        assert_eq!(s.parameters(), Settings::production().parameters());
+        assert_eq!(serde_json::to_value(&s).unwrap()["preparation"], name);
+        assert!(sums.insert(s.sha256().unwrap()));
+    }
+}
+
+#[test]
+fn a_prepared_reading_says_what_was_read() {
+    let mut j = job();
+    let wolf = Settings {
+        preparation: Preparation::Wolf,
+        ..Settings::production()
+    };
+    j.variants[1] = Variant::new("sauvola", wolf).unwrap();
+    let (mut r, ..) = result(&j);
+    let error = r.check(&j).unwrap_err();
+    assert!(format!("{error:#}").contains("without the variant's preparation"));
+    r.pages[0].readings[2].preparation = Some(prepared());
+    r.check(&j).unwrap();
+    for (sha256, seconds) in [("x".into(), 1.0), ("f".repeat(64), f64::NAN)] {
+        let mut r = r.clone();
+        r.pages[0].readings[2].preparation = Some(Prepared { sha256, seconds });
+        assert!(r.check(&j).is_err());
+    }
+    // One that could not be prepared was not read.
+    let last = &mut r.pages[0].readings[2];
+    last.preparation = None;
+    last.outcome = Outcome::NotRead {
+        reason: Reason::Undecoded,
+    };
+    r.check(&j).unwrap();
+}
+
+/// The sum of a picture of three by two pixels, made in another language.
+#[test]
+fn a_forms_sum_covers_its_shape() {
+    let pixels = [0, 1, 2, 253, 254, 255];
+    assert_eq!(
+        Prepared::sum(3, 2, &pixels),
+        "75f692c307183f014bd12bbe1ae4e43d30e1f2bccb41ea9a4903d52b558f4db0"
+    );
+    assert_ne!(Prepared::sum(2, 3, &pixels), Prepared::sum(3, 2, &pixels));
 }
 
 /// A gzip can hold far more than it says.
@@ -571,6 +685,7 @@ fn the_largest_result_fits_its_file() {
             doc_id: p.doc_id.clone(),
             r#try: MAX_TRY,
             state: PageState::Read,
+            measures: Some(measures()),
             readings: j
                 .readings
                 .iter()
@@ -599,6 +714,7 @@ fn the_largest_result_fits_its_file() {
                     seconds: Some(0.1 + 0.2),
                     cpu_seconds: Some(0.1 + 0.2),
                     peak_rss_kib: Some(u64::MAX),
+                    preparation: Some(prepared()),
                 })
                 .collect(),
         })

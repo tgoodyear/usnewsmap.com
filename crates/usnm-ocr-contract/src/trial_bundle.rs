@@ -9,6 +9,7 @@ use crate::trial::{
 };
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 use std::io::Read as _;
 
@@ -86,8 +87,27 @@ pub enum Binarisation {
     },
 }
 
-/// Everything a variant can change. Each is a parameter of Tesseract 5.5.0 and none of them makes
-/// it read or write another file. Its switches for the dictionaries (`load_system_dawg` and
+/// What the worker makes of a page's scan before Tesseract reads it, in
+/// `usnm_boinc::trial::prepare`. Each has fixed values. The form has the scan's size in pixels, so
+/// the boxes of every reading can be compared. Tesseract reads a form as it reads a scan, and so
+/// also makes one that is black and white already black and white again, as [`Settings`] say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Preparation {
+    /// Tesseract gets the scan itself, as production's does.
+    None,
+    /// Divided by the paper's grey, so that the paper is white.
+    Flat80,
+    /// Black and white by Wolf's threshold.
+    Wolf,
+    /// The same after the contrast was evened out (CLAHE).
+    Clahewolf,
+    /// Smoothed, but not across edges.
+    Bilateral,
+}
+
+/// Everything a variant can change. Each but the preparation is a parameter of Tesseract 5.5.0 and
+/// none of them makes it read or write another file. Its switches for the dictionaries (`load_system_dawg` and
 /// `load_freq_dawg`) are left out: 5.5.0 doesn't give them to its LSTM recogniser, so they change
 /// nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +116,7 @@ pub struct Settings {
     /// 3, 4, 6 or 11. Modes 1 and 12 need `osd`, which the image leaves out.
     pub psm: u8,
     pub dpi: u16,
+    pub preparation: Preparation,
     pub binarisation: Binarisation,
     /// `invert_threshold`, in thousandths. 0 never looks for light text on dark.
     pub invert_threshold_milli: u32,
@@ -111,6 +132,7 @@ impl Settings {
         Self {
             psm: 3,
             dpi: 300,
+            preparation: Preparation::None,
             binarisation: Binarisation::Otsu,
             invert_threshold_milli: 700,
             tsv: false,
@@ -262,6 +284,8 @@ pub struct Job {
     pub variants: Vec<Variant>,
     /// The readings of each page, in their order. The first is the control's.
     pub readings: Vec<JobReading>,
+    /// Whether to return the [`Measures`] of each page.
+    pub measure_pages: bool,
     /// The engine time after which no new page is started.
     pub budget_secs: u32,
     /// How long before BOINC's deadline the last new page may start.
@@ -510,6 +534,8 @@ pub enum Reason {
     Killed,
     /// The worker was stopped during the reading each time it started it.
     CutOff,
+    /// The worker could not decode the scan to prepare it. Tesseract has a decoder of its own.
+    Undecoded,
 }
 
 // A unit has at most 90 of these.
@@ -575,6 +601,69 @@ pub struct Reading {
     pub seconds: Option<f64>,
     pub cpu_seconds: Option<f64>,
     pub peak_rss_kib: Option<u64>,
+    /// The form that Tesseract was given. None when the variant prepares none, or when it was not
+    /// made.
+    pub preparation: Option<Prepared>,
+}
+
+/// A prepared form. The form itself is not returned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prepared {
+    /// [`Prepared::sum`].
+    pub sha256: String,
+    /// The time to decode the scan and to make the form. Readings of a page that share a form
+    /// have the same.
+    pub seconds: f64,
+}
+impl Prepared {
+    /// The sha256 of a grey picture: its width and its height, each as 4 bytes with the lowest
+    /// first, and then one byte for each pixel, row by row from the top.
+    pub fn sum(width: u32, height: u32, pixels: &[u8]) -> String {
+        let mut sum = Sha256::new();
+        sum.update(width.to_le_bytes());
+        sum.update(height.to_le_bytes());
+        sum.update(pixels);
+        sum.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+/// What a page's picture is like, measured on the grey scan before any preparation. Ink is what is
+/// darker than four fifths of the mean of the 101 by 101 pixels around it. The paper is the page
+/// without its letters: a closing by a disc of three capitals' height, smoothed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Measures {
+    /// The height of capitals in pixels. None when the page has too few letters to tell.
+    pub capital: Option<f64>,
+    /// The connected parts of the page that look like a letter.
+    pub letters: u64,
+    /// The median grey of the paper, 255 being white.
+    pub paper: f64,
+    /// The standard deviation of the paper's grey.
+    pub unevenness: f64,
+    /// The part of the pixels that is ink.
+    pub ink_share: f64,
+    /// The mean grey of everything but ink, less that of ink.
+    pub contrast: f64,
+    /// The mean width of a stroke in pixels: twice the ink, divided by the pixels along its edge.
+    pub stroke: f64,
+}
+impl Measures {
+    fn check(&self) -> anyhow::Result<()> {
+        let grey = 0.0..=255.0;
+        ensure!(
+            self.capital.is_none_or(|c| (1.0..=1000.0).contains(&c))
+                && grey.contains(&self.paper)
+                && grey.contains(&self.unevenness)
+                && (0.0..=1.0).contains(&self.ink_share)
+                && (-255.0..=255.0).contains(&self.contrast)
+                && self.stroke.is_finite()
+                && self.stroke >= 0.0,
+            "a measure of the picture is out of its range"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -597,6 +686,9 @@ pub struct PageResult {
     /// The job's.
     pub r#try: u32,
     pub state: PageState,
+    /// None when the job asks for none, or when the page was not loaded, or could not be decoded or
+    /// measured.
+    pub measures: Option<Measures>,
     pub readings: Vec<Reading>,
 }
 
@@ -612,7 +704,8 @@ pub struct Result {
     pub engine_base: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_id: Option<u64>,
-    /// The engine time of the unit, also of readings that were cut off.
+    /// The engine time of the unit, also of readings that were cut off, and the time to prepare and
+    /// measure the pages.
     pub engine_seconds: f64,
     /// The job's pages in the job's order.
     pub pages: Vec<PageResult>,
@@ -707,6 +800,14 @@ impl PageResult {
             self.readings.len() == expected,
             "the readings are not those of its state"
         );
+        if let Some(measures) = &self.measures {
+            ensure!(
+                !matches!(self.state, PageState::BadScan { .. }),
+                "a bad scan has no measures"
+            );
+            ensure!(job.measure_pages, "measures that the job did not ask for");
+            measures.check()?;
+        }
         if let Some(control) = self.readings.first() {
             ensure!(
                 match self.state {
@@ -734,6 +835,20 @@ impl Reading {
     fn check(&self, settings: &Settings, ends: &mut (u64, u64)) -> anyhow::Result<()> {
         let name = &self.name;
         check_figures(name, self.seconds, self.cpu_seconds, self.peak_rss_kib)?;
+        let tried = !matches!(self.outcome, Outcome::NotRead { .. });
+        match &self.preparation {
+            Some(p) => ensure!(
+                settings.preparation != Preparation::None
+                    && is_sha256(&p.sha256)
+                    && p.seconds.is_finite()
+                    && p.seconds >= 0.0,
+                "{name}: invalid or unasked preparation"
+            ),
+            None => ensure!(
+                settings.preparation == Preparation::None || !tried,
+                "{name}: read without the variant's preparation"
+            ),
+        }
         match &self.outcome {
             Outcome::Ok {
                 text, tsv, hocr, ..
