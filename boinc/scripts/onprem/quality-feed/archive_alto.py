@@ -7,12 +7,14 @@ Only named regular XML members are read; nothing is extracted as a filesystem pa
 Missing pages are reported, not replaced with empty ALTO.
 """
 import argparse
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import datetime as dt
 import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import sys
 import tarfile
@@ -79,6 +81,41 @@ def is_cached(out, doc, signature):
             and hashlib.sha256(xml.read_bytes()).hexdigest() == previous.get("sha256"))
 
 
+def check_all(call, checks):
+    """{check: call(check)}, CHECK_THREADS at a time. Once one fails, or this run is interrupted, no
+    other begins and the error is raised at once: a read stalled on the disk is left to its daemon
+    thread, where a ThreadPoolExecutor would wait for it. So `call` must only read."""
+    todo, done = deque(checks), queue.SimpleQueue()
+
+    def worker():
+        while True:
+            try:
+                check = todo.popleft()
+            except IndexError:
+                return
+            try:
+                done.put((check, call(check), None))
+            except BaseException as error:
+                done.put((check, None, error))
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(CHECK_THREADS, len(checks)))]
+    results = {}
+    try:
+        for thread in threads:
+            thread.start()
+        for _ in checks:
+            check, result, error = done.get()
+            if error is not None:
+                raise error
+            results[check] = result
+    except BaseException:
+        todo.clear()
+        raise
+    for thread in threads:
+        thread.join()
+    return results
+
+
 def archive_signature(archive):
     info = archive.stat()
     return {"archive": archive.name, "archive_bytes": info.st_size, "archive_mtime_ns": info.st_mtime_ns}
@@ -127,9 +164,7 @@ def extract(pages, archives, out, max_seconds=1800):
               for (batch, version), docs in sorted(groups.items())}
     signatures = {archive: archive_signature(archive) for archive in groups if archive.is_file()}
     checks = [(archive, doc) for archive in signatures for doc in groups[archive]]
-    with ThreadPoolExecutor(CHECK_THREADS) as pool:
-        cached = dict(zip(checks, pool.map(
-            lambda check: is_cached(out, check[1], signatures[check[0]]), checks)))
+    cached = check_all(lambda check: is_cached(out, check[1], signatures[check[0]]), checks)
     stop, failed, admission = threading.Event(), threading.Event(), threading.Lock()
     wanted, scans, running = {}, {}, set()
 

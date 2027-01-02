@@ -496,7 +496,7 @@ class ParallelReadTest(unittest.TestCase):
         with mock.patch.object(qwen_submit, "in_threads", reject_after_reading):
             self.assertEqual(qwen_submit.walk_held(self.root)[1], {"rejected-page", "rejected-unit"})
 
-    def scandir_with(self, name, error):
+    def scandir_with(self, name, error, link_error=None):
         """os.scandir, on a file system that gives no entry types and fails to look up `name`."""
         real = os.scandir
 
@@ -508,6 +508,11 @@ class ParallelReadTest(unittest.TestCase):
                 if self.name == name:
                     raise error
                 return self.entry.is_dir(**how)
+
+            def is_symlink(self):
+                if self.name == name and link_error:
+                    raise link_error
+                return self.entry.is_symlink()
 
         @contextlib.contextmanager
         def scandir(directory):
@@ -523,6 +528,20 @@ class ParallelReadTest(unittest.TestCase):
         for name in ("p20", "p00-file", "pages"):
             with self.subTest(name=name), self.scandir_with(name, PermissionError(errno.EACCES, "denied")):
                 self.assertEqual(qwen_submit.find_jobs(self.root), paths)
+
+    def test_an_entry_of_unknown_type_that_is_a_link_is_not_entered(self):
+        paths = sorted(self.root.glob("**/qwen.json"))
+        (self.root / "pages/link").symlink_to(self.root / "units", target_is_directory=True)
+        with self.scandir_with("link", PermissionError(errno.EACCES, "denied")), \
+                self.assertNoLogs(level="WARNING"):
+            self.assertEqual(qwen_submit.find_jobs(self.root), paths)
+
+    def test_an_entry_that_may_be_a_link_is_skipped_with_a_warning(self):
+        paths = [p for p in sorted(self.root.glob("**/qwen.json")) if p.parent.name != "p20"]
+        denied = PermissionError(errno.EACCES, "denied")
+        with self.scandir_with("p20", denied, denied), self.assertLogs(level="WARNING") as logs:
+            self.assertEqual(qwen_submit.find_jobs(self.root), paths)
+        self.assertRegex(logs.output[0], "1 directories.*pages")
 
     def test_a_failing_share_raises_rather_than_shorten_the_list(self):
         for code in (errno.EIO, errno.ESTALE, errno.ETIMEDOUT):

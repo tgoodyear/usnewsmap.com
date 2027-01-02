@@ -2235,6 +2235,34 @@ class ArchiveTest(unittest.TestCase):
             self.assertTrue(leaving.is_set())
             opened.assert_not_called()
 
+    def test_a_failed_or_interrupted_check_does_not_wait_for_a_stalled_one(self):
+        for error in (json.JSONDecodeError("damaged", "", 0), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__):
+                stalled, release, begun = threading.Event(), threading.Event(), []
+                self.addCleanup(release.set)
+
+                def check(n):
+                    begun.append(n)
+                    if n == 0:
+                        stalled.set()
+                        release.wait(30)
+                    elif n == 1:
+                        stalled.wait(30)
+                        raise error
+                    else:
+                        release.wait(30)
+                before = set(threading.enumerate())
+                with self.assertRaises(type(error)):
+                    archive.check_all(check, range(100))
+                left = set(threading.enumerate()) - before
+                self.assertFalse(release.is_set())
+                self.assertTrue(left and all(thread.daemon for thread in left))
+                release.set()
+                for thread in left:
+                    thread.join(30)
+                # The thread of the failed check may have taken one more before the rest were dropped.
+                self.assertLessEqual(len(begun), archive.CHECK_THREADS + 1)
+
     def test_a_damaged_receipt_still_raises(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

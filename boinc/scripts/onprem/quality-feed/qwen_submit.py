@@ -168,7 +168,10 @@ def look_in(directory):
         try:
             folder = entry.is_dir(follow_symlinks=False)
         except PermissionError:
-            folder = True  # unknown: look in it, and go on with the entries beside it
+            try:
+                folder = not entry.is_symlink()  # unknown: look in it, unless it is a link
+            except SKIPPED:
+                folder, hidden = False, True
         except (FileNotFoundError, NotADirectoryError):
             folder = False  # gone, or `directory` itself was replaced by a file
         if folder:
