@@ -14,6 +14,8 @@ const STUB: &str = r#"#!/usr/bin/env python3
 import http.server, json, os, sys, time
 state, restarted = "__STATE__", "__RESTARTED__"
 port = int(sys.argv[sys.argv.index("--port") + 1])
+# A port that another process took ends the stub here, before it counts as launched.
+server = http.server.ThreadingHTTPServer(("127.0.0.1", port), http.server.BaseHTTPRequestHandler)
 launch_file = os.path.join(state, "launches")
 n = int(open(launch_file).read()) + 1 if os.path.exists(launch_file) else 1
 open(launch_file, "w").write(str(n))
@@ -44,7 +46,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(out))); self.send_header("Connection", "close"); self.end_headers()
         self.wfile.write(out)
 
-http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+server.RequestHandlerClass = H
+server.serve_forever()
 "#;
 
 fn python_available() -> bool {
@@ -85,6 +88,8 @@ const REFUSE_STUB: &str = r#"#!/usr/bin/env python3
 import http.server, json, os, sys
 state, status = "__STATE__", int("__STATUS__")
 port = int(sys.argv[sys.argv.index("--port") + 1])
+# A port that another process took ends the stub here, before it counts as launched.
+server = http.server.ThreadingHTTPServer(("127.0.0.1", port), http.server.BaseHTTPRequestHandler)
 launch_file = os.path.join(state, "launches")
 n = int(open(launch_file).read()) + 1 if os.path.exists(launch_file) else 1
 open(launch_file, "w").write(str(n))
@@ -118,7 +123,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(out))); self.send_header("Connection", "close"); self.end_headers()
         self.wfile.write(out)
 
-http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+server.RequestHandlerClass = H
+server.serve_forever()
 "#;
 
 /// [`staged`], with [`REFUSE_STUB`] answering `status` to the first crop.
@@ -260,6 +266,8 @@ const POISON_STUB: &str = r#"#!/usr/bin/env python3
 import http.server, json, os, sys
 state = "__STATE__"
 port = int(sys.argv[sys.argv.index("--port") + 1])
+# A port that another process took ends the stub here, before it counts as launched.
+server = http.server.ThreadingHTTPServer(("127.0.0.1", port), http.server.BaseHTTPRequestHandler)
 poison = open(os.path.join(state, "poison"), "rb").read()
 open(os.path.join(state, "log"), "a").write("launch\n")
 
@@ -285,7 +293,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(out))); self.send_header("Connection", "close"); self.end_headers()
         self.wfile.write(out)
 
-http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+server.RequestHandlerClass = H
+server.serve_forever()
 "#;
 
 /// Makes `stub` the slot's server, and the crop `wide`, 41 px wide, the one it does not survive.
@@ -738,7 +747,8 @@ fn the_checkpoint_is_kept_until_the_result_is_written() {
     let (result, readings, _) = read_result(&slot);
     assert_eq!(result.outcome, Outcome::Ok);
     assert_eq!(readings.readings, cp.readings);
-    assert_eq!(launches(&state), before + 1);
+    // Nothing was left to ask a server.
+    assert_eq!(launches(&state), before);
     assert!(!slot.join(CHECKPOINT_FILE).exists());
 }
 
@@ -820,6 +830,78 @@ fn a_crop_that_hangs_is_left_out_however_often_the_task_is_ended() {
     assert_eq!(result.outcome, Outcome::Ok);
     assert_eq!(readings.refused, [job.crops[WIDE].id.clone()]);
     assert_eq!(requests(), 5 + 1 + 286);
+}
+
+/// A task that had read everything before it was ended gives its result from the checkpoint,
+/// though its server no longer starts: a unit read crop by crop and a page-mode one.
+#[test]
+fn a_complete_checkpoint_needs_no_server() {
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_a, crops, _) = staged("text");
+    write_qwen_unit(&crops);
+    let (_b, page, _) = staged_page("long", 9, 3);
+    for (slot, read, refused) in [(crops, 2, 0), (page, 8, 1)] {
+        // BOINC's link to the output file leads through a plain file: it cannot be written.
+        std::fs::write(slot.join("blocked"), "").unwrap();
+        let link = "<soft_link>blocked/readings.json</soft_link>\n";
+        std::fs::write(slot.join(READINGS_FILE), link).unwrap();
+        run_slot_with(&slot, None, Some(Duration::from_secs(120))).unwrap_err();
+        std::fs::remove_file(slot.join(READINGS_FILE)).unwrap();
+
+        let broken = "#!/bin/sh\necho no device >&2\nexit 1\n";
+        usnm_test_support::write_executable(slot.join("llama-server"), broken).unwrap();
+        run_slot_with(&slot, None, Some(Duration::from_secs(120))).unwrap();
+        let (result, readings, diag) = read_result(&slot);
+        assert_eq!(result.outcome, Outcome::Ok);
+        assert_eq!(
+            (readings.readings.len(), readings.refused.len()),
+            (read, refused)
+        );
+        let bytes = std::fs::read(slot.join(READINGS_FILE)).unwrap();
+        result.check(&bytes, diag.as_bytes()).unwrap();
+        assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+    }
+}
+
+/// Regions that finish soon after another are written together, and none is missing at the end.
+#[test]
+fn page_mode_does_not_write_the_checkpoint_for_every_region() {
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    // One region at a time, of which the last in reading order is over its budget.
+    let (_tmp, slot, _) = staged_page("long", 9, 1);
+    let blocked = slot.join("blocked");
+    std::fs::write(&blocked, "").unwrap();
+    let link = "<soft_link>blocked/readings.json</soft_link>\n";
+    std::fs::write(slot.join(READINGS_FILE), link).unwrap();
+    crate::checkpoint::TEST_SAVE_EVERY.set(Some((HOUR, HOUR)));
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let seen = std::thread::scope(|s| {
+        let watch = s.spawn(|| {
+            let mut seen = std::collections::BTreeSet::new();
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                seen.extend(
+                    page_checkpoint(&slot).map(|cp| cp.readings.len() + cp.crop_errors.len()),
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            seen
+        });
+        let end = run_slot_with(&slot, None, Some(Duration::from_secs(120)));
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        end.unwrap_err();
+        watch.join().unwrap()
+    });
+    crate::checkpoint::TEST_SAVE_EVERY.set(None);
+    // The first region finished is written at once; the eight after it wait for the end.
+    assert!(seen.is_subset(&[1, 9].into()), "{seen:?}");
+    let cp = page_checkpoint(&slot).unwrap();
+    assert_eq!((cp.readings.len(), cp.crop_errors.len()), (8, 1));
 }
 
 /// A resumed task whose server does not start asks to be restarted and keeps what it has read,
@@ -1041,6 +1123,8 @@ const PAGE_STUB: &str = r#"#!/usr/bin/env python3
 import http.server, json, os, sys, threading, time
 state, mode = "__STATE__", "__MODE__"
 port = int(sys.argv[sys.argv.index("--port") + 1])
+# A port that another process took ends the stub here, before it counts as launched.
+server = http.server.ThreadingHTTPServer(("127.0.0.1", port), http.server.BaseHTTPRequestHandler)
 parallel = int(sys.argv[sys.argv.index("--parallel") + 1])
 launch_file = os.path.join(state, "launches")
 n = int(open(launch_file).read()) + 1 if os.path.exists(launch_file) else 1
@@ -1088,7 +1172,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(out))); self.send_header("Connection", "close"); self.end_headers()
         self.wfile.write(out)
 
-http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+server.RequestHandlerClass = H
+server.serve_forever()
 "#;
 
 /// A staged page-mode unit of `regions` regions whose `llama-server` is [`PAGE_STUB`].

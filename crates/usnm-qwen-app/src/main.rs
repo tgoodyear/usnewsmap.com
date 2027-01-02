@@ -728,7 +728,12 @@ fn run_crops(
     let start_clock = ActiveClock::start(control, 0);
     let mut gpu_load_ms = 0u64;
     let mut load_ms = 0;
-    let mut llama = match existing_port {
+    let saved = QwenCheckpoint::load_valid(work, &l.job, &model.name, &gpu.device_label);
+    // A task ended after its last crop and before its result was written has nothing left to ask a
+    // server, so one that no longer starts costs it nothing.
+    let all_saved = (saved.as_ref())
+        .is_some_and(|cp| cp.readings.len() + cp.crop_errors.len() == l.job.crops.len());
+    let mut llama = match existing_port.or(all_saved.then_some(0)) {
         Some(p) => Llama {
             srv: None,
             port: p,
@@ -783,13 +788,7 @@ fn run_crops(
                         } else {
                             exit_budget(l.job.crops.len())
                         };
-                        let cp = QwenCheckpoint::load_valid(
-                            work,
-                            &l.job,
-                            &model.name,
-                            &gpu.device_label,
-                        );
-                        if start_failed(work, cp, diag, &e, budget) {
+                        if start_failed(work, saved, diag, &e, budget) {
                             return None;
                         }
                     }
@@ -808,11 +807,13 @@ fn run_crops(
     };
 
     let started = Instant::now();
-    let mut cp = match QwenCheckpoint::load_valid(work, &l.job, &model.name, &gpu.device_label) {
+    let mut cp = match saved {
         Some(mut existing) => {
             // The last run's GPU time, as far as it was saved, joins the earlier runs'.
             existing.gpu_ms += std::mem::take(&mut existing.run_ms);
-            if (existing.restart_log.last()).is_some_and(|n| n.starts_with(SERVER_START_NOTE)) {
+            if !all_saved
+                && (existing.restart_log.last()).is_some_and(|n| n.starts_with(SERVER_START_NOTE))
+            {
                 // It has started now: a later failure to start counts from one again.
                 existing.log_note("the server started");
             }

@@ -222,6 +222,49 @@ class DaemonConfig(unittest.TestCase):
                                  "usnm_ocr_check", "usnm_quality_check", "usnm_quality_compare", "usnm_qwen_check",
                                  "usnm_qwen_compare"])
 
+    def test_qwen_compare_wrapper_names_the_project_under_every_rule(self):
+        # A benchmark pair settles only against its staged job, which the validator finds in the project.
+        source = (Path(__file__).parents[1] / "images/bridge/usnm_qwen_compare").read_text()
+        files = [f"f{i}" for i in range(6)]
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve()
+            for name in ("bin", "qwen", "tmp_host"):
+                (project / name).mkdir()
+            wrapper, binary = project / "bin/usnm_qwen_compare", project / "bin/usnm-boinc"
+            wrapper.write_text(source)
+            wrapper.chmod(0o755)
+
+            def run(known, **rules):
+                binary.write_text('#!/bin/sh\ncase "$*" in *--help) echo "%s" ;; *) printf "%%s\\n" "$@" ;; esac\n'
+                                  % known)
+                binary.chmod(0o755)
+                for name in ("validator-rule", "bundle-verdict", "page-mode-rule"):
+                    path = project / "qwen" / name
+                    path.unlink(missing_ok=True)
+                    if name.replace("-", "_") in rules:
+                        path.write_text(rules[name.replace("-", "_")] + "\n")
+                done = subprocess.run([str(wrapper), *files], cwd=project / "tmp_host", check=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                return done.stdout.splitlines()
+
+            logs = ["--log", f"{project}/qwen/pairs.jsonl", "--pages", f"{project}/qwen/pages"]
+            base = ["qwen", "compare", "--files", *files[:3], "--files2", *files[3:], *logs]
+            known = "--bundle-verdict --page-rule --project"
+            named = [*base, "--project", str(project)]
+            page_v1 = ["--bundle-verdict", "page-v1"]
+            crop = ["--rule", "crop-consensus-v2", "--crop-states", f"{project}/qwen/crop-states"]
+            self.assertEqual(run(known), named)
+            self.assertEqual(run(known, bundle_verdict="page-v1"), [*named, *page_v1])
+            self.assertEqual(run(known, validator_rule="strict-v2", bundle_verdict="page-v1"),
+                             [*named, *page_v1, "--rule", "strict-v2"])
+            self.assertEqual(
+                run(known, validator_rule="crop-consensus-v2", bundle_verdict="page-v1",
+                    page_mode_rule="page-blocks-v1"),
+                [*named, "--page-rule", "page-blocks-v1", *page_v1, *crop])
+            # A binary from before these options is called without them.
+            self.assertEqual(run("", validator_rule="crop-consensus-v2", bundle_verdict="page-v1",
+                                 page_mode_rule="page-blocks-v1"), [*base, *crop])
+
     def test_db_purge_runs_continuously_with_thirty_day_retention_and_bounded_exports(self):
         root = ET.parse(Path(__file__).with_name("config.xml.template"))
         commands = [

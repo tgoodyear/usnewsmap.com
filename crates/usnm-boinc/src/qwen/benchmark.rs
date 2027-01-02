@@ -1451,7 +1451,7 @@ mod tests {
                     log: Some(&tmp.path().join("pairs.jsonl")),
                     pages: Some(&tmp.path().join("pages")),
                     crop_states: Some(&tmp.path().join("states")),
-                    guard_job: None,
+                    guard_job: Some(&dir.join(crate::qwen::JOB_FILE)),
                 },
             )
         };
@@ -1516,7 +1516,9 @@ mod tests {
             spool_refusing(&spool, job, Outcome::Ok, &texts, &refused);
             outputs().map(|n| spool.join(format!("{}__file_{n}", job.workunit())))
         };
-        let judge = |a: &[PathBuf], b: &[PathBuf], bundle_verdict| {
+        let judge = |job: &Job, a: &[PathBuf], b: &[PathBuf], bundle_verdict| {
+            let path = tmp.path().join("job.json");
+            std::fs::write(&path, serde_json::to_vec(job).unwrap()).unwrap();
             [(a, b), (b, a)].map(|(a, b)| {
                 compare_with(
                     a,
@@ -1528,7 +1530,7 @@ mod tests {
                         log: None,
                         pages: Some(&tmp.path().join("pages")),
                         crop_states: None,
-                        guard_job: None,
+                        guard_job: Some(&path),
                     },
                 )
                 .is_ok()
@@ -1536,17 +1538,23 @@ mod tests {
         };
         let whole = host(&long, "whole", &[], &[]);
         let one = host(&long, "one", &[7], &[]);
-        assert_eq!(judge(&whole, &one, BundleVerdict::Unit), [false; 2]);
-        assert_eq!(judge(&whole, &one, BundleVerdict::PageV1), [true; 2]);
+        assert_eq!(judge(&long, &whole, &one, BundleVerdict::Unit), [false; 2]);
+        assert_eq!(judge(&long, &whole, &one, BundleVerdict::PageV1), [true; 2]);
         // Two of 300 may be left out on each side, not necessarily the same ones.
         let two = host(&long, "two", &[8, 9], &[]);
-        assert_eq!(judge(&two, &one, BundleVerdict::PageV1), [true; 2]);
+        assert_eq!(judge(&long, &two, &one, BundleVerdict::PageV1), [true; 2]);
         let three = host(&long, "three", &[7, 8, 9], &[]);
-        assert_eq!(judge(&whole, &three, BundleVerdict::PageV1), [false; 2]);
-        assert_eq!(judge(&one, &three, BundleVerdict::PageV1), [true; 2]);
+        assert_eq!(
+            judge(&long, &whole, &three, BundleVerdict::PageV1),
+            [false; 2]
+        );
+        assert_eq!(judge(&long, &one, &three, BundleVerdict::PageV1), [true; 2]);
         // A crop that is missing and not listed still fails the pair.
         let silent = host(&long, "silent", &[], &[7]);
-        assert_eq!(judge(&whole, &silent, BundleVerdict::PageV1), [false; 2]);
+        assert_eq!(
+            judge(&long, &whole, &silent, BundleVerdict::PageV1),
+            [false; 2]
+        );
 
         // Crops both hosts refused count towards the unit, so what is left has to be half of it,
         // also where every reading agrees.
@@ -1555,24 +1563,30 @@ mod tests {
             host(&long, "most-a", &most, &[]),
             host(&long, "most-b", &most, &[]),
         );
-        assert_eq!(judge(&a, &b, BundleVerdict::PageV1), [false; 2]);
-        assert_eq!(judge(&a, &b, BundleVerdict::Unit), [true; 2]);
+        assert_eq!(judge(&long, &a, &b, BundleVerdict::PageV1), [false; 2]);
+        assert_eq!(judge(&long, &a, &b, BundleVerdict::Unit), [true; 2]);
         let (a, b) = (
             host(&long, "half-a", &most[..150], &[]),
             host(&long, "half-b", &most[..150], &[]),
         );
-        assert_eq!(judge(&a, &b, BundleVerdict::PageV1), [true; 2]);
+        assert_eq!(judge(&long, &a, &b, BundleVerdict::PageV1), [true; 2]);
 
         // A unit within the released versions' limits is judged as before.
         let (a, b) = (
             host(&short, "most-a", &most, &[]),
             host(&short, "most-b", &most, &[]),
         );
-        assert_eq!(judge(&a, &b, BundleVerdict::PageV1), [true; 2]);
+        assert_eq!(judge(&short, &a, &b, BundleVerdict::PageV1), [true; 2]);
         let whole = host(&short, "whole", &[], &[]);
         let one = host(&short, "one", &[7], &[]);
-        assert_eq!(judge(&whole, &whole, BundleVerdict::PageV1), [true; 2]);
-        assert_eq!(judge(&whole, &one, BundleVerdict::PageV1), [false; 2]);
+        assert_eq!(
+            judge(&short, &whole, &whole, BundleVerdict::PageV1),
+            [true; 2]
+        );
+        assert_eq!(
+            judge(&short, &whole, &one, BundleVerdict::PageV1),
+            [false; 2]
+        );
     }
 
     /// Stages one crop per letter of `sources`, each letter a source with its own attribution of

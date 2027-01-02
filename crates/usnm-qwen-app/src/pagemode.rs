@@ -553,6 +553,14 @@ impl Shared<'_, '_> {
         (self.saver.lock().unwrap()).changed_now(cp, self.work, now);
     }
 
+    /// Writes the checkpoint, which changed, with the time used so far, if the last write is long
+    /// enough ago. What is left is written as the next requests run, or when the reading ends.
+    fn save_soon(&self, cp: &mut QwenCheckpoint) {
+        cp.run_ms = self.load_cost_ms + self.clock.this_run_ms();
+        cp.elapsed_ms = self.clock.total_ms();
+        self.saver.lock().unwrap().changed(cp, self.work);
+    }
+
     fn wait_while_suspended(&self) {
         wait_while_suspended(self.control, || {
             let mut cp = self.cp.lock().unwrap();
@@ -802,7 +810,7 @@ fn worker(sh: &Shared<'_, '_>) {
                     cp.crop_errors.push(crop.id.clone());
                     // The reading is discarded; what it cost is not.
                     cp.discarded_tokens.insert(crop.id.clone(), tokens);
-                    sh.save_now(&mut cp);
+                    sh.save_soon(&mut cp);
                     let done = cp.readings.len() + cp.crop_errors.len();
                     let frac = done as f64 / sh.total.max(1) as f64;
                     let _ = write_atomic(
@@ -836,7 +844,7 @@ fn worker(sh: &Shared<'_, '_>) {
                     .store(used + reading_json_len(&reading), Ordering::SeqCst);
                 cp.generation_metadata.insert(crop.id.clone(), metadata);
                 cp.readings.push(reading);
-                sh.save_now(&mut cp);
+                sh.save_soon(&mut cp);
                 // The checkpoint stays locked until the progress is written, so two readers
                 // finishing together do not write the same file at once or out of order.
                 if let Some(dev) = sh.gpu.cuda_device {
