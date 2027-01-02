@@ -729,8 +729,9 @@ fn consensus_vote(
     )
 }
 
-/// Under a rule that judges crop by crop, how many pages agree: those the page verdict passes, with
-/// a crop in the rule's own `agree` state and none that it found looped or read differently.
+/// Under a rule that judges crop by crop, how many pages agree: those with a crop in the rule's own
+/// `agree` state and none that it found looped or read differently. The page verdict itself is not
+/// asked: it compares words, and this rule may have compared characters.
 fn consensus_pages(judged: &super::consensus::Judged, pages: &[qwen::PageAgreement]) -> usize {
     use super::consensus::CropState;
     let states: std::collections::HashMap<&str, CropState> = (judged.crops.iter())
@@ -742,7 +743,7 @@ fn consensus_pages(judged: &super::consensus::Judged, pages: &[qwen::PageAgreeme
             let has = |state| {
                 (p.crops.iter()).any(|c| states.get(c.id.as_str()).is_some_and(|s| *s == state))
             };
-            p.agree && has(CropState::Agree) && !has(CropState::Looped) && !has(CropState::Disagree)
+            has(CropState::Agree) && !has(CropState::Looped) && !has(CropState::Disagree)
         })
         .count()
 }
@@ -1746,6 +1747,37 @@ pub(crate) mod tests {
             }
         };
         unit("pages-no-words", (4, 2), &no_words, &no_words).unwrap_err();
+        // A page of 2 crops alike in their characters but not in their words, beside a page of 4
+        // read differently: the first counts, and is half of the pages.
+        let uneven = |tag: &str, other: &str| {
+            let host = |side: &str, small: &str, large: &str| {
+                let texts: Vec<(String, &str)> = (0..6)
+                    .map(|i| {
+                        let (page, text) = if i < 2 { (0, small) } else { (1, large) };
+                        let id = format!("sample-synthetic-public_public-{page:03}:c{i:03}");
+                        (id, text)
+                    })
+                    .collect();
+                let refs: Vec<(&str, &str)> = texts.iter().map(|(i, t)| (&**i, *t)).collect();
+                let files = write_crops(tmp.path(), &format!("{tag}-{side}"), &refs, Some(6));
+                (files, texts.into_iter().map(|t| t.0).collect::<Vec<_>>())
+            };
+            let (a, ids) = host("a", "abcdefghij klmnopqrst", LONG_A);
+            let (b, _) = host("b", other, LONG_B);
+            let job = job_of(tmp.path(), &format!("{tag}-a"), &a, &ids);
+            let opts = Compare {
+                min_dice: 0.7,
+                rule: Rule::CropConsensusV2,
+                bundle_verdict: BundleVerdict::PageV1,
+                log: None,
+                pages: Some(tmp.path()),
+                crop_states: Some(tmp.path()),
+                guard_job: Some(&job),
+            };
+            compare_with(&a, &b, opts).map_err(|e| e.to_string())
+        };
+        uneven("pages-characters", "abcdefghix klmnopqrsx").unwrap();
+        uneven("pages-unlike", "zyxwvutsrq ponmlkjihg").unwrap_err();
     }
 
     /// `files` as a result that ran out of time.
