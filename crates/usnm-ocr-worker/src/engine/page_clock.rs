@@ -17,6 +17,12 @@ const TICK: Duration = Duration::from_secs(1);
 /// the worker late can't hide much running time.
 const MAX_STEP: Duration = Duration::from_secs(5);
 
+/// [`PageClock::fine`]'s look, and what it counts for a pause.
+const FINE_TICK: Duration = Duration::from_millis(100);
+/// A longer gap between two of [`PageClock::fine`]'s looks is a pause. BOINC's shortest is a
+/// second: it holds a task to its share of the CPU time by pausing it for whole seconds.
+const FINE_GAP: Duration = Duration::from_millis(500);
+
 /// Why a page's time ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Over {
@@ -50,6 +56,7 @@ pub struct PageClock {
     /// With a value, `limit` is running time and this bounds the page by the system's clock.
     /// Without one, `limit` is by the system's clock.
     wall: Option<Duration>,
+    fine: bool,
     started: Instant,
     seen: Mutex<Seen>,
 }
@@ -60,6 +67,7 @@ impl PageClock {
         Self {
             limit,
             wall,
+            fine: false,
             started: now,
             seen: Mutex::new(Seen {
                 at: now,
@@ -68,8 +76,18 @@ impl PageClock {
         }
     }
 
+    /// A clock that leaves one-second pauses out too: each adds [`FINE_TICK`]. Only time spent
+    /// in [`Self::within`] is counted right, and only when `work` doesn't block its thread: a
+    /// gap of more than [`FINE_GAP`] without a look is taken for a pause.
+    pub fn fine(limit: Duration, wall: Duration) -> Self {
+        Self {
+            fine: true,
+            ..Self::new(limit, Some(wall))
+        }
+    }
+
     /// The time that `limit` counts, up to now. With a wall limit, a pause adds at most
-    /// [`MAX_STEP`].
+    /// [`MAX_STEP`], or [`FINE_TICK`] on a [`Self::fine`] clock.
     pub fn running(&self) -> Duration {
         self.look(Instant::now())
     }
@@ -79,6 +97,7 @@ impl PageClock {
         let gap = now.saturating_duration_since(seen.at);
         seen.at = now;
         seen.running += match self.wall {
+            Some(_) if self.fine && gap > FINE_GAP => FINE_TICK,
             Some(_) => gap.min(MAX_STEP),
             None => gap,
         };
@@ -108,6 +127,7 @@ impl PageClock {
         loop {
             let left = self.left()?;
             let wait = match self.wall {
+                Some(_) if self.fine => left.min(FINE_TICK),
                 Some(_) => left.min(TICK),
                 None => left,
             };
@@ -210,5 +230,44 @@ mod tests {
         };
         assert_eq!(over, Over::Limit(LIMIT));
         assert_eq!(started.elapsed(), LIMIT);
+    }
+
+    /// `secs` seconds of running, with a pause of a second after each, as at a CPU limit of 50%.
+    async fn every_other_second(secs: u64) {
+        for _ in 0..secs {
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fine_clock_leaves_one_second_pauses_out() {
+        let limit = Duration::from_secs(300);
+        let clock = PageClock::fine(limit, WALL);
+        assert_eq!(clock.within(every_other_second(250)).await, Ok(()));
+        let ran = clock.running();
+        assert!(
+            (Duration::from_secs(250)..=Duration::from_secs(276)).contains(&ran),
+            "{ran:?}"
+        );
+        // The other clock counts the pauses too.
+        let clock = PageClock::new(limit, Some(WALL));
+        let over = clock.within(every_other_second(250)).await;
+        assert_eq!(over, Err(Over::Limit(limit)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fine_clock_still_ends_slow_and_forgotten_work() {
+        let limit = Duration::from_secs(300);
+        let clock = PageClock::fine(limit, WALL);
+        let started = Instant::now();
+        let over = clock.within(work(400)).await;
+        assert_eq!(over, Err(Over::Limit(limit)));
+        assert!(started.elapsed() < limit + TICK);
+        let clock = PageClock::fine(limit, WALL);
+        let over = paused(&clock, 200, 10, WALL).await;
+        assert_eq!(over, Err(Over::Wall(WALL)));
     }
 }

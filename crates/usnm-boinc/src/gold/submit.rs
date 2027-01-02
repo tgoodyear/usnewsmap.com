@@ -207,7 +207,7 @@ pub fn create_work_args(
         "--rsc_fpops_est",
         "5e12",
         "--rsc_fpops_bound",
-        "1e15",
+        "1e14",
         "--rsc_memory_bound",
         "1610612736",
         "--rsc_disk_bound",

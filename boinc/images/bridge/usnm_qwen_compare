@@ -41,12 +41,20 @@ if [ -f "$dir/page-mode-rule" ]; then
   # An empty file (no line to read) switches the one rule there is on.
   [ -n "$page_rule" ] || page_rule=page-blocks-v1
 fi
+help="$("$bin" qwen compare --help 2>/dev/null)"
+knows() { case "$help" in *"$1"*) ;; *) return 1 ;; esac; }
+set -- --files "$1" "$2" "$3" --files2 "$4" "$5" "$6" --log "$dir/pairs.jsonl" --pages "$dir/pages"
+# The unit's qwen.json, in the project's download tree: a pair of a benchmark unit settles only
+# against the crops of its job, and the page rule reads page_mode there.
+if knows --project; then
+  set -- "$@" --project "$(cd .. && pwd)"
+fi
 case "$page_rule" in
   page-blocks-v1)
     if [ "$rule" != crop-consensus-v2 ]; then
       echo "usnm_qwen_compare: page-blocks-v1 needs the crop-consensus-v2 rule; using $rule" >&2
-    elif "$bin" qwen compare --help 2>/dev/null | grep -q -- --page-rule; then
-      set -- "$@" --page-rule page-blocks-v1 --project "$(cd .. && pwd)"
+    elif knows --page-rule; then
+      set -- "$@" --page-rule page-blocks-v1
     else
       echo "usnm_qwen_compare: $bin does not know --page-rule; using $rule" >&2
     fi ;;
@@ -55,7 +63,7 @@ case "$page_rule" in
 esac
 case "$bundle" in
   page-v1)
-    if "$bin" qwen compare --help 2>/dev/null | grep -q -- --bundle-verdict; then
+    if knows --bundle-verdict; then
       set -- "$@" --bundle-verdict page-v1
     else
       echo "usnm_qwen_compare: $bin does not know --bundle-verdict; using unit" >&2
@@ -64,15 +72,9 @@ case "$bundle" in
   *) echo "usnm_qwen_compare: unknown bundle verdict '$bundle' in $dir/bundle-verdict; using unit" >&2 ;;
 esac
 case "$rule" in
-  crop-consensus-v2)
-    exec "$bin" qwen compare --files "$1" "$2" "$3" --files2 "$4" "$5" "$6" \
-      --log "$dir/pairs.jsonl" --pages "$dir/pages" \
-      --rule crop-consensus-v2 --crop-states "$dir/crop-states" ${7:+"$7"} ${8:+"$8"} ${9:+"$9"} ${10:+"${10}"} ${11:+"${11}"} ${12:+"${12}"} ;;
-  strict-v2)
-    exec "$bin" qwen compare --files "$1" "$2" "$3" --files2 "$4" "$5" "$6" \
-      --log "$dir/pairs.jsonl" --pages "$dir/pages" --rule strict-v2 ${7:+"$7"} ${8:+"$8"} ;;
+  crop-consensus-v2) set -- "$@" --rule crop-consensus-v2 --crop-states "$dir/crop-states" ;;
+  strict-v2) set -- "$@" --rule strict-v2 ;;
   strict-v1) ;;
   *) echo "usnm_qwen_compare: unknown rule '$rule' in $dir/validator-rule; using strict-v1" >&2 ;;
 esac
-exec "$bin" qwen compare --files "$1" "$2" "$3" --files2 "$4" "$5" "$6" \
-  --log "$dir/pairs.jsonl" --pages "$dir/pages" ${7:+"$7"} ${8:+"$8"}
+exec "$bin" qwen compare "$@"

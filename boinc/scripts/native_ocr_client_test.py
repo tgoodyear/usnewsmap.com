@@ -10,6 +10,10 @@ the client runs the build as an anonymous-platform app (`app_info.xml`). Scenari
 - restart: the client is stopped mid-bundle and started again. The task resumes from its
   checkpoint and doesn't read the finished pages twice.
 - wrong-build: the unit names another build, and the task fails without reading a page.
+
+`--cpu-limit N` sets the client's "use at most N% of CPU time", which suspends the task for a second
+at a time: one in every 100 at 99%, every other one at 50%. `--unit DIR` runs a gold unit made by
+`run-native-challenge.sh --unit-only` in place of scans.
 """
 import argparse
 import hashlib
@@ -181,7 +185,7 @@ def engine_state(work):
 
 
 def scenario(a, client, project):
-    evidence = {"scenario": a.scenario}
+    evidence = {"scenario": a.scenario, "cpu_limit": a.cpu_limit}
     engines = lambda: engine_state(a.work)
     wait(lambda: client.task()[0] == "EXECUTING" or project.exit_status is not None, 300, "the task never started")
     if a.scenario == "suspend":
@@ -207,6 +211,9 @@ def scenario(a, client, project):
     while not project.reported.wait(6) and time.monotonic() < deadline:
         client.cmd("--project", URL, "update")
     evidence["exit_status"] = project.exit_status
+    for name in ("final_elapsed_time", "final_cpu_time"):
+        seconds = re.search(rf"<{name}>([0-9.]+)</{name}>", project.stderr)
+        evidence[name] = float(seconds[1]) if seconds else None
     evidence["uploaded"] = {f.name: f.stat().st_size for f in sorted((a.work / "out").iterdir())}
     # The client sends the task's stderr with its report.
     evidence["resumed_from_checkpoint"] = "resumed from checkpoint" in project.stderr
@@ -219,26 +226,36 @@ def main():
     p.add_argument("--boinc", type=Path, required=True)
     p.add_argument("--boinccmd", type=Path, required=True)
     p.add_argument("--build", type=Path, required=True)
-    p.add_argument("--fixture", type=Path, required=True)
-    p.add_argument("--scan", type=Path, action="append", required=True)
-    p.add_argument("--language", required=True)
+    p.add_argument("--fixture", type=Path)
+    p.add_argument("--scan", type=Path, action="append")
+    p.add_argument("--language")
+    p.add_argument("--unit", type=Path, help="a gold unit's input files, in place of --fixture, --scan and --language")
+    p.add_argument("--cpu-limit", type=int, default=100)
     p.add_argument("--scenario", choices=("plain", "suspend", "restart", "wrong-build"), required=True)
     p.add_argument("--work", type=Path, required=True)
     p.add_argument("--timeout-secs", type=int, default=3600)
     a = p.parse_args()
+    if a.unit and a.scenario != "plain":
+        p.error("--unit only runs with --scenario plain")
+    if not a.unit and not (a.fixture and a.scan and a.language):
+        p.error("--fixture, --scan and --language are required without --unit")
     if a.work.exists():
         shutil.rmtree(a.work)
     (a.work / "out").mkdir(parents=True)
-    unit = a.work / "unit"
-    image = "sha256:" + hashlib.sha256((a.build / "usnm_native_build.json").read_bytes()).hexdigest()
-    if a.scenario == "wrong-build":
-        image = "sha256:" + "2" * 64
-    subprocess.run([str(a.fixture), *(x for s in a.scan for x in ("--scan", str(s))), "--language", a.language,
-                    "--image", image, "--dir", str(unit)], check=True)
-    if len(a.scan) > 1:
-        inputs, outputs = ["ocr_bundle.json", "pages"], ["results.json", "texts", "layouts"]
+    if a.unit:
+        unit = a.unit
+        inputs, outputs = sorted(f.name for f in unit.iterdir()), ["gold-result.json"]
     else:
-        inputs, outputs = ["page", "request.json"], ["text.txt", "layout.xml", "result.json"]
+        unit = a.work / "unit"
+        image = "sha256:" + hashlib.sha256((a.build / "usnm_native_build.json").read_bytes()).hexdigest()
+        if a.scenario == "wrong-build":
+            image = "sha256:" + "2" * 64
+        subprocess.run([str(a.fixture), *(x for s in a.scan for x in ("--scan", str(s))), "--language", a.language,
+                        "--image", image, "--dir", str(unit)], check=True)
+        if len(a.scan) > 1:
+            inputs, outputs = ["ocr_bundle.json", "pages"], ["results.json", "texts", "layouts"]
+        else:
+            inputs, outputs = ["page", "request.json"], ["text.txt", "layout.xml", "result.json"]
     project = Project(unit, inputs, outputs, a.work / "out")
     server = ThreadingHTTPServer(("127.0.0.1", PORT), handler(project))
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -256,7 +273,7 @@ def main():
                                                 "<options><allow_remote_gui_rpc>0</allow_remote_gui_rpc></options></cc_config>\n")
     (client.data / "global_prefs_override.xml").write_text(
         "<global_preferences><run_if_user_active>1</run_if_user_active><max_ncpus_pct>25</max_ncpus_pct>"
-        "<cpu_usage_limit>100</cpu_usage_limit><ram_max_used_busy_pct>90</ram_max_used_busy_pct>"
+        f"<cpu_usage_limit>{a.cpu_limit}</cpu_usage_limit><ram_max_used_busy_pct>90</ram_max_used_busy_pct>"
         "<ram_max_used_idle_pct>90</ram_max_used_idle_pct><work_buf_min_days>0.01</work_buf_min_days>"
         "<suspend_cpu_usage>0</suspend_cpu_usage></global_preferences>\n")
     client.start("--attach_project", URL, AUTHENTICATOR)

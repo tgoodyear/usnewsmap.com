@@ -9,10 +9,15 @@
 //!   The report holds no page text and no transcription.
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use usnm_ocr_survey::{bundle, score};
-use usnm_ocr_worker::engine::{self, Engine, Runner, Tesseract, TesseractOptions};
+use usnm_ocr_worker::engine::{
+    self,
+    page_clock::{Over, PageClock},
+    Engine, Runner, Tesseract, TesseractOptions,
+};
 
 pub mod cli;
 pub mod collect;
@@ -159,6 +164,29 @@ pub struct BoincInfo {
     pub job_id: String,
 }
 
+/// `work`'s output and how long it ran, when that is at most `limit`. The time the worker was
+/// suspended is left out of both, or a crop that BOINC suspended would fail here or be refused by
+/// the validator.
+async fn within_limit<T>(
+    limit: Duration,
+    work: impl Future<Output = anyhow::Result<T>>,
+) -> (anyhow::Result<T>, Duration) {
+    let clock = PageClock::fine(limit, crate::worker::CONTAINER_WALL_LIMIT);
+    let out = clock
+        .within(work)
+        .await
+        .unwrap_or_else(|over| Err(anyhow::anyhow!("{}", over_text(over))));
+    (out, clock.running())
+}
+
+/// Not [`Over`]'s own text, which names Tesseract: a crop's engine can be a command.
+fn over_text(over: Over) -> String {
+    match over {
+        Over::Limit(d) => format!("the crop took over {d:?}"),
+        Over::Wall(d) => format!("the crop was unfinished after {d:?}, pauses included"),
+    }
+}
+
 pub async fn run(opts: &RunOptions) -> anyhow::Result<Report> {
     std::fs::create_dir_all(&opts.work)?;
     let (dir, m) = open(&opts.bundle, &opts.work)?;
@@ -171,14 +199,16 @@ pub async fn run(opts: &RunOptions) -> anyhow::Result<Report> {
                 psm: opts.psm,
                 dpi: opts.dpi,
                 threads: 1,
-                timeout: Duration::from_secs(opts.timeout_secs.into()),
-                wall_limit: None,
+                // `within_limit` ends a crop at its limit.
+                timeout: crate::worker::CONTAINER_WALL_LIMIT,
+                wall_limit: Some(crate::worker::CONTAINER_WALL_LIMIT),
             })
             .await?,
         )
     } else {
         None
     };
+    let limit = Duration::from_secs(opts.timeout_secs.into());
     let mut crops = Vec::new();
     for r in ready {
         let profile = if let Some(tess) = &tess {
@@ -194,23 +224,25 @@ pub async fn run(opts: &RunOptions) -> anyhow::Result<Report> {
             r.lang.clone()
         };
         let scratch = tempfile::tempdir_in(&opts.work)?;
-        let started = Instant::now();
-        let result = if let Some(command) = &opts.command {
-            command_text(
-                &command.executable,
-                &r.image,
-                &r.lang,
-                Duration::from_secs(opts.timeout_secs.into()),
-            )
-            .await
-        } else {
-            tess.as_ref()
-                .expect("Tesseract detected")
-                .ocr(&r.image, &r.lang, scratch.path())
+        let (result, elapsed) = within_limit(limit, async {
+            if let Some(command) = &opts.command {
+                command_text(
+                    &command.executable,
+                    &r.image,
+                    &r.lang,
+                    crate::worker::CONTAINER_WALL_LIMIT,
+                )
                 .await
-                .map(|out| out.text)
-                .map_err(anyhow::Error::from)
-        };
+            } else {
+                tess.as_ref()
+                    .expect("Tesseract detected")
+                    .ocr(&r.image, &r.lang, scratch.path())
+                    .await
+                    .map(|out| out.text)
+                    .map_err(anyhow::Error::from)
+            }
+        })
+        .await;
         match result {
             Ok(out) => crops.push(CropRun {
                 result: bundle::CropResult {
@@ -218,7 +250,7 @@ pub async fn run(opts: &RunOptions) -> anyhow::Result<Report> {
                     crop_id: r.crop_id,
                     source: r.source,
                 },
-                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
                 profile,
             }),
             Err(e) => skipped.push(bundle::Skipped {
@@ -270,12 +302,51 @@ pub async fn run(opts: &RunOptions) -> anyhow::Result<Report> {
     })
 }
 
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(300);
+
+    /// `secs` seconds of running, with a pause of `pause` after each.
+    async fn paused(secs: u64, pause: Duration) -> anyhow::Result<&'static str> {
+        for _ in 0..secs {
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::advance(pause).await;
+        }
+        Ok("text")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn suspensions_count_neither_for_the_limit_nor_in_the_report() {
+        // A CPU limit of 50%, and a computer that is used for a minute at a time.
+        for pause in [1, 60] {
+            let (out, ran) = within_limit(LIMIT, paused(250, Duration::from_secs(pause))).await;
+            assert_eq!(out.unwrap(), "text", "{pause}");
+            assert!(
+                (Duration::from_secs(250)..=Duration::from_secs(276)).contains(&ran),
+                "{pause}: {ran:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_crop_ends_at_the_limit() {
+        let (out, ran) = within_limit(LIMIT, paused(400, Duration::ZERO)).await;
+        assert_eq!(out.unwrap_err().to_string(), "the crop took over 300s");
+        assert!(ran < LIMIT + Duration::from_secs(1), "{ran:?}");
+    }
+}
+
 #[cfg(all(test, unix))]
 mod command_tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::sync::Arc;
+    use std::time::Instant;
 
     fn executable(dir: &Path, script: &str) -> PathBuf {
         let path = dir.join("engine");

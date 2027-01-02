@@ -336,6 +336,17 @@ jobs:
           trap 'rm -f .feeder-upstream.cpp' EXIT
           curl -fsSL --retry 10 --retry-all-errors --retry-delay 5 "https://raw.githubusercontent.com/BOINC/boinc/$ref/sched/feeder.cpp" -o .feeder-upstream.cpp
           BOINC_FEEDER_SOURCE="$PWD/.feeder-upstream.cpp" python3 -m unittest -v boinc/scripts/test_feeder_guard.py
+      - name: A second copy of a finished task gets its credit
+        working-directory: .
+        run: |
+          ref=$(sed -n 's/^ARG BOINC_COMMIT=//p' boinc/images/base/Containerfile)
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          trap 'rm -rf .boinc-upstream' EXIT
+          mkdir -p .boinc-upstream/sched
+          for f in script_validator.cpp validate_util2.cpp validate_util2.h; do
+            curl -fsSL --retry 10 --retry-all-errors --retry-delay 5 "https://raw.githubusercontent.com/BOINC/boinc/$ref/sched/$f" -o ".boinc-upstream/sched/$f"
+          done
+          BOINC_SOURCE_ROOT="$PWD/.boinc-upstream" python3 -m unittest -v boinc/scripts/test_patch_server_second_copy.py
       - name: The feeder allocation guard detects drift and fails unknown
         run: python3 -m unittest -v images/server/test_feeder_slot_guard.py
       - name: BOINC feed monitoring collects live facts and preserves alert durations

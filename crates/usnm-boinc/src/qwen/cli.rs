@@ -49,8 +49,9 @@ pub enum QwenCommands {
         #[arg(long, default_value_t = 1)]
         bundle_size: usize,
         /// Crops a bundle page carries: 1, as before; up to 64 puts consecutive crops of one
-        /// language, group and dataset on a page, so a unit can hold about 250 crops (192 with full pages of 64). Needs
-        /// `--bundle-size` over 1 and a worker that reads job version 2 (pre-cut units).
+        /// language, group and dataset on a page, so a unit can hold up to 2,048 crops. Needs
+        /// `--bundle-size` over 1 and a worker that reads job version 2 (pre-cut units); above
+        /// 256 crops, 512 KiB of job or 4 MiB of readings, one after version 1.23.
         #[arg(long, default_value_t = 1)]
         crops_per_page: usize,
         /// Crops carry no reference text: collect writes readings and coverage, no CER/WER.
@@ -213,6 +214,12 @@ pub enum QwenCommands {
         /// that has, and fail on one that is missing or wrong.
         #[arg(long)]
         models_prechecked: bool,
+        /// Submit units that app versions up to 1.23 refuse: a sample bundle over 256 crops,
+        /// or any unit over 512 KiB of qwen.json or 14,400 s. Without it such a unit stops the submission. Pass it once
+        /// every version that takes the target's batch is newer. The container targets refuse such
+        /// a unit either way.
+        #[arg(long)]
+        large_units: bool,
     },
     /// Write a unit from a local page and ALTO, to check a host or the image without LoC or BOINC.
     /// Inside the worker image the engine values default to the image's own.
@@ -559,6 +566,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
             model_dir,
             models_only,
             models_prechecked,
+            large_units,
         } => {
             let opts = x::submit::Options {
                 root,
@@ -571,6 +579,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
                 } else {
                     x::submit::Models::Verify
                 },
+                large_units,
             };
             if models_only {
                 x::submit::stage_shared_models(&opts).await?;

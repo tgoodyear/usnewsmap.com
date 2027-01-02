@@ -22,8 +22,8 @@ use usnm_ocr_contract::{
     },
     qwen::{
         BundlePage, Crop, Engine, Job, Outcome, PageMode, Reading, Readings, Region,
-        MAX_BUNDLE_CROPS, MAX_BUNDLE_PAGES, MAX_CROP_TEXT, MAX_DEADLINE_SECS, MAX_JOB_JSON,
-        MAX_READINGS, PROMPT_VERSION, VERSION,
+        MAX_BUNDLE_PAGES, MAX_CROP_TEXT, PROMPT_VERSION, STAGE_MAX_BUNDLE_CROPS,
+        STAGE_MAX_DEADLINE_SECS, STAGE_MAX_JOB_JSON, STAGE_MAX_READINGS, VERSION,
     },
     qwen::{Precut, Snippet},
 };
@@ -57,7 +57,7 @@ pub struct Options {
     /// [`MAX_PAGE_ATTEMPTS`] bundles a page.
     pub page_records: Option<PathBuf>,
     /// With bundles, how long (seconds) a run's under-filled last bundle,
-    /// under half of `bundle_size` pages and of [`MAX_BUNDLE_CROPS`] crops,
+    /// under half of `bundle_size` pages and of [`STAGE_MAX_BUNDLE_CROPS`] crops,
     /// is held back for the next run's pages to fill (#1435). Each held page
     /// carries a [`HELD_FILE`] marker with the time it was first held; once
     /// the oldest has waited this long the bundle is published as it is.
@@ -132,7 +132,7 @@ impl SnippetFormat {
 /// A bundle with its crops cut ahead (#2089): the job that reads the snippets and the
 /// `page.jpg` that holds them end to end, in the order of the job's crops. `None` when that
 /// would not be smaller than the pages in `blob`, or when its `qwen.json` would pass
-/// `MAX_JOB_JSON`: the bundle then ships its pages as before.
+/// `STAGE_MAX_JOB_JSON`: the bundle then ships its pages as before.
 fn cut_ahead(
     job: &Job,
     blob: &[u8],
@@ -157,7 +157,7 @@ fn cut_ahead(
         input: Input::of(&out, &format!("precut:{}", format.name())),
         snippets,
     })?;
-    if serde_json::to_vec_pretty(&cut)?.len() > MAX_JOB_JSON {
+    if serde_json::to_vec_pretty(&cut)?.len() > STAGE_MAX_JOB_JSON {
         return Ok(None);
     }
     Ok(Some((cut, out)))
@@ -458,7 +458,7 @@ pub(super) fn check_retained_source(root: &Path, page: &Path, unit: &Path) -> an
 /// staged with bundles keeps them: `--bundle-size 1` on it is refused, since
 /// its pages would be staged again as single-page units. A page whose ALTO
 /// has no line the recipe can cut gets a `no_crops` marker and no unit; one
-/// whose `qwen.json` would pass `MAX_JOB_JSON` gets a `too_large` marker and
+/// whose `qwen.json` would pass `STAGE_MAX_JOB_JSON` gets a `too_large` marker and
 /// no unit. The quality unit's `sample.json`, when there, is copied along
 /// for `collect`.
 pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
@@ -473,6 +473,7 @@ pub async fn run_selected(
     members: Option<&Path>,
     pack_whole_root: bool,
 ) -> anyhow::Result<Summary> {
+    check_deadlines(opts.cpu_timeout_secs, opts.gpu_timeout_secs)?;
     let bundle_size = if opts.bundle_size == 0 {
         1
     } else {
@@ -736,7 +737,7 @@ pub async fn run_selected(
 }
 
 /// Writes a staged page's `qwen.json`, or, when that would pass
-/// `MAX_JOB_JSON`, keeps it as `rejected-qwen.json` and marks the page
+/// `STAGE_MAX_JOB_JSON`, keeps it as `rejected-qwen.json` and marks the page
 /// `too_large`: as for an oversized crop text, the evidence is the page's
 /// disposition for the feed. Returns whether the job was written. Staging
 /// calls it only for a unit with no `qwen.json`, `no_crops` or `too_large`
@@ -752,8 +753,9 @@ pub(super) fn publish(unit: &Path, job: &Job) -> anyhow::Result<bool> {
         "{}: already staged",
         unit.display()
     );
+    check_deadlines(job.cpu_timeout_secs, job.gpu_timeout_secs)?;
     let json = serde_json::to_vec_pretty(job)?;
-    if json.len() > MAX_JOB_JSON {
+    if json.len() > STAGE_MAX_JOB_JSON {
         atomic(&unit.join("rejected-qwen.json"), &json)?;
         mark_too_large(unit, &job.doc_id, "qwen.json", json.len())?;
         return Ok(false);
@@ -762,25 +764,38 @@ pub(super) fn publish(unit: &Path, job: &Job) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// Refuses a time limit over [`STAGE_MAX_DEADLINE_SECS`] on either kind of device: the contract
+/// allows more, but app versions up to 1.23 refuse it and `submit` stops at it.
+fn check_deadlines(cpu: u32, gpu: u32) -> anyhow::Result<()> {
+    for (device, secs) in [("CPU", cpu), ("GPU", gpu)] {
+        ensure!(
+            secs <= STAGE_MAX_DEADLINE_SECS,
+            "the {device} time limit of {secs} s is over the {STAGE_MAX_DEADLINE_SECS} s a staged \
+             unit may have"
+        );
+    }
+    Ok(())
+}
+
 /// Marks a staged page `too_large`: its `qwen.json` (`what`) would be `len`
-/// bytes, over the `MAX_JOB_JSON` submit and the workers read it with.
+/// bytes, over the `STAGE_MAX_JOB_JSON` submit and the workers read it with.
 pub(super) fn mark_too_large(
     unit: &Path,
     doc_id: &str,
     what: &str,
     len: usize,
 ) -> anyhow::Result<()> {
-    let why = format!("{what} would be {len} bytes, over the {MAX_JOB_JSON}-byte limit");
+    let why = format!("{what} would be {len} bytes, over the {STAGE_MAX_JOB_JSON}-byte limit");
     eprintln!("{doc_id}: {why}; marked {TOO_LARGE}");
     atomic(&unit.join(TOO_LARGE), format!("{why}\n").as_bytes())
 }
 
 /// Packs any staged single-page units in `page_dir` that are not yet present in
 /// a bundle under `units_dir` into multi-page bundle units of up to
-/// `bundle_size` pages, each within `MAX_BUNDLE_SCAN` and `MAX_BUNDLE_CROPS`,
-/// with its `qwen.json` as written within `MAX_JOB_JSON` (the limit submit and
+/// `bundle_size` pages, each within `MAX_BUNDLE_SCAN` and `STAGE_MAX_BUNDLE_CROPS`,
+/// with its `qwen.json` as written within `STAGE_MAX_JOB_JSON` (the limit submit and
 /// the workers read it with) and its longest possible `readings.json` within
-/// `MAX_READINGS` (the limit the output upload and the validator allow). A
+/// `STAGE_MAX_READINGS` (the limit the output upload and the validator allow). A
 /// page whose one-page bundle would not fit gets a `too_large` marker and is
 /// never published. With `page_records`, a page every bundle of which was
 /// settled under `page-v1` with that page disagreed is packed again, into at
@@ -832,7 +847,7 @@ fn pack_bundles(
             } else if p.join(JOB_FILE).exists() {
                 existing_bundles += 1;
                 if let Ok(job) =
-                    serde_json::from_slice::<Job>(&read(&p.join(JOB_FILE), MAX_JOB_JSON)?)
+                    serde_json::from_slice::<Job>(&read(&p.join(JOB_FILE), STAGE_MAX_JOB_JSON)?)
                 {
                     if job.pages.is_empty() {
                         // A page with a single-page unit is never retried here.
@@ -887,7 +902,7 @@ fn pack_bundles(
     candidates.sort();
     let mut unbundled: Vec<(String, PathBuf, Job)> = Vec::new();
     for p in candidates {
-        let pj: Job = serde_json::from_slice(&read(&p.join(JOB_FILE), MAX_JOB_JSON)?)
+        let pj: Job = serde_json::from_slice(&read(&p.join(JOB_FILE), STAGE_MAX_JOB_JSON)?)
             .with_context(|| format!("reading {}/qwen.json", p.display()))?;
         if !bundled_docs.contains(&pj.doc_id) || retry.contains(&pj.doc_id) {
             unbundled.push((settings_key(&pj)?, p, pj));
@@ -936,7 +951,7 @@ fn pack_bundles(
     };
     for (_, u, pj) in unbundled {
         let alone = bundle_json_len(std::slice::from_ref(&pj))?;
-        if alone > MAX_JOB_JSON {
+        if alone > STAGE_MAX_JOB_JSON {
             mark_too_large(&u, &pj.doc_id, "a one-page bundle's qwen.json", alone)?;
             too_large += 1;
             continue;
@@ -944,12 +959,12 @@ fn pack_bundles(
         let p_len = usize::try_from(pj.input.bytes).unwrap_or(usize::MAX);
         let mut fits = chunk_jobs.len() < bundle_size
             && scan_bytes.saturating_add(p_len) <= MAX_BUNDLE_SCAN
-            && crop_count + pj.crops.len() <= MAX_BUNDLE_CROPS
+            && crop_count + pj.crops.len() <= STAGE_MAX_BUNDLE_CROPS
             && chunk_jobs.first().is_none_or(|f| same_settings(f, &pj));
         if fits && !chunk_jobs.is_empty() {
             chunk_jobs.push(pj.clone());
-            fits = bundle_json_len(&chunk_jobs)? <= MAX_JOB_JSON
-                && longest_readings_len(&chunk_jobs)? <= MAX_READINGS;
+            fits = bundle_json_len(&chunk_jobs)? <= STAGE_MAX_JOB_JSON
+                && longest_readings_len(&chunk_jobs)? <= STAGE_MAX_READINGS;
             chunk_jobs.pop();
         }
         if !fits {
@@ -964,7 +979,7 @@ fn pack_bundles(
     }
     let under_filled = !chunk_jobs.is_empty()
         && 2 * chunk_jobs.len() < bundle_size
-        && 2 * crop_count < MAX_BUNDLE_CROPS;
+        && 2 * crop_count < STAGE_MAX_BUNDLE_CROPS;
     if hold.secs > 0 && under_filled && !hold.expired(&chunk_dirs)? {
         return Ok((created, too_large));
     }
@@ -1110,6 +1125,7 @@ pub fn local_unit(
     timeout_secs: u32,
     max_tokens_per_1000px2: u32,
 ) -> anyhow::Result<Job> {
+    check_deadlines(timeout_secs, timeout_secs)?;
     let bytes = read(image, MAX_SCAN)?;
     let alto = read(alto, MAX_ALTO)?;
     let crops = cut(&bytes, &alto, seed, k)?;
@@ -1151,7 +1167,7 @@ fn check_same_reader(unit: &Path, opts: &Options) -> anyhow::Result<()> {
         return Ok(());
     }
     let xiaomi = |v: u32| v == usnm_ocr_contract::qwen::PROMPT_VERSION_XIAOMI;
-    let job: Job = match serde_json::from_slice(&read(&path, MAX_JOB_JSON)?) {
+    let job: Job = match serde_json::from_slice(&read(&path, STAGE_MAX_JOB_JSON)?) {
         Ok(job) => job,
         // Legacy evidence that isn't a job keeps being skipped by an unpinned Qwen run; a
         // pinned or version 5 run can't tell whose it is, so it refuses.
@@ -1269,7 +1285,7 @@ pub(super) fn bundle_job(pages: &[Job], blob: Input) -> anyhow::Result<Job> {
             pages
                 .iter()
                 .fold(0u32, |n, pj| n.saturating_add(f(pj)))
-                .min(MAX_DEADLINE_SECS)
+                .min(STAGE_MAX_DEADLINE_SECS)
         };
         (sum(|j| j.cpu_timeout_secs), sum(|j| j.gpu_timeout_secs))
     } else {
@@ -1301,10 +1317,12 @@ pub(super) fn bundle_job(pages: &[Job], blob: Input) -> anyhow::Result<Job> {
 }
 
 /// A bundle's deadline: each page's own deadline, once per page, up to the
-/// longest a unit may have.
+/// longest a staged unit may have ([`STAGE_MAX_DEADLINE_SECS`]).
 pub fn bundle_deadline(per_page_secs: u32, pages: usize) -> u32 {
     let pages = u32::try_from(pages.max(1)).unwrap_or(u32::MAX);
-    per_page_secs.saturating_mul(pages).min(MAX_DEADLINE_SECS)
+    per_page_secs
+        .saturating_mul(pages)
+        .min(STAGE_MAX_DEADLINE_SECS)
 }
 
 /// The size of the `qwen.json` a bundle of `pages` would be written as,
@@ -1332,6 +1350,11 @@ pub(super) fn bundle_json_len(pages: &[Job]) -> anyhow::Result<usize> {
 /// names, and [`READINGS_DIAG_RESERVE`] for the run's `diag` facts.
 pub(super) fn longest_readings_len(pages: &[Job]) -> anyhow::Result<usize> {
     let first = pages.first().context("a qwen bundle needs a page")?;
+    // The texts are counted, not built: a large unit's would take tens of MB.
+    let texts: usize = pages
+        .iter()
+        .flat_map(|p| p.crops.iter().map(|c| 2 * p.reading_budget(c)))
+        .sum();
     let readings = Readings {
         refused: Vec::new(),
         v: VERSION,
@@ -1352,13 +1375,13 @@ pub(super) fn longest_readings_len(pages: &[Job]) -> anyhow::Result<usize> {
                 p.crops.iter().map(|c| Reading {
                     id: format!("{}:{}", p.doc_id, c.id),
                     ms: u64::MAX,
-                    text: "\"".repeat(p.reading_budget(c)),
+                    text: String::new(),
                     tokens: u32::MAX,
                 })
             })
             .collect(),
     };
-    Ok(serde_json::to_vec_pretty(&readings)?.len() + READINGS_DIAG_RESERVE)
+    Ok(serde_json::to_vec_pretty(&readings)?.len() + texts + READINGS_DIAG_RESERVE)
 }
 
 /// Packs `page_units` (1 to [`MAX_BUNDLE_PAGES`] staged single-page `usnm_qwen`
@@ -1387,7 +1410,7 @@ pub(super) fn write_bundle_with(
     let mut jobs = Vec::with_capacity(page_units.len());
     let mut members = Vec::with_capacity(page_units.len());
     for u_dir in page_units {
-        let job_bytes = read(&u_dir.join(JOB_FILE), MAX_JOB_JSON)?;
+        let job_bytes = read(&u_dir.join(JOB_FILE), STAGE_MAX_JOB_JSON)?;
         let pj: Job = serde_json::from_slice(&job_bytes)
             .with_context(|| format!("reading {}/qwen.json", u_dir.display()))?;
         pj.validate()?;
@@ -1434,15 +1457,15 @@ pub(super) fn write_bundle_with(
     let max_crops = if job.page_mode.is_some() {
         usnm_ocr_contract::qwen::MAX_PAGE_REGIONS
     } else {
-        MAX_BUNDLE_CROPS
+        STAGE_MAX_BUNDLE_CROPS
     };
     ensure!(
         job.crops.len() <= max_crops,
         "bundle crops exceed {max_crops}"
     );
     ensure!(
-        longest_readings_len(&jobs)? <= MAX_READINGS,
-        "the bundle's readings.json could pass the {MAX_READINGS}-byte limit"
+        longest_readings_len(&jobs)? <= STAGE_MAX_READINGS,
+        "the bundle's readings.json could pass the {STAGE_MAX_READINGS}-byte limit"
     );
     job.validate().context("staged qwen bundle job")?;
     let (job, page_blob) = match precut {
@@ -1451,8 +1474,8 @@ pub(super) fn write_bundle_with(
     };
     let json = serde_json::to_vec_pretty(&job)?;
     ensure!(
-        json.len() <= MAX_JOB_JSON,
-        "bundle qwen.json is {} bytes, over the {MAX_JOB_JSON}-byte limit",
+        json.len() <= STAGE_MAX_JOB_JSON,
+        "bundle qwen.json is {} bytes, over the {STAGE_MAX_JOB_JSON}-byte limit",
         json.len()
     );
     let membership = Membership {
@@ -1561,7 +1584,7 @@ impl Membership {
     /// recorded id, page and checksum, so members cannot trade identities.
     pub fn check_sources(&self, pages: &Path) -> anyhow::Result<()> {
         for m in &self.pages {
-            let bytes = read(&pages.join(&m.unit).join(JOB_FILE), MAX_JOB_JSON)
+            let bytes = read(&pages.join(&m.unit).join(JOB_FILE), STAGE_MAX_JOB_JSON)
                 .with_context(|| format!("membership page {} source unit", m.doc_id))?;
             ensure!(
                 sha256(&bytes) == m.job_sha256,
@@ -1904,6 +1927,21 @@ pub(crate) mod tests {
         assert_eq!(j.crops.len(), 2);
         assert!(j.crops[0].loc_text.contains("mayor") || j.crops[1].loc_text.contains("mayor"));
         assert!(tmp.path().join("u/qwen.json").exists());
+        let slow = tmp.path().join("slow");
+        let e = local_unit(
+            &unit.join("page.jpg"),
+            &unit.join("loc.xml"),
+            &slow,
+            engine(),
+            522,
+            4,
+            14_401,
+            4,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("14401 s"), "{e}");
+        assert!(!slow.exists());
         let again = cut(
             &std::fs::read(unit.join("page.jpg")).unwrap(),
             &std::fs::read(unit.join("loc.xml")).unwrap(),
@@ -1945,9 +1983,19 @@ pub(crate) mod tests {
         std::fs::create_dir(&unit).unwrap();
         assert!(!publish(&unit, &job).unwrap());
         let evidence = std::fs::read(unit.join("rejected-qwen.json")).unwrap();
-        assert!(evidence.len() > MAX_JOB_JSON);
+        assert!(evidence.len() > STAGE_MAX_JOB_JSON);
         assert_eq!(serde_json::from_slice::<Job>(&evidence).unwrap(), job);
         assert!(unit.join(TOO_LARGE).exists() && !unit.join(JOB_FILE).exists());
+        // Nor is a job with a longer time limit on either device than a staged unit may have.
+        for (cpu, gpu) in [(14_401, 600), (600, 18_000)] {
+            let mut slow = job.clone();
+            (slow.cpu_timeout_secs, slow.gpu_timeout_secs) = (cpu, gpu);
+            let dir = tmp.path().join(format!("slow-{cpu}"));
+            std::fs::create_dir(&dir).unwrap();
+            let e = publish(&dir, &slow).unwrap_err().to_string();
+            assert!(e.contains(&format!("{} s", cpu.max(gpu))), "{e}");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
         // A unit already staged is refused, never written over.
         assert!(publish(&unit, &job).is_err());
         assert_eq!(
@@ -1990,6 +2038,24 @@ pub(crate) mod tests {
             crop_res: Default::default(),
             precut: None,
         };
+        // A time limit no staged unit may have is refused before anything is written.
+        for (cpu, gpu) in [(7200, 18_000), (18_000, 1800)] {
+            let e = run(&Options {
+                cpu_timeout_secs: cpu,
+                gpu_timeout_secs: gpu,
+                quality_root: opts.quality_root.clone(),
+                root: opts.root.clone(),
+                engine: engine(),
+                model: None,
+                page_records: None,
+                ..opts
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("18000 s"), "{e}");
+            assert!(!opts.root.exists());
+        }
         run(&opts).await.unwrap();
         let out = units(&opts.root).join("sn83045462_1890-05-03_ed-1_seq-1");
         let job: Job = serde_json::from_slice(&std::fs::read(out.join(JOB_FILE)).unwrap()).unwrap();
@@ -2712,7 +2778,7 @@ pub(crate) mod tests {
         job.id = job.identity().unwrap();
         job.validate().unwrap();
         let json = serde_json::to_vec_pretty(&job).unwrap();
-        assert!(json.len() <= MAX_JOB_JSON);
+        assert!(json.len() <= STAGE_MAX_JOB_JSON);
         std::fs::write(u.join(JOB_FILE), json).unwrap();
     }
 
@@ -3174,7 +3240,7 @@ pub(crate) mod tests {
         let mut pages = 0;
         for e in std::fs::read_dir(&units_dir).unwrap() {
             let bytes = std::fs::read(e.unwrap().path().join(JOB_FILE)).unwrap();
-            assert!(bytes.len() <= MAX_JOB_JSON, "{} bytes", bytes.len());
+            assert!(bytes.len() <= STAGE_MAX_JOB_JSON, "{} bytes", bytes.len());
             let job: Job = serde_json::from_slice(&bytes).unwrap();
             job.validate().unwrap();
             assert_eq!(job.pages.len(), 3);
