@@ -239,6 +239,24 @@ echo json_encode(["policy_sha256" => hash_file("sha256", $argv[2]),
         self.assertEqual(self.policy.read_bytes(), self.original)
         self.assertEqual(list(self.project.glob(".native-qwen-cohort-*")), [])
 
+    def test_the_unsent_work_report_reads_a_real_database(self):
+        self.reset("InnoDB")
+        self.sql("ALTER TABLE app ADD COLUMN min_version INT NOT NULL DEFAULT 0")
+        self.sql("CREATE TABLE app_version (id INT PRIMARY KEY, appid INT, version_num INT, platformid INT, "
+                 "plan_class VARCHAR(64), deprecated INT)")
+        self.sql("INSERT INTO app_version VALUES (1,6,115,1,'intel_vulkan_8b',0),(2,6,116,1,'nvidia_vulkan_8b',0),"
+                 "(3,6,117,1,'',1)")
+        # 90 is left below the window; 91 is assigned, so it is not ordinary work.
+        for number in (90, 91):
+            self.sql(f"INSERT INTO workunit VALUES ({number},6,8,19327352832,2,2,0,0,0,0,0,0)")
+            self.sql(f"INSERT INTO result VALUES ({number}0,{number},2,0,0,0,0,0,0),({number}1,{number},2,0,0,0,0,0,0)")
+        self.sql("INSERT INTO assignment (workunitid) VALUES (91)")
+        publisher = self.publisher(pause_at=0)
+        output, error = publisher.communicate(timeout=30)
+        self.assertEqual(publisher.returncode, 0, error)
+        self.assertEqual(json.loads(output)["stranded_unsent_workunits"],
+                         {"status": "ok", "workunits": 1, "results": 2, "ids": [90]})
+
     def test_lock_wait_is_bounded_and_never_opens_policy(self):
         self.reset("InnoDB")
         publisher = self.publisher(pause_at=1)

@@ -1,6 +1,7 @@
 """native-qwen-cohort.php --plan-class x08 and x08-cpu: Xiaomi-OCR-0 range admission scoped by root (#1867, #1776)."""
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -16,7 +17,17 @@ $GLOBALS['wus'] = json_decode(file_get_contents(__DIR__.'/../../workunits.json')
 class BoincApp {static function lookup($w){return (object)['id'=>6];}}
 class BoincDb {
  static function get(){return new self();}
- function do_query($sql){file_put_contents(__DIR__.'/../../queries.jsonl',json_encode($sql)."\n",FILE_APPEND);return true;}
+ function do_query($sql){
+  // The report of unsent work, read in a process of its own.
+  if (str_starts_with($sql, 'SELECT /*+ MAX_EXECUTION_TIME')) {
+   $set = json_decode(@file_get_contents(__DIR__.'/../../unsent.json') ?: 'null', true);
+   if ($set === null) exit(1); // as BOINC's own code can end PHP when the database is down
+   return new class($set[str_contains($sql, 'app_version av') ? 'versions' : 'units']) {
+    function __construct(private $rows) {}
+    function fetch_assoc() { return array_shift($this->rows); }
+   };
+  }
+  file_put_contents(__DIR__.'/../../queries.jsonl',json_encode($sql)."\n",FILE_APPEND);return true;}
 }
 class BoincWorkunit {
  static function enum($where) {
@@ -48,6 +59,15 @@ class X08AdmissionTest(unittest.TestCase):
         self.policy = self.project / "plan_class_spec.xml"
         self.policy.write_bytes((ROOT / "boinc/project/plan_class_spec.xml").read_bytes())
         self.wus = []
+        self.unsent([])
+
+    def unsent(self, units, versions=None, minimum=0):
+        """The unsent work the helper reads: (workunit id, batch, pinned version number) each."""
+        rows = [{"version_num": str(number), "plan_class": name, "platformid": "1", "min_version": str(minimum)}
+                for name, number in versions or [(name, 120) for name in (*CLASSES, "mt_x08")]]
+        (self.project / "unsent.json").write_text(json.dumps({"versions": rows, "units": [
+            {"id": str(wu), "batch": str(batch), "app_version_num": str(pin), "unsent": "2"}
+            for wu, batch, pin in units]}))
 
     def unit(self, root, number, wu_id, batch=108, model="xiaomi-ocr-0-q8", version=5):
         job_id = f"{number:064x}"
@@ -185,7 +205,8 @@ class X08AdmissionTest(unittest.TestCase):
         (private / "html/inc").mkdir(parents=True)
         (private / "config.xml").write_text("<boinc><config/></boinc>")
         (private / "html/inc/boinc_db.inc").write_text(DB.replace("/../../workunits.json", "/../../../usnmocr/workunits.json")
-                                                       .replace("/../../queries.jsonl", "/../../../usnmocr/queries.jsonl"))
+                                                       .replace("/../../queries.jsonl", "/../../../usnmocr/queries.jsonl")
+                                                       .replace("/../../unsent.json", "/../../../usnmocr/unsent.json"))
         proc = self.run_helper("--db-project", str(private), "--root", "bench-968-x08-en-op", "--apply")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         queries = [json.loads(line) for line in (self.project / "queries.jsonl").read_text().splitlines()]
@@ -205,6 +226,92 @@ class X08AdmissionTest(unittest.TestCase):
         self.wus.pop()
         proc = self.run_helper("--root", "bench-968-x08-en-op", "--apply")
         self.assertIn("has no workunit", proc.stderr)
+
+    def set_windows(self, low, high, names=CLASSES):
+        text = self.policy.read_text()
+        for name in names:
+            head, tail = text.split(f"<name>{name}</name>", 1)
+            tail = re.sub(r"<min_wu_id>\d+</min_wu_id>", f"<min_wu_id>{low}</min_wu_id>", tail, count=1)
+            tail = re.sub(r"<max_wu_id>\d+</max_wu_id>", f"<max_wu_id>{high}</max_wu_id>", tail, count=1)
+            text = head + f"<name>{name}</name>" + tail
+        self.policy.write_text(text)
+        self.assertEqual(set(self.windows(names).values()), {(str(low), str(high))})
+
+    def test_a_window_moved_past_unsent_work_is_refused_without_the_switch(self):
+        # What left seven workunits of one root below the next root's window.
+        self.set_windows(500, 510)
+        self.unit("x08-eng-two", 1, 600)
+        self.unsent([(505, 108, 0), (507, 108, 0), (600, 108, 0), (700, 110, 0), (701, 8, 0)])
+        before = self.policy.read_bytes()
+        report = {"status": "ok", "workunits": 2, "results": 4, "ids": [505, 507]}
+        args = ("--root", "x08-eng-two", "--production")
+        proc = self.run_helper(*args)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["stranded_unsent_workunits"], report)
+        proc = self.run_helper(*args, "--apply")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("2 unsent workunits (505, 507)", proc.stderr)
+        self.assertIn("--accept-stranded", proc.stderr)
+        self.assertEqual(self.policy.read_bytes(), before)
+        self.assertFalse((self.project / "ops-issue-559").exists())
+        proc = self.run_helper(*args, "--accept-stranded", "--apply")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(Path(json.loads(proc.stdout)["journal"]).read_text())["stranded_unsent_workunits"],
+                         report)
+        self.assertEqual(set(self.windows().values()), {("600", "600")})
+
+    def test_work_submitted_while_closed_is_reported_when_another_root_opens(self):
+        self.unit("x08-eng-two", 1, 600)
+        args = ("--root", "x08-eng-two", "--production", "--apply")
+        self.unsent([(505, 108, 0), (601, 108, 0), (600, 108, 0)])
+        self.assertIn("2 unsent workunits (505, 601)", self.run_helper(*args).stderr)
+        # A pin that no loaded version has is a different fault, not this change's.
+        self.unsent([(505, 108, 119), (600, 108, 0)])
+        self.assertEqual(self.run_helper(*args).returncode, 0)
+
+    def test_work_another_open_class_or_loaded_version_takes_is_not_stranded(self):
+        self.set_windows(500, 510)
+        self.unit("x08-eng-two", 1, 600)
+        args = ("--root", "x08-eng-two", "--production")
+        found = lambda: json.loads(self.run_helper(*args).stdout)["stranded_unsent_workunits"]["ids"]
+        versions = [("apple_gpu_x08", 119), ("apple_gpu_x08", 120)]
+        self.unsent([(505, 108, 119), (506, 108, 120)], versions)
+        self.assertEqual(found(), [506])  # without min_version only the newest version is loaded
+        self.unsent([(505, 108, 119), (506, 108, 120)], versions, minimum=119)
+        self.assertEqual(found(), [505, 506])
+        self.unsent([(505, 108, 0)], versions + [("", 7)])
+        self.assertEqual(found(), [])
+
+    def test_a_long_list_is_bounded(self):
+        self.unit("x08-eng-two", 1, 600)
+        self.unsent([(number, 108, 0) for number in range(100, 200)])
+        report = json.loads(self.run_helper("--root", "x08-eng-two", "--production").stdout)["stranded_unsent_workunits"]
+        self.assertEqual((report["workunits"], report["ids"]), (100, list(range(100, 120))))
+
+    def test_stop_reports_and_is_never_refused(self):
+        self.set_windows(500, 510)
+        self.unsent([(505, 108, 0)])
+        proc = self.run_helper("--stop", "--apply")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["stranded_unsent_workunits"]["ids"], [505])
+        self.assertEqual(set(self.windows().values()), {("2", "1")})
+        # With no database at all it still closes.
+        for broken in ("unsent.json", "html/inc/boinc_db.inc"):
+            with self.subTest(broken=broken):
+                self.set_windows(500, 510)
+                (self.project / broken).unlink()
+                proc = self.run_helper("--stop", "--apply")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["stranded_unsent_workunits"]["status"], "unknown")
+                self.assertEqual(set(self.windows().values()), {("2", "1")})
+
+    def test_an_opening_that_cannot_read_unsent_work_needs_the_switch(self):
+        self.unit("x08-eng-two", 1, 600)
+        (self.project / "unsent.json").unlink()
+        args = ("--root", "x08-eng-two", "--production")
+        self.assertEqual(json.loads(self.run_helper(*args).stdout)["stranded_unsent_workunits"]["status"], "unknown")
+        self.assertIn("Cannot read the unsent work", self.run_helper(*args, "--apply").stderr)
+        self.assertEqual(self.run_helper(*args, "--accept-stranded", "--apply").returncode, 0)
 
 
 if __name__ == "__main__":
