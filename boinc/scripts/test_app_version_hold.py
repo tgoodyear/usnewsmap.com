@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
+BUILD = "ab" * 32
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "boinc/scripts/app-version-hold.php"
 
@@ -24,7 +25,7 @@ class BoincPlatform {
     static function lookup_id($id) { return (object)["id" => $id, "name" => $id === 3 ? "windows_x86_64" : "x86_64-pc-linux-gnu"]; }
 }
 class BoincAppVersion {
-    public $id, $appid, $platformid, $plan_class, $version_num, $deprecated;
+    public $id, $appid, $platformid, $plan_class, $version_num, $deprecated, $xml_doc;
     static function make($id, $row) {
         $v = new self; $v->id = $id;
         foreach ($row as $key => $value) $v->$key = $value;
@@ -73,16 +74,19 @@ class AppVersionHold(unittest.TestCase):
             # Native OCR for Windows, published held.
             "73": {"appid": 3, "platformid": 3, "plan_class": "", "version_num": 102, "deprecated": 1},
             # Native gold for Linux, live.
-            "74": {"appid": 4, "platformid": 1, "plan_class": "", "version_num": 101, "deprecated": 0},
+            "74": {"appid": 4, "platformid": 1, "plan_class": "", "version_num": 101, "deprecated": 0,
+                   "xml_doc": "<file_ref><file_name>usnm_ocr_1</file_name><main_program/></file_ref>"
+                              f"<file_ref><file_name>usnm_native_build_{BUILD}.json</file_name>"
+                              "<open_name>usnm_native_build.json</open_name></file_ref>"},
         }))
 
     def tearDown(self):
         self.folder.cleanup()
 
-    def run_tool(self, version, action, apply=False):
+    def run_tool(self, version, action, *more, apply=False):
         return subprocess.run(
             ["php", str(SCRIPT), "--project", str(self.project), "--journal-dir", str(self.journal),
-             "--app-version", str(version), "--action", action] + (["--apply"] if apply else []),
+             "--app-version", str(version), "--action", action, *more] + (["--apply"] if apply else []),
             capture_output=True, text=True)
 
     def deprecated(self, version):
@@ -111,10 +115,21 @@ class AppVersionHold(unittest.TestCase):
             self.assertEqual(self.deprecated(73), deprecated)
 
     def test_a_native_gold_version_is_held_and_released_again(self):
-        for action, deprecated in (("hold", 1), ("release", 0)):
-            done = self.run_tool(74, action, apply=True)
-            self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertEqual(self.deprecated(74), deprecated)
+        # A hold needs no bindings. A release needs the running server to bind the build on its platform.
+        held = self.run_tool(74, "hold", "--gold-bindings", str(self.project / "missing.json"), apply=True)
+        self.assertEqual(held.returncode, 0, held.stderr)
+        self.assertEqual(self.deprecated(74), 1)
+        bindings = self.project / "bindings.json"
+        for bound in ({}, {"sha256:" + "cd" * 32: {"x86_64-pc-linux-gnu": "base"}}, {f"sha256:{BUILD}": {"windows_x86_64": "base"}}):
+            bindings.write_text(json.dumps(bound))
+            refused = self.run_tool(74, "release", "--gold-bindings", str(bindings), apply=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(f"no x86_64-pc-linux-gnu binding for sha256:{BUILD}", refused.stderr)
+            self.assertEqual(self.deprecated(74), 1)
+        bindings.write_text(json.dumps({f"sha256:{BUILD}": {"x86_64-pc-linux-gnu": "base"}}))
+        released = self.run_tool(74, "release", "--gold-bindings", str(bindings), apply=True)
+        self.assertEqual(released.returncode, 0, released.stderr)
+        self.assertEqual(self.deprecated(74), 0)
 
     def test_a_qwen_container_class_is_refused(self):
         refused = self.run_tool(72, "hold", apply=True)
