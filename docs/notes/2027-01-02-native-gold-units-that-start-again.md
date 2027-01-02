@@ -24,10 +24,10 @@ The code came from a worry about time checks: a gold unit reported each crop's t
 ## What changed
 
 - A suspended gold unit goes on where it stopped, as pages do.
-- Crop times and the limit on a crop leave suspensions out, in both workers.
+- Crop times and the limit on a crop leave suspensions out, in both workers, also the one-second ones of a CPU time limit. Each counts as a tenth of a second.
 - A gold workunit's `rsc_fpops_bound` is 20 times its estimate, not 200 times.
 
-The test `a_unit_longer_than_the_gap_between_suspensions_ends` suspends a unit of 3 seconds every half second. With the old code the unit hadn't ended after 20 seconds. We haven't run the new worker under a real BOINC client yet.
+The test `a_unit_longer_than_the_gap_between_suspensions_ends` suspends a unit of 3 seconds every half second. With the old code the unit hadn't ended after 20 seconds. The test `suspensions_count_neither_for_the_limit_nor_in_the_report` gives a crop 250 seconds of running and suspends it for a second after each, under a limit of 300 seconds. We haven't run the new worker under a real BOINC client yet.
 
 Computers that already have version 1.01 keep the fault until a new native build is released.
 

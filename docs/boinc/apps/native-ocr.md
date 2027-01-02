@@ -69,7 +69,9 @@ The models stay in the project directory. They're hard-linked into the slot, or 
 
 The three rows with no equivalent are real differences. A native task runs under the BOINC account with no sandbox. That's the same position as native `usnm_quality`, and the difference is that this one runs a large C++ program over scans. The scans come from the project.
 
-A gold unit stops with a suspension and goes on after it, like a page. Until January 2027 it started again from its first crop, so on a computer where BOINC may use 99% of the CPU time, which suspends every task for a second in every 100, it never ended ([note](../../notes/2027-01-02-native-gold-units-that-start-again.md)). Its crop times and its limit on a crop leave suspensions out. That limit is on the crop's running time in both workers, not on its CPU time, because the validator refuses a crop that ran longer.
+A gold unit stops with a suspension and goes on after it, like a page. Until January 2027 it started again from its first crop, so on a computer where BOINC may use 99% of the CPU time, which suspends every task for a second in every 100, it never ended ([note](../../notes/2027-01-02-native-gold-units-that-start-again.md)). The installed Linux version 1.01 still does that, until a new native version is released.
+
+A gold crop has two limits in the native worker. The engine's `RLIMIT_CPU` is the one in the table. The worker also ends a crop that has run for `timeout_secs`, because the validator refuses one that ran longer. The container worker has only the second. That time leaves suspensions out: the worker looks at the clock ten times a second, and a gap of more than half a second between two looks counts as a tenth of a second (`PageClock::fine`). So at a CPU time limit of 50%, where BOINC suspends a task every other second, a crop still gets nearly its whole limit. A crop also ends 72 hours after it started, suspensions included.
 
 ## A build's identity
 
@@ -250,7 +252,7 @@ Under this host's load, with the usual 1200 s deadline, the first pass of 48 pag
 
 The container failed 6 pages for taking over 1200 s on the clock. Native finished 5 of them, using 497 to 1099 CPU seconds. The sixth page needs about 1370 CPU seconds in either build, so `SIGXCPU` stopped native too. All 6 are identical at the 3600 s deadline. The 2 native reads killed in testing are left out of this table.
 
-So on a loaded host a native task gets more clock time than a container task for the same job. A native page can take far longer than `timeout_secs` by the clock if the host is busy, up to BOINC's own bounds. A page that needs more CPU than `timeout_secs` fails in both. The deadline doesn't change a page's bytes, only whether the page finishes. Gold keeps its deadline by the system's clock in both builds.
+So on a loaded host a native task gets more clock time than a container task for the same job. A native page can take far longer than `timeout_secs` by the clock if the host is busy, up to BOINC's own bounds. A page that needs more CPU than `timeout_secs` fails in both. The deadline doesn't change a page's bytes, only whether the page finishes. When these pages were measured, gold kept its deadline by the system's clock in both builds. It now limits [each crop's running time](#limits).
 
 ### A page that is too slow (#1919)
 
