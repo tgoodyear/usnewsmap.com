@@ -201,7 +201,7 @@ fn a_long_reading_is_cut_and_the_unit_goes_on() {
                 pass  # the reader has enough
             return
 "#;
-    std::fs::write(&bin, format!("{head}{long}{tail}")).unwrap();
+    usnm_test_support::write_executable(&bin, format!("{head}{long}{tail}")).unwrap();
     let mut job: usnm_ocr_contract::qwen::Job =
         serde_json::from_slice(&std::fs::read(slot.join(JOB_FILE)).unwrap()).unwrap();
     job.prompt_version = usnm_ocr_contract::qwen::PROMPT_VERSION_LOOP_GUARD;
