@@ -48,6 +48,10 @@ pub struct QwenCheckpoint {
     /// The current run's GPU time as last saved, folded into `gpu_ms` when the next run starts.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub run_ms: u64,
+    /// Whether all of `gpu_ms` and `run_ms` leaves out the time BOINC had the task suspended. An
+    /// app version before 1.25 counted that time and wrote no such field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active_clock: bool,
     /// How long the runs of this task have read crops so far, without the time BOINC had it
     /// suspended: what the job's time limit counts, so a resumed task does not start it again.
     /// An older checkpoint without it counts as no time used.
@@ -95,7 +99,9 @@ pub const MAX_RESTART_NOTE: usize = 240;
 impl QwenCheckpoint {
     pub fn load_valid(work: &Path, job: &Job, model: &str, device: &str) -> Option<Self> {
         let bytes = std::fs::read(work.join(CHECKPOINT_FILE)).ok()?;
-        let cp: Self = serde_json::from_slice(&bytes).ok()?;
+        let mut cp: Self = serde_json::from_slice(&bytes).ok()?;
+        // Nothing counted yet: all that follows is this version's.
+        cp.active_clock |= cp.gpu_ms == 0 && cp.run_ms == 0;
         if cp.v != VERSION
             || cp.job_id != job.id
             || cp.engine != job.engine
@@ -306,6 +312,7 @@ mod tests {
             llama_restarts: 0,
             gpu_ms: 0,
             run_ms: 0,
+            active_clock: true,
             elapsed_ms: 0,
             restart_log: vec![],
             crop_errors: errors,
@@ -351,6 +358,7 @@ mod tests {
             llama_restarts: 0,
             gpu_ms: 0,
             run_ms: 0,
+            active_clock: true,
             elapsed_ms: 1,
             restart_log: vec![],
             crop_errors: vec![],
@@ -421,6 +429,7 @@ mod tests {
             llama_restarts: 0,
             gpu_ms: 0,
             run_ms: 0,
+            active_clock: true,
             elapsed_ms: 0,
             restart_log: vec![],
             crop_errors: errors.iter().map(|e| (*e).to_owned()).collect(),

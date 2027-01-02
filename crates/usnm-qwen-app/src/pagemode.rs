@@ -1427,6 +1427,7 @@ mod tests {
             llama_restarts: 0,
             gpu_ms: 0,
             run_ms: 0,
+            active_clock: true,
             elapsed_ms: 0,
             restart_log: vec![],
             crop_errors: vec![],

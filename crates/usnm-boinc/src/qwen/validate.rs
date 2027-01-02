@@ -566,7 +566,12 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
     // count as crops that do not agree.
     let counted = *unit.as_ref().unwrap_or(&0);
     let long = counted > CROPS_PER_LEFT_OUT;
-    let agreeing = agreeing_crops(&crops, worded.as_ref(), min_dice);
+    let (agreeing, voting) = match &consensus {
+        Some(j) if j.basis == super::consensus::Basis::CropConsensusV2 => {
+            consensus_vote(j, [&la.readings, &lb.readings], counted)
+        }
+        _ => (agreeing_crops(&crops, worded.as_ref(), min_dice), counted),
+    };
     // A unit the released versions take settles by its pages as well, as it always has.
     let by_pages = !long && same_crops(&la, &lb) && pages_settle(agreed_pages, page_verdicts.len());
     let same_set = same_crops(&la, &lb) || same_crops_but_few_left_out(&la, &lb);
@@ -578,7 +583,7 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
         && verdict.is_err()
         && !page_verdicts.is_empty()
         && same_set
-        && (pages_settle(agreeing, counted) || by_pages)
+        && (pages_settle(agreeing, voting) || by_pages)
     {
         // A benchmark bundle settles as any bundle does, in memory: nothing repacks its
         // disagreeing pages, so it needs no marker. Its pages only group unrelated crops, so the
@@ -608,8 +613,8 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
     if benchmark && long && bundle_verdict == BundleVerdict::PageV1 && verdict.is_ok() {
         if !same_set {
             verdict = Err("the results do not account for the same crops".into());
-        } else if !pages_settle(agreeing, counted) {
-            verdict = Err(format!("only {agreeing} of {counted} crops agree"));
+        } else if !pages_settle(agreeing, voting) {
+            verdict = Err(format!("only {agreeing} of {voting} crops agree"));
         }
     }
     if let Some(log) = log {
@@ -693,6 +698,30 @@ fn agreeing_crops(
                 && worded.is_none_or(|w| w.contains(c.id.as_str()))
         })
         .count()
+}
+
+/// Under a rule that judges crop by crop, how many of a unit's `counted` crops agree and how many
+/// have a vote. The rule's own states decide: two looped readings are no agreement however alike
+/// they are. A crop both hosts read and found no text in has no vote, as in the rule itself; one
+/// that a host refused or has no reading of still counts against the pair.
+fn consensus_vote(
+    judged: &super::consensus::Judged,
+    hosts: [&Readings; 2],
+    counted: usize,
+) -> (usize, usize) {
+    use super::consensus::CropState;
+    // A blank answer is a reading here: the rule takes a crop a host has no answer for as blank too.
+    let [a, b] = hosts.map(|h| -> std::collections::HashSet<&str> {
+        h.readings.iter().map(|r| r.id.as_str()).collect()
+    });
+    let of = |state| judged.crops.iter().filter(move |c| c.state == state);
+    let textless = (of(CropState::NoText))
+        .filter(|c| a.contains(c.id.as_str()) && b.contains(c.id.as_str()))
+        .count();
+    (
+        of(CropState::Agree).count(),
+        counted.saturating_sub(textless),
+    )
 }
 
 /// Under `strict-v2`, a page that agreed only on crops with no word on
@@ -1620,6 +1649,57 @@ pub(crate) mod tests {
         let long = host("long", [256, 4], &|_, _| false);
         let page = host("long-page", [256, 4], &|p, c| p == 0 && c < 200);
         assert_eq!(settles(&long, &page), [false; 2]);
+    }
+
+    /// Under `crop-consensus-v2` a benchmark unit is counted by that rule's own states.
+    #[test]
+    fn a_benchmark_unit_under_consensus_counts_only_the_crops_that_rule_passes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = (0..300)
+            .map(|i| format!("sample-synthetic-public_public-000:c{i:03}"))
+            .collect();
+        let looped = "the same words again ".repeat(60);
+        let settles = |tag: &str, a: &dyn Fn(usize) -> String, b: &dyn Fn(usize) -> String| {
+            let host = |side: &str, text: &dyn Fn(usize) -> String| {
+                let texts: Vec<String> = (0..300).map(text).collect();
+                let refs: Vec<(&str, &str)> = (ids.iter().zip(&texts))
+                    .map(|(i, t)| (i.as_str(), t.as_str()))
+                    .collect();
+                write_crops(tmp.path(), &format!("{tag}-{side}"), &refs, Some(300))
+            };
+            let (a, b) = (host("a", a), host("b", b));
+            let job = job_of(tmp.path(), &format!("{tag}-a"), &a, &ids);
+            let opts = Compare {
+                min_dice: 0.7,
+                rule: Rule::CropConsensusV2,
+                bundle_verdict: BundleVerdict::PageV1,
+                log: None,
+                pages: Some(tmp.path()),
+                crop_states: Some(tmp.path()),
+                guard_job: Some(&job),
+            };
+            compare_with(&a, &b, opts).map_err(|e| e.to_string())
+        };
+        let first = |n: usize, then: &str| {
+            let then = then.to_owned();
+            move |i: usize| {
+                if i < n {
+                    then.clone()
+                } else {
+                    LONG_A.to_owned()
+                }
+            }
+        };
+        // Identical on both sides, and looped.
+        settles("looped", &first(300, &looped), &first(300, &looped)).unwrap_err();
+        settles("mostly", &first(200, &looped), &first(200, &looped)).unwrap_err();
+        settles("some", &first(100, &looped), &first(100, &looped)).unwrap();
+        // Blank on both sides: no vote either way.
+        settles("blank", &first(200, ""), &first(200, "")).unwrap();
+        settles("all-blank", &first(300, ""), &first(300, "")).unwrap_err();
+        // Read differently.
+        settles("differ", &first(200, LONG_A), &first(200, LONG_B)).unwrap_err();
+        settles("few", &first(100, LONG_A), &first(100, LONG_B)).unwrap();
     }
 
     /// `files` as a result that ran out of time.

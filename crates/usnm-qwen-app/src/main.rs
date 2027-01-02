@@ -860,6 +860,7 @@ fn run_crops(
             llama_restarts: 0,
             gpu_ms: 0,
             run_ms: 0,
+            active_clock: true,
             elapsed_ms: 0,
             restart_log: Vec::new(),
             crop_errors: Vec::new(),
@@ -1179,6 +1180,7 @@ fn run_crops(
     let crop_errors = cp.crop_errors.clone();
     let discarded_tokens = cp.discarded_tokens.clone();
     let gpu_ms_total = cp.gpu_ms;
+    let active_clock = cp.active_clock;
     let out_readings = if l.job.page_mode.is_some() {
         // Read in completion order; reported in the unit's order.
         pagemode::in_crop_order(&l.job, cp.readings)
@@ -1344,7 +1346,10 @@ fn run_crops(
             &pagemode::tokens_by_page(&l.job, &out_readings, &discarded_tokens),
         );
         r_diag.extend(pagemode::gpu_ms_entries(&shares));
-        r_diag.insert(GPU_MS_CLOCK_KEY.into(), GPU_MS_CLOCK_ACTIVE.into());
+        // Time saved by an app that counted suspensions stays unmarked, and so out of the costs.
+        if active_clock {
+            r_diag.insert(GPU_MS_CLOCK_KEY.into(), GPU_MS_CLOCK_ACTIVE.into());
+        }
     }
     let device = gpu.device_label.clone();
     let readings = Readings {
@@ -2446,6 +2451,7 @@ mod tests {
             llama_restarts: 0,
             gpu_ms: 0,
             run_ms: 0,
+            active_clock: true,
             elapsed_ms: 0,
             restart_log: Vec::new(),
             crop_errors: Vec::new(),
@@ -2802,6 +2808,7 @@ mod tests {
             llama_restarts: 0,
             gpu_ms: 0,
             run_ms: 0,
+            active_clock: true,
             elapsed_ms: 0,
             restart_log: Vec::new(),
             crop_errors: Vec::new(),

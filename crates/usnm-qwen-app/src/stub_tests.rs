@@ -373,6 +373,7 @@ fn a_long_unit_goes_on_without_a_crop_the_server_hangs_at() {
         llama_restarts: 0,
         gpu_ms: 0,
         run_ms: 0,
+        active_clock: true,
         elapsed_ms: 0,
         restart_log: vec![],
         crop_errors: vec![job.crops[0].id.clone(), job.crops[1].id.clone()],
@@ -432,6 +433,7 @@ fn a_long_unit_fails_rather_than_leave_out_more_crops_than_the_server_allows() {
             llama_restarts: 0,
             gpu_ms: 0,
             run_ms: 0,
+            active_clock: true,
             elapsed_ms: 0,
             restart_log: vec![],
             crop_errors: job.crops[..3].iter().map(|c| c.id.clone()).collect(),
@@ -487,6 +489,7 @@ fn a_blank_crop_after_one_left_out_for_crashing_is_read() {
         llama_restarts: 0,
         gpu_ms: 0,
         run_ms: 0,
+        active_clock: true,
         elapsed_ms: 0,
         restart_log: vec![],
         crop_errors: vec![],
@@ -528,6 +531,7 @@ fn exits_at_a_crop_are_counted_after_their_notes_are_gone() {
         llama_restarts: 0,
         gpu_ms: 0,
         run_ms: 0,
+        active_clock: true,
         elapsed_ms: 0,
         restart_log: vec![],
         crop_errors: vec![],
@@ -948,6 +952,7 @@ fn a_resumed_task_whose_server_does_not_start_keeps_its_readings() {
         llama_restarts: 0,
         gpu_ms: 0,
         run_ms: 0,
+        active_clock: true,
         elapsed_ms: 0,
         restart_log: vec![],
         crop_errors: vec![],
@@ -1059,6 +1064,7 @@ fn a_resumed_task_goes_on_with_the_time_it_had_left() {
         llama_restarts: 0,
         gpu_ms: 0,
         run_ms: 0,
+        active_clock: true,
         elapsed_ms,
         restart_log: vec![],
         crop_errors: vec![],
@@ -1324,6 +1330,33 @@ fn page_mode_does_not_count_a_suspension() {
     let gpu = readings.diag["gpu_ms_by_page"].strip_prefix("0=").unwrap();
     let gpu: u64 = gpu.parse().unwrap();
     assert!(gpu < result.load_ms + 8_500, "{gpu}");
+}
+
+/// Time an older app saved may have suspensions in it, so the result does not call it active.
+#[test]
+fn a_page_resumed_from_an_older_app_is_not_marked_active() {
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    // A checkpoint with no time in it yet has nothing of the older app's.
+    for (gpu_ms, marker) in [(500, None), (0, Some("active"))] {
+        let (_tmp, slot, _state) = staged_page("ok", 2, 1);
+        let job: Job =
+            serde_json::from_slice(&std::fs::read(slot.join(JOB_FILE)).unwrap()).unwrap();
+        let cp = serde_json::json!({
+            "v": VERSION, "job_id": job.id, "engine": job.engine,
+            "model": crate::test_support::xiaomi_model().name, "device": "cpu",
+            "readings": [], "gpu_ms": gpu_ms,
+        });
+        std::fs::write(slot.join(CHECKPOINT_FILE), cp.to_string()).unwrap();
+        assert!(page_checkpoint(&slot).is_some());
+        run_slot_with(&slot, None, None).unwrap();
+        let readings = page_readings(&slot);
+        assert_eq!(readings.outcome, Outcome::Ok);
+        let got = readings.diag.get("gpu_ms_clock").map(String::as_str);
+        assert_eq!(got, marker, "{gpu_ms}");
+    }
 }
 
 /// The time a page-mode task used is saved while a request hangs, and a later run goes on from it.
