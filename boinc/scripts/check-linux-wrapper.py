@@ -23,12 +23,14 @@ OLDEST_GLIBC = (2, 31)
 # asked for a retry aborted or finished without outputs (#2732), and lets a container run on after
 # the volunteer has suspended BOINC (#2796). The suspend patch's mark is its newest part: without it,
 # a task waits for a dead container after the BOINC service was stopped. Without the CPU limit patch, tasks fail where Podman
-# can't limit a container (#2748), and without the start retry patch, where it is too busy to start one.
+# can't limit a container (#2748), and without the start retry patch, where it is too busy to start one. Without the
+# usage patch, the client gets the CPU time and memory of all tasks together as those of each one.
 PATCH_MARKS = {
     "patch-wrapper-temporary-exit.py": b"the app asked for a temporary exit",
     "patch-wrapper-suspend.py": b"removed the dead container; the task goes on from its checkpoint",
     "patch-wrapper-start-retry.py": b"the container can\'t be started now; trying again",
     "patch-wrapper-cpu-limit.py": b"no CPU, memory or process limit is possible here",
+    "patch-wrapper-usage.py": b"can't see the container's processes; assuming it uses all its CPUs",
 }
 PT_LOAD, PT_DYNAMIC = 1, 2
 DT_NULL, DT_STRTAB, DT_VERNEED, DT_VERNEEDNUM = 0, 5, 0x6FFFFFFE, 0x6FFFFFFF

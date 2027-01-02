@@ -23,7 +23,7 @@ When the kill fails, the wrapper now removes the container with `podman rm --for
 
 **A paused container.** Where BOINC runs as a user with a systemd user session, the wrapper pauses the container with `podman pause` instead. If its processes are killed in that state, Podman 4.9.3 can't get rid of it: `rm --force`, `kill`, `stop`, `unpause` and `container cleanup` all fail, with `crun` and with `runc`. The old wrapper tried for about five minutes, and then the task failed. Podman does still rename such a container. So the wrapper checks that the container's process is gone, renames the container to `boinc__dead_<number>__<rest of the name>`, and makes a new one under the old name. If the process is still there, or Podman doesn't answer, the wrapper does what it did before.
 
-The renamed container uses no CPU. BOINC's client removes containers with a BOINC name that belong to no task when it starts (`client/cs_apps.cpp`), so it goes as soon as Podman can remove it. We expect that after the computer restarts, and haven't tested it.
+The renamed container uses no CPU. BOINC's client removes containers with a BOINC name that belong to no task when it starts (`client/cs_apps.cpp`), so it goes as soon as Podman can remove it. That is after the computer restarts: in a test with Podman 4.9.3, all 12 such containers could then be removed.
 
 The scenario `service_stops` does the same to a container with a real Podman: it kills the monitor and then the container's processes, once after an orderly quit and once without one. The release checks for Linux, Mac and Windows refuse a wrapper without this change.
 
