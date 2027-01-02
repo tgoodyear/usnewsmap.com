@@ -65,7 +65,8 @@ An exception to ADR-0009 covers exactly these Cloudflare credentials:
 
 6. **The Terraform token** `usnm-terraform` (added 30 November 2026), for
    [`infra/cloudflare`](../../../infra/cloudflare/README.md). It has Cache Rules Edit, Config Rules
-   Edit, Zone Settings Read and Zone Observability Edit on `usnewsmap.com`, and object read and
+   Edit, Zone Settings Edit, Zone WAF Edit and Zone Observability Edit on `usnewsmap.com` (the
+   settings and WAF permissions since 2 January 2027; it had Zone Settings Read), and object read and
    write on the R2 bucket `usnm-tfstate` only. It has no tunnel permission: Cloudflare Tunnel Edit
    is account-wide, and a holder could point any tunnel's connector at any address it can reach
    on the home network. Tunnel ingress stays with the operator token (item 3), in the
@@ -75,7 +76,10 @@ An exception to ADR-0009 covers exactly these Cloudflare credentials:
    and the production CI identity has Secrets User on those two secrets alone
    (`infra/modules/edge-worker-ci.bicep`). The `cloudflare` workflow reads them only in its `prod`
    job on main; pull requests run without them. A leaked token could change the site's cache and
-   configuration rules until the next daily apply puts them back. `scripts/ci/no-shared-keys.sh`
+   configuration rules, and the zone settings in Terraform, until the next daily apply puts them back.
+   It could also change what Terraform doesn't manage yet, the zone's other settings and its firewall
+   and rate limiting rules, and no apply would restore those. WAF access is there for bringing the
+   managed firewall and rate limiting rules into Terraform. `scripts/ci/no-shared-keys.sh`
    allows exactly the two lines that name it. The home network's address, which one Configuration Rule
    names, is kept out of the public repository the same way: it is the secret `usnm-prod-home-egress-ip`
    in the same vault, read by the same identity, and Terraform takes it as a variable.

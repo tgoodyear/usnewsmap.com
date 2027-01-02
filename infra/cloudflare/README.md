@@ -8,7 +8,9 @@ Terraform for the `usnewsmap.com` zone's settings that the Worker deploys don't 
   `rules/cache-other.json`.
 - **Configuration Rules** (`http_config_settings`): `scripts/onprem/serving/azure-proxy-config-rule.json`
   ([ADR-0028](../../docs/design/adr/0028-cloudflare-with-azure-origin.md)), after any in `rules/config-other.json`.
-- **TLS**: 1.2 or newer from visitors, and strict certificate checks on origins.
+- **TLS**: 1.2 or newer from visitors, and strict certificate checks on origins. The minimum doesn't cover R2
+  custom domains: `models.usnewsmap.com` has its own, set to 1.2 on the bucket `usnm-boinc-models` and not in
+  Terraform.
 - **Request tracing**: off, since traces would carry the search words.
 
 The rule files stay in `scripts/onprem/serving/`, next to the tests that check them. Terraform
