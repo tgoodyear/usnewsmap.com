@@ -251,8 +251,8 @@ fn device_probe_within(
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let mut child = cmd
-        .spawn()
+    // A probe that hangs in the driver must not outlive an app that is killed meanwhile.
+    let mut child = crate::spawn::spawn(std::mem::replace(cmd, Command::new("")))
         .map_err(|e| format!("{program} did not start: {e}"))?;
     let started = Instant::now();
     loop {

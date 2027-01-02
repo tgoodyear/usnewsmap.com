@@ -97,13 +97,19 @@ pub const MAX_RESTART_NOTES: usize = 16;
 pub const MAX_RESTART_NOTE: usize = 240;
 
 impl QwenCheckpoint {
-    /// How many readings this job has saved for `device`, before the model is chosen.
-    pub fn saved_readings(work: &Path, job: &Job, device: &str) -> usize {
-        std::fs::read(work.join(CHECKPOINT_FILE))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-            .and_then(|cp| Self::load_valid(work, job, &cp.model, device))
-            .map_or(0, |cp| cp.readings.len())
+    /// What this job has saved for `device`, before the model is chosen.
+    pub fn load_any_model(work: &Path, job: &Job, device: &str) -> Option<Self> {
+        let bytes = std::fs::read(work.join(CHECKPOINT_FILE)).ok()?;
+        let cp: Self = serde_json::from_slice(&bytes).ok()?;
+        Self::load_valid(work, job, &cp.model, device)
+    }
+
+    /// Whether a unit of `crops` has nothing left to ask a server. A task ended after its last
+    /// crop and before its result was written has every crop. One whose earlier runs used all its
+    /// time ends as out of time, and must not hold the card for the minutes a server takes to load.
+    pub fn needs_no_server(&self, crops: usize, deadline: Duration) -> bool {
+        self.readings.len() + self.crop_errors.len() == crops
+            || Duration::from_millis(self.elapsed_ms) >= deadline
     }
 
     pub fn load_valid(work: &Path, job: &Job, model: &str, device: &str) -> Option<Self> {

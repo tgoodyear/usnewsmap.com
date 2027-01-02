@@ -264,15 +264,21 @@ replaced it.
   nothing.
 - **Card in use by other programs.** When the device is large enough but too little of its memory
   is free, the app postpones the task with `boinc_temporary_exit`, and BOINC Manager shows how
-  much is free and how much is needed. A task that has read nothing waits up to four times, 15
-  minutes apart. A task with saved readings waits up to 24 times, 30 minutes apart (12 hours), and
-  then goes on from `qwen_checkpoint.json`. The count, kept in the slot with the number of saved
-  readings, starts again only after new readings. A card that is still busy after the last try
-  ends the task as `no_gpu`. This holds for every Vulkan class, each with its own free-memory
-  limit. The CUDA classes never wait for memory.
+  much is free and how much is needed. A task that has read nothing tries again every 15 minutes
+  for an hour. A task with saved readings tries every 30 minutes for 12 hours, and goes on from
+  `qwen_checkpoint.json` once the memory is free. The client ends such a wait early when another
+  GPU task finishes, and a computer may be off for a night, so the app gives up only when both
+  the time and that many tries (4 or 24) are used. The wait, kept in the slot with the number of
+  saved readings, starts again only after new readings. A card that is still busy then ends the
+  task as `no_gpu`. A task that has already read everything needs no memory and gives its result
+  at once. This holds for every Vulkan class, each with its own free-memory limit. The CUDA
+  classes never wait for memory. During a wait the client asks the project for no new work for
+  that GPU type, also on a computer with several such GPUs; tasks it already has go on.
+- **Limit on temporary exits.** The client aborts a task at its 101st temporary exit, counting
+  every reason. The app counts them in the slot (`usnm_temporary_exits`) and asks for at most 90.
 - **Server left behind.** On Linux the kernel kills `llama-server` when the app dies without
   stopping it (a crash, SIGKILL or a plain SIGTERM), so it can't keep the card's memory from the
-  restarted task. The Windows and macOS apps have no such protection.
+  restarted task. The device listing is covered too. The Windows and macOS apps have no such protection.
 - **Slow device probe.** The listing has a 300 s deadline. A probe that answers without a usable
   device ends `no_gpu` at once. So does a probe that fails, for example because Windows blocked
   `llama-server` or one of its libraries. `diag.txt` then gives the exit status, or the error that
