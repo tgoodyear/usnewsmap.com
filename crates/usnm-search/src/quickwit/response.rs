@@ -480,7 +480,7 @@ mod tests {
         assert_eq!(
             r["query"],
             format!(
-                "day:[{} TO {}] AND state:IN [GA SC] AND lccn:IN [sn99000001] \
+                "day:[{} TO {}] AND state:IN [\"GA\" \"SC\"] AND lccn:IN [\"sn99000001\"] \
                  AND front_page:true AND lccn:sn99000001",
                 f.from_day(),
                 f.to_day()
