@@ -986,7 +986,8 @@ podman exec usnm-boinc-server php /usr/local/lib/usnm-boinc/app-version-hold.php
 ```
 
 - `--action hold` and `--action release` set `deprecated` on one `usnm_ocr` or `usnm_gold`
-  container (`docker`) version. `--action min-version` sets `usnm_ocr`'s `min_version`, which
+  container (`docker`) version, or on one native `usnm_qwen`, `usnm_ocr_native` or
+  `usnm_gold_native` version. `--action min-version` sets `usnm_ocr`'s `min_version`, which
   keeps every version from that number up loaded, so units pinned to an older version are still
   sent after a newer one is released. Registration keeps it: `register-apps.php` writes the
   database's `min_version` into `project.xml` for each app already registered before BOINC's
@@ -1006,7 +1007,7 @@ podman exec usnm-boinc-server php /usr/local/lib/usnm-boinc/app-version-hold.php
   many the change strands as `stranded_trial_workunits`.
 - A `usnm_gold` release also needs `/usr/local/lib/usnm-boinc/gold-engine-platforms.json` (or
   `--gold-bindings FILE`) to bind the worker that the version's `Dockerfile` pins on its
-  platform.
+  platform. A `usnm_gold_native` release needs the same for its native build.
 
 The controller checks the other side. Before it submits bundles, it refuses a tick whose
 `bundle_app_version` the scheduler wouldn't send: held, unpublished, or outranked on a
