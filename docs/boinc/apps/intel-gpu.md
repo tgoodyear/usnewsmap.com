@@ -276,8 +276,8 @@ replaced it.
   that GPU type, also on a computer with several such GPUs; tasks it already has go on.
 - **Limit on temporary exits.** The client aborts a task at its 101st temporary exit, counting
   every reason, and also exits the app did not ask for, such as a lost heartbeat. The app counts
-  its requests (`usnm_temporary_exits`) and its starts (`usnm_starts`) in the slot, and asks for
-  no more once either shows 90 exits.
+  its requests (`usnm_temporary_exits`) and its starts (`usnm_starts`, without those that ended because
+  the client told the app to quit) in the slot, and asks for no more once either shows 90 exits.
 - **Server left behind.** On Linux the kernel kills `llama-server` when the app dies without
   stopping it (a crash, SIGKILL or a plain SIGTERM), so it can't keep the card's memory from the
   restarted task. The device listing is covered too. The Windows and macOS apps have no such protection.

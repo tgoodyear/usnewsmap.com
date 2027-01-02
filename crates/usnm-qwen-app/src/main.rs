@@ -35,7 +35,7 @@ mod verified;
 use crate::locks::resolve_model;
 use crate::{
     boinc::{
-        boinc_info, count_start, postpone_driver_missing, postpone_gpu_busy,
+        boinc_info, count_start, forget_quit_start, postpone_driver_missing, postpone_gpu_busy,
         postpone_probe_timeout, runtime_info, start_boinc_control, DRIVER_POSTPONE_SECS,
         PROBE_POSTPONE_SECS, TEMPORARY_EXIT_FILE,
     },
@@ -232,6 +232,21 @@ pub fn run_slot_with(
     existing_port: Option<u16>,
     deadline_override: Option<Duration>,
 ) -> anyhow::Result<()> {
+    count_start(work)?;
+    let control = start_boinc_control(work);
+    let ended = run_unit(work, existing_port, deadline_override, &control);
+    if ended.is_ok() && control.should_exit() == Some("quit") {
+        forget_quit_start(work)?;
+    }
+    ended
+}
+
+fn run_unit(
+    work: &Path,
+    existing_port: Option<u16>,
+    deadline_override: Option<Duration>,
+    control: &BoincControl,
+) -> anyhow::Result<()> {
     let readings_out = resolve_slot_file(work, READINGS_FILE);
     let result_out = resolve_slot_file(work, RESULT_FILE);
     let diag_out = resolve_slot_file(work, DIAG_FILE);
@@ -253,8 +268,6 @@ pub fn run_slot_with(
     }
     write_atomic(&fraction_out, b"0.0\n")?;
 
-    count_start(work)?;
-    let control = start_boinc_control(work);
     let mut diag = Diag::new();
     let mut host = Host::default();
     boinc_info(work, &mut host, &mut diag);
@@ -416,7 +429,7 @@ pub fn run_slot_with(
                     &gpu,
                     existing_port,
                     deadline,
-                    &control,
+                    control,
                     &mut diag,
                 ) {
                     Some(done) => done,
@@ -2797,6 +2810,11 @@ mod tests {
         run_slot_with(&quit_slot, None, Some(Duration::from_secs(5))).unwrap();
         assert!(!quit_slot.join(FINISH_FILE).exists());
         assert_eq!(std::fs::read(&quit_mmap).unwrap()[0], 0);
+        // The client does not count a quit it asked for, so neither does the app.
+        let starts = || std::fs::read_to_string(quit_slot.join(boinc::STARTS_FILE)).unwrap();
+        assert_eq!(starts().trim(), "0");
+        run_slot_with(&quit_slot, None, Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(starts().trim(), "1");
     }
 
     /// How a scripted `llama-server` answers one request.

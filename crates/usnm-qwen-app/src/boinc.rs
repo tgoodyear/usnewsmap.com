@@ -175,13 +175,24 @@ pub(crate) fn count_start(work: &Path) -> anyhow::Result<()> {
     write_atomic(&starts, format!("{n}\n").as_bytes())
 }
 
+/// Takes this start back after a `<quit/>`: the client starts such a task again without counting
+/// an exit. Not when the app had already asked for a temporary exit, which the client counts.
+pub(crate) fn forget_quit_start(work: &Path) -> anyhow::Result<()> {
+    if work.join(TEMPORARY_EXIT_FILE).exists() {
+        return Ok(());
+    }
+    let starts = work.join(STARTS_FILE);
+    let n = read_count(&starts).saturating_sub(1);
+    write_atomic(&starts, format!("{n}\n").as_bytes())
+}
+
 /// Asks the client to restart the task after `secs`; BOINC Manager shows `reason` meanwhile.
 /// Every temporary exit goes through here. Returns `false`, and asks for nothing, once the task
 /// has had [`MAX_TASK_EXITS`]. The count is saved first, or a lost save would let it go on for ever.
 ///
 /// The client does not tell the app its own count, so every earlier start stands for one exit,
-/// also those the client does not count, such as a restart of the computer. That only ends the
-/// waiting sooner: a task that reads without trouble never asks.
+/// except after a quit the client asked for ([`forget_quit_start`]). A sudden restart of the
+/// computer counts here though not at the client, which only ends the waiting sooner.
 pub(crate) fn request_restart(work: &Path, secs: u32, reason: &str) -> anyhow::Result<bool> {
     let counter = work.join(TEMPORARY_EXITS_FILE);
     let used = read_count(&counter);
