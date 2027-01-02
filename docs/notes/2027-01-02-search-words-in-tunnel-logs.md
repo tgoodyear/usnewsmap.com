@@ -44,6 +44,41 @@ First 16 digits of each marker's sha256, in the order plain, `Referer`, encoded 
 - old filter, 02:05:05 to 02:06:14 UTC: `65c57c76b7c0cba5`, `7ab16b199e54baa4`, `a93124f244feef43`, `8a2d035f1915d413`, `c8cfbb6b14d53fdb`
 - new filter, 02:07:10 to 02:08:21 UTC: `ea732c715162c3d0`, `164c59182c45c010`, `b4007a02cf9fcccc`, `ba5e0cf0114a7649`, `ef778990b0708368`
 
+## How to repeat it
+
+Run this on a test copy only. Make a new random word for each marker, and write down the start time (`START=$(date +%s)`) before the first request. `$URL` is the tunnel's address.
+
+```bash
+get() { curl -sS --globoff --max-time 40 -o /dev/null -w '%{http_code}\n' "$@"; }
+get "$URL/v1/hits?q=$PLAIN&state=GA"
+get "$URL/?q=$PLAIN"
+get -H "Referer: $URL/?q=$REFERER" "$URL/v1/status"
+get "$URL/v1/hits?q=%22a%20$ENCODED%22"
+get "$URL/v1/hits?q=a\\$BACKSLASH"
+get "$URL/v1/hits?q=\"$QUOTE\""
+```
+
+A request the tunnel's edge refused before it reached us (`000` or `530`) is sent again. Send the six once per phase:
+
+- **Stopped or port closed:** nothing listens on the port.
+- **Drops the connection:** a listener reads the request headers and closes.
+- **Stops in the middle:** it answers `200` with `Content-Length: 90000`, sends 20,000 bytes and closes.
+
+The first three failures are behind Caddy, in the API's place. For the last three the tunnel points straight at the listener's port, in Caddy's place. The listener keeps `CF-Connecting-IP`, which is the sender's address to look for.
+
+After each phase wait three seconds, then count. `$CADDY` and `$TUNNEL` are the two unit names, and `$PHASE` is the phase's start time in seconds. Matches are of the exact word, and each occurrence counts:
+
+```bash
+journalctl -u "$CADDY" --since "@$PHASE" -o cat --no-pager | grep -c '"level":"error"'
+journalctl -u "$TUNNEL" --since "@$PHASE" -o cat --no-pager | grep -c ' ERR '
+journalctl -u "$TUNNEL" --since "@$PHASE" -o cat --no-pager | grep -oF -- "$QUOTE" | wc -l
+# at the end: every unit and every field, then files outside the journal
+journalctl --since "@$START" -o json --all --no-pager | grep -oF -- "$QUOTE" | wc -l
+grep -rlaF --exclude-dir=journal -- "$QUOTE" /var/log | wc -l
+```
+
+Repeat the marker counts for each marker and for the address. The last command found no file in either run. For the control, start cloudflared with its output sent straight to a file, close the port, send the six requests and count in that file.
+
 ## What is left
 
 - The change takes effect when the new script is installed in production and the tunnel service restarts.
