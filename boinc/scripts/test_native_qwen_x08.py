@@ -29,6 +29,10 @@ class BoincDb {
      [(bool)strpos($sql, 'r.id>1000 '), !flock($policy, LOCK_EX | LOCK_NB)]));
     if (($set['later'] ?? null) === 'slow') sleep(60);
     $set['units'] = $set['later'] ?? [];
+   } elseif (str_contains($sql, 'app_version av') && isset($set['later_versions'])) {
+    // The first look reads the versions once; every look after it finds these.
+    if (file_exists(__DIR__.'/../../looked')) $set['versions'] = $set['later_versions'];
+    touch(__DIR__.'/../../looked');
    } elseif (str_contains($sql, 'w.id,w.batch')) {
     $policy = fopen(__DIR__.'/../../.native-qwen-cohort.lock', 'c');
     file_put_contents(__DIR__.'/../../first.json', json_encode(!flock($policy, LOCK_EX | LOCK_NB)));
@@ -307,6 +311,20 @@ class X08AdmissionTest(unittest.TestCase):
         proc = self.run_helper(*args, "--accept-stranded", "--apply")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(set(self.windows().values()), {("600", "600")})
+
+    def test_a_version_withdrawn_after_the_first_read_is_seen_under_the_locks(self):
+        self.set_windows(500, 510)
+        self.unit("x08-eng-two", 1, 600)
+        before = self.policy.read_bytes()
+        # Only a version without a class still takes 505 once the window moves; then it is withdrawn.
+        windowed = [(name, 120) for name in CLASSES]
+        self.unsent([(505, 108, 0)], versions=[*windowed, ("", 120)])
+        found = json.loads((self.project / "unsent.json").read_text())
+        found["later_versions"] = [row for row in found["versions"] if row["plan_class"]]
+        (self.project / "unsent.json").write_text(json.dumps(found))
+        proc = self.run_helper("--root", "x08-eng-two", "--production", "--apply")
+        self.assertIn("1 unsent workunits (505)", proc.stderr)
+        self.assertEqual(self.policy.read_bytes(), before)
 
     def test_work_submitted_while_closed_is_reported_when_another_root_opens(self):
         self.unit("x08-eng-two", 1, 600)
