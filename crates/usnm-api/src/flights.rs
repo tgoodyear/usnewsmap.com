@@ -89,15 +89,19 @@ struct Turn {
     ticket: Option<u64>,
     /// Since when it has waited as what it is now.
     since: Instant,
+    /// When a reader first asked for it, whoever's slot it runs in.
+    reader_since: Option<Instant>,
 }
 
 impl Spot {
     pub(crate) fn new(asker: Asker) -> Self {
+        let now = Instant::now();
         Self(Mutex::new(Turn {
             asker,
             asked: false,
             ticket: None,
-            since: Instant::now(),
+            since: now,
+            reader_since: (asker == Asker::Reader).then_some(now),
         }))
     }
 
@@ -115,6 +119,22 @@ impl Spot {
     /// request if one moved it to the readers' queue.
     pub(crate) fn since(&self) -> Instant {
         self.turn().since
+    }
+
+    /// Who a search that began at `started` and has now ended was slow for,
+    /// if anyone: a reader once one has waited for it for `wait`, counted
+    /// from that reader's own request, else an agent if the whole search
+    /// took that long. A search that got no slot (`busy`) is slow for
+    /// whoever asked.
+    pub(crate) fn slow_for(&self, started: Instant, wait: Duration, busy: bool) -> Option<Asker> {
+        let reader = self.turn().reader_since;
+        if reader.is_some_and(|since| busy || since.elapsed() >= wait) {
+            Some(Asker::Reader)
+        } else if busy || started.elapsed() >= wait {
+            Some(Asker::Agent)
+        } else {
+            None
+        }
     }
 }
 
@@ -360,6 +380,7 @@ impl Flights {
     pub(crate) fn asked_by_reader(&self, spot: &Spot) {
         let mut slots = self.slots();
         let mut turn = spot.turn();
+        turn.reader_since.get_or_insert_with(Instant::now);
         if turn.asker == Asker::Reader {
             return;
         }
@@ -775,5 +796,35 @@ mod tests {
         assert!(matches!(left, (Some(ApiError::Busy), 10)));
         assert!(matches!(wanted, (Some(ApiError::Busy), 18)));
         assert_eq!(flights.queued(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_search_is_slow_for_a_reader_from_when_the_reader_asked() {
+        let flights = Flights::new(2, 8, 2);
+        let wait = Duration::from_secs(10);
+        let started = Instant::now();
+        let (running, alone) = (agent(), agent());
+        let _first = flights.slot(&running).await.unwrap();
+        let queued = agent();
+        let _queued = wait_for_slot!(flights, &queued);
+        tokio::time::advance(Duration::from_secs(8)).await;
+        assert_eq!(running.slow_for(started, wait, false), None);
+        flights.asked_by_reader(&running);
+        flights.asked_by_reader(&queued);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        // 11 s in all, but the reader has waited for 3 s only.
+        for spot in [&running, &queued, &alone] {
+            assert_eq!(spot.slow_for(started, wait, false), Some(Asker::Agent));
+        }
+        assert_eq!(running.slow_for(started, wait, true), Some(Asker::Reader));
+        assert_eq!(alone.slow_for(started, wait, true), Some(Asker::Agent));
+        // Asking again doesn't start the reader's wait anew.
+        flights.asked_by_reader(&running);
+        tokio::time::advance(Duration::from_secs(7)).await;
+        assert_eq!(running.asker(), Asker::Agent, "it kept the agent's slot");
+        for spot in [&running, &queued] {
+            assert_eq!(spot.slow_for(started, wait, false), Some(Asker::Reader));
+        }
+        assert_eq!(alone.slow_for(started, wait, false), Some(Asker::Agent));
     }
 }

@@ -611,13 +611,11 @@ where
         } else {
             drop(landing);
         }
-        if !job.warm_up
-            && job.search
-            && (outcome == "busy" || started.elapsed() >= visitor_wait(&state))
-        {
-            state
-                .metrics
-                .slow_search(job.endpoint, place.asker(), outcome);
+        if !job.warm_up && job.search {
+            let slow = place.slow_for(started, visitor_wait(&state), outcome == "busy");
+            if let Some(asker) = slow {
+                state.metrics.slow_search(job.endpoint, asker, outcome);
+            }
         }
         result
     });
