@@ -261,6 +261,33 @@ class Pilot(unittest.TestCase):
             fake.summary = {"pages": 12, "pages_pending": 12}
         self.assertEqual(xp.step(self.a, hours(109), fake)["stopped"], "no-return")
 
+    def test_a_submit_that_sends_nothing_new_leaves_the_clock_alone(self):
+        # (the submit's summary, what it marked, whether the clock is set).
+        for summary, marker, started in (
+                ({"submitted": 0, "uncertain": 0}, None, False),
+                ({"submitted": 0, "uncertain": 1}, None, False),
+                ({"submitted": 0, "uncertain": 1}, "submitting", True),
+                ({"submitted": 1, "uncertain": 0}, "submitted", True)):
+            with self.subTest(summary=summary, marker=marker):
+                self.setUp()
+                old = hours(1).isoformat()
+                self.state.write_text(json.dumps({"started_at": T0.isoformat(), "next_chunk": 1,
+                                                  "active_chunk": "members-001.json",
+                                                  "last_submitted_at": old}))
+                self.staged(1, 1, "submitted")
+                test = self
+
+                class Retry(Fake):
+                    def __call__(self, cmd):
+                        if "submit" in cmd and "--max-units" in cmd:
+                            if marker:
+                                test.staged(1, 1, marker)
+                            return json.dumps(summary)
+                        return super().__call__(cmd)
+
+                xp.step(self.a, hours(20), Retry({"pages": 4, "pages_pending": 4}))
+                self.assertEqual(self.saved()["last_submitted_at"], hours(20).isoformat() if started else old)
+
     def test_a_chunk_with_units_lacking_a_receipt_is_not_advanced_or_replayed(self):
         class Uncertain(Fake):
             def __call__(self, cmd):

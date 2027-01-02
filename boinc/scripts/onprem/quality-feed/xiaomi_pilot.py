@@ -238,7 +238,9 @@ def step(a, now=None, run=run_cmd):
                 state["last_submitted_at"] = now.isoformat()
                 save_state(a.state, state)
             raise
-        state["last_submitted_at"] = now.isoformat()
+        # A retry that finds nothing left to send must not set the clock again.
+        if got.get("submitted", 0) > 0 or chunk_pages_staged(a, name)[1] > sent:
+            state["last_submitted_at"] = now.isoformat()
         if got.get("uncertain", 0) != 0:
             # Not every unit has a `submitted` receipt: keep the chunk active and say which.
             state["unresolved"] = {"chunk": name, "uncertain": got.get("uncertain"), "at": now.isoformat()}
