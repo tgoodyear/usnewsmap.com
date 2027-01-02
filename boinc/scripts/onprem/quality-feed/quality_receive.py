@@ -19,6 +19,10 @@ bridge container (/project/...) and its languages, tab-separated, for the stage 
 and texts, the per-page units' page.jpg, loc.xml and texts.json (their quality.json stays, so
 staging never takes the page again), and incoming/<chunk>. The bundle units keep their files
 (qwen stage cuts crops from them) and submit has copied them into the download tree.
+While a unit that isn't submitted can't be read, it may hold a page of this chunk: then only
+incoming/<chunk> is removed, and the other copies stay.
+Status 3: a bundle named after another chunk's page holds a page of this one and isn't submitted
+yet. Nothing is freed, and the same call works once that chunk has gone out.
 """
 import argparse
 import hashlib
@@ -31,6 +35,7 @@ import sys
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 CHUNK_RE = re.compile(r"^c[0-9]{5}$")
 DOC_RE = re.compile(r"^[a-z0-9]+_\d{4}-\d{2}-\d{2}_ed-\d+_seq-\d+$")
+WAITS = 3
 OWNER = 1000  # boincadm, as the rest of the project tree
 
 
@@ -52,7 +57,15 @@ def sample_docs(path):
 def bundle_docs(path):
     with open(os.path.join(path, "quality.json")) as f:
         job = json.load(f)
-    return [p["doc_id"] for p in job.get("pages") or []] or [job["doc_id"]]
+    docs = [p["doc_id"] for p in job.get("pages") or []] or [job["doc_id"]]
+    if not all(isinstance(d, str) for d in docs):
+        raise ValueError("a page id is not a string")
+    return docs
+
+
+def named_doc(name):
+    """The page a unit is named after: bundle-<n>-<doc_id>, or <doc_id> for a single page."""
+    return name.split("-", 2)[-1] if name.startswith("bundle-") else name
 
 
 def after_submit(camp, inc):
@@ -63,32 +76,57 @@ def after_submit(camp, inc):
     # submit, and freeing its pages then would lose them. A run names its bundles after its first
     # page (bundle-<n>-<doc_id>), so the chunk's own are found without reading every bundle; a
     # directory without quality.json is no bundle (a crash stopped packing; staging removes it).
+    # A unit whose quality.json can't be read covers no page, and is this chunk's only by its name:
+    # a damaged one of another chunk waits for that chunk and never stops this one. While it isn't
+    # submitted it may hold any page, so this chunk's copies stay: its repair may need them.
     names = os.listdir(units) if os.path.isdir(units) else []
     wanted = set(docs)
-    own = [n for n in names if n.startswith("bundle-") and n.split("-", 2)[-1] in wanted]
-    covered = set()
-    for group in (own, [n for n in names if n not in own]):
+    own = [n for n in names if n.startswith("bundle-") and named_doc(n) in wanted]
+    # Every other unsubmitted one is read too, even once the chunk's pages are covered: staging it
+    # again may need this chunk's scans. Submitted ones are read only while a page is still missing.
+    mine = set(own)
+    rest = [n for n in names if n not in mine]
+    sent = [n for n in rest if os.path.exists(os.path.join(units, n, "submitted"))]
+    done = set(sent)
+    unsent = [n for n in rest if n not in done]
+    covered, left = set(), docs
+    unknown = []
+    for group in (own, unsent, sent):
+        if group is sent and not left:
+            break
         for n in group:
             b = os.path.join(units, n)
             if not os.path.isfile(os.path.join(b, "quality.json")):
                 continue
-            members = bundle_docs(b)
+            try:
+                members = bundle_docs(b)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                print(f"{n}: quality.json can't be read ({e})", file=sys.stderr)
+                members = []
             if not os.path.exists(os.path.join(b, "submitted")):
-                if wanted.intersection(members):
+                if named_doc(n) in wanted:
                     fail(f"{n} has no submitted marker; nothing freed")
+                # Staging the chunk it is named after repairs it, and may need this chunk's scans.
+                if wanted.intersection(members):
+                    print(f"{n} has no submitted marker and is another chunk's; nothing freed yet",
+                          file=sys.stderr)
+                    sys.exit(WAITS)
+                if not members:
+                    unknown.append(n)
                 continue
             covered.update(members)
         left = [d for d in docs if d not in covered
                 and not any(os.path.exists(os.path.join(camp, t, d, "missing")) for t in ("pages", "units"))]
-        if not left:
-            break
-    else:
+    if left:
         fail(f"{len(left)} pages are in no submitted unit (first {left[0]}); nothing freed")
     # The shipper receives the next chunk while this one stages and submits: a page that chunk
     # holds too keeps its scan and texts, so its stage never has to ask LoC.
     # One that can't be read (a receive cut short) keeps all of this chunk's copies: they are
     # freed with a later chunk's, or never, which costs disk, not correctness.
-    keep = set()
+    keep = set(docs) if unknown else set()
+    if unknown:
+        print(f"{len(unknown)} units not submitted can't be read (first {unknown[0]}); "
+              "this chunk's scans and texts stay", file=sys.stderr)
     incoming = os.path.dirname(inc)
     for other in os.listdir(incoming):
         sample = os.path.join(incoming, other, "sample.jsonl")

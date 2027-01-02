@@ -8,10 +8,12 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+# One chunk a submission unless the file sets SUBMIT_CHUNKS (a file from before it doesn't).
+Environment=SUBMIT_CHUNKS=1
 # SERVER_HOST and SERVER_CT (the BOINC server container) are set here, not passed as flags.
 EnvironmentFile=/etc/usnm/quality-ship.env
 ExecStart=/opt/usnm-quality-feed/quality-ship.sh --campaign ${CAMPAIGN} --engine-image ${ENGINE_IMAGE} \
   --max-unsent ${MAX_UNSENT} --max-chunks ${MAX_CHUNKS} --bundle-size ${BUNDLE_SIZE} \
-  --step-window-minutes 15
+  --submit-chunks ${SUBMIT_CHUNKS} --step-window-minutes 15
 SuccessExitStatus=75
 TimeoutStartSec=3h

@@ -879,6 +879,10 @@ class BuildInputs(unittest.TestCase):
         on = self.select("scripts/ci/apt-base.sh")
         self.assertEqual(on & (BOINC_IMAGES | {"image"}), {"boinc_ocr_native", "boinc_qwen"}, on)
 
+    def test_the_native_build_runs_for_the_script_that_fetches_its_models(self):
+        on = self.select("scripts/ci/fetch-tesseract-models.sh")
+        self.assertEqual(on & (BOINC_IMAGES | {"image"}), {"boinc_ocr_native"}, on)
+
     def test_the_qwen_build_runs_for_its_apt_base(self):
         # #1683: the lock is under the app's directory; the script that installs the Qwen
         # apt packages from the Ubuntu snapshot starts the Qwen build and nothing else.

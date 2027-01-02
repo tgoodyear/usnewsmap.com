@@ -178,6 +178,82 @@ class FeedTest(unittest.TestCase):
             self.assertTrue((camp / f"scans/{doc}.jpg").exists())
             self.assertTrue(inc.exists())
 
+    def test_after_submit_ignores_another_chunks_damaged_unit_but_not_its_own(self):
+        doc, second, other = (f"sn1_1900-01-01_ed-1_seq-{n}" for n in (1, 2, 3))
+        bundle = f"bundle-00002-{other}"
+        cases = {
+            # Single-page units, and a bundle named after another sample's page: found past the
+            # damaged one, which is some other chunk's.
+            "single pages": ([(doc, [doc], True), (second, [second], True), (bundle, None, False)], None),
+            "named for another": ([(f"bundle-00003-{other}", [other, doc, second], True),
+                                   (bundle, None, False), (f"bundle-00004-{other}", "[]", True)], None),
+            "ids that are no strings": ([(doc, [doc], True), (second, [second], True),
+                                         (bundle, '{"doc_id": ["a"], "pages": []}', False),
+                                         (f"bundle-00005-{other}", '{"doc_id": "x", "pages": [{"doc_id": {}}]}', True)],
+                                        None),
+            # Nothing is freed while a damaged unit may hold one of the chunk's pages.
+            "a page in no readable unit": ([(doc, [doc], True), (bundle, None, True)], "in no submitted unit"),
+            "its own, damaged": ([(f"bundle-00001-{doc}", [doc, second], True), (f"bundle-00005-{second}", None, False)],
+                                 "no submitted marker"),
+            # Exit code 3 says another chunk's bundle holds it, so the shipper tries again later.
+            "another's, not submitted": ([(doc, [doc], True), (second, [second], True), (bundle, [other, doc], False)],
+                                         "3"),
+            # Also when this chunk's own bundles already cover every page.
+            "covered, and another's not submitted": ([(f"bundle-00001-{doc}", [doc, second], True),
+                                                      (bundle, [other, doc], False)], "3"),
+        }
+        for name, (units, error) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                camp = Path(d, "quality", "v1-test")
+                inc = camp / "incoming" / "c00001"
+                inc.mkdir(parents=True)
+                (inc / "sample.jsonl").write_text("".join(json.dumps({"doc_id": x}) + "\n" for x in (doc, second)))
+                for unit, holds, submitted in units:
+                    (camp / "units" / unit).mkdir(parents=True)
+                    (camp / "units" / unit / "quality.json").write_text(
+                        json.dumps({"doc_id": holds[0], "pages": [{"doc_id": x} for x in holds]})
+                        if isinstance(holds, list) else holds or '{"doc_i')
+                    if submitted:
+                        (camp / "units" / unit / "submitted").write_text("wu\n")
+                args = ["--campaign", "v1-test", "--chunk", "c00001", "--share", d, "--after-submit"]
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                    if error == "3":
+                        with self.assertRaises(SystemExit) as e:
+                            receive.main(args)
+                        self.assertEqual(e.exception.code, 3)
+                        self.assertIn("no submitted marker", err.getvalue())
+                    elif error:
+                        with self.assertRaises(SystemExit) as e:
+                            receive.main(args)
+                        self.assertIn(error, str(e.exception))
+                    else:
+                        receive.main(args)
+                self.assertEqual(inc.exists(), bool(error))
+
+    def test_after_submit_keeps_the_copies_a_damaged_unsubmitted_unit_may_need(self):
+        doc, other = "sn1_1900-01-01_ed-1_seq-1", "sn1_1900-01-01_ed-1_seq-3"
+        for broken in ('{"doc_i', "[]", '{"doc_id": ["a"], "pages": []}'):
+            for submitted in (False, True):
+                with self.subTest(broken=broken, submitted=submitted), tempfile.TemporaryDirectory() as d:
+                    camp = Path(d, "quality", "v1-test")
+                    inc = camp / "incoming" / "c00001"
+                    inc.mkdir(parents=True)
+                    (inc / "sample.jsonl").write_text(json.dumps({"doc_id": doc}) + "\n")
+                    copies = [camp / rel for rel in (
+                        f"scans/{doc}.jpg", f"scans/{doc}.xml", f"texts/{doc}.json", f"texts/{doc}.ours.xml",
+                        f"pages/{doc}/page.jpg", f"pages/{doc}/loc.xml", f"pages/{doc}/texts.json")]
+                    good, bad = camp / f"units/bundle-00001-{doc}", camp / f"units/bundle-00002-{other}"
+                    for p in (*copies, good / "submitted", bad / ("submitted" if submitted else "page.jpg")):
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_text("x")
+                    (good / "quality.json").write_text(json.dumps({"doc_id": doc, "pages": []}))
+                    (bad / "quality.json").write_text(broken)
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        receive.main(["--campaign", "v1-test", "--chunk", "c00001", "--share", d, "--after-submit"])
+                    # BOINC has a submitted unit's files, so only one still to go out keeps them.
+                    self.assertEqual([p.exists() for p in copies], [not submitted] * len(copies))
+                    self.assertFalse(inc.exists())
+
     def test_after_submit_with_a_cut_short_neighbour_keeps_its_copies_and_finishes(self):
         with tempfile.TemporaryDirectory() as d:
             camp = Path(d, "quality", "v1-test")

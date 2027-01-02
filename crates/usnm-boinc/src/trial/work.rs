@@ -1,5 +1,8 @@
 //! The worker's side of a trial unit, inside BOINC's job container. No network use.
-use super::JOB_FILE;
+use super::{
+    prepare::{self, Grey},
+    JOB_FILE,
+};
 use crate::memgate::{Memory, ASSEMBLY, SETUP};
 use crate::{atomic_in_slot, read, worker};
 use anyhow::{ensure, Context};
@@ -13,38 +16,47 @@ use tokio::process::{Child, Command};
 use usnm_ocr_contract::{
     boinc::{self, sha256, MAX_ALTO, MAX_SCAN, MAX_TEXT},
     trial::{
-        FailureClass, Job, Model, Outcome, Reading, Result as TrialResult, Span, LAYOUTS_FILE,
-        MAX_JSON, MAX_MODEL, RESULT_FILE, TEXTS_FILE, VERSION,
+        Control, FailureClass, Job, Model, Outcome, Reading, Result as TrialResult, Span,
+        LAYOUTS_FILE, MAX_JSON, MAX_MODEL, RESULT_FILE, TEXTS_FILE, VERSION,
     },
+    trial_bundle::Preparation,
 };
 use usnm_ocr_worker::engine::{
-    self, page_clock::PageClock, EngineFailure, EngineKind, Exited, ReadFailed,
+    self,
+    page_clock::{Over, PageClock},
+    EngineFailure, EngineKind, Exited, ReadFailed,
 };
 
 const FRACTION_FILE: &str = "fraction_done";
 /// Where the job's models are laid out for the engine.
 const TESSDATA: &str = "tessdata";
 /// How often a running engine's memory is looked at.
-const SAMPLE: Duration = Duration::from_millis(100);
+pub(super) const SAMPLE: Duration = Duration::from_millis(100);
 /// How long an engine that was killed for its time may take to end.
 const KILLED: Duration = Duration::from_secs(5);
 
 /// What a unit is read with. Tests put their own in place of the image's.
-struct Bench {
+pub(super) struct Bench {
     /// The Tesseract image the worker was built on.
-    base: String,
-    program: PathBuf,
-    memory: Memory,
+    pub(super) base: String,
+    pub(super) program: PathBuf,
+    pub(super) memory: Memory,
     /// Checks the image's own models against its lock.
-    check_installed: fn(&boinc::Engine) -> anyhow::Result<()>,
+    pub(super) check_installed: fn(&boinc::Engine) -> anyhow::Result<()>,
+    /// Makes a page's prepared form.
+    pub(super) prepare: fn(Grey, Preparation) -> Option<Vec<u8>>,
+    /// Measures a page.
+    pub(super) measure: fn(Grey) -> prepare::Measures,
 }
 
 /// What was measured of one reading, kept also when the reading fails.
 #[derive(Debug, Default)]
-struct Measured {
-    seconds: Option<f64>,
-    cpu_seconds: Option<f64>,
-    peak_rss_kib: Option<u64>,
+pub(super) struct Measured {
+    pub(super) seconds: Option<f64>,
+    pub(super) cpu_seconds: Option<f64>,
+    pub(super) peak_rss_kib: Option<u64>,
+    /// The reading was ended by the clock, with its pauses, and is not known to be slow.
+    pub(super) paused_too_long: bool,
 }
 
 /// The engine ended well, but what it wrote is not a reading.
@@ -54,14 +66,42 @@ struct BadOutput(String);
 
 pub async fn run(work: &Path) -> anyhow::Result<()> {
     let job = read_job(work)?;
-    let bench = Bench {
-        base: std::env::var("USNM_TESSERACT_IMAGE")
-            .context("the worker image does not name its Tesseract image")?,
-        program: worker::engine_program(),
-        memory: Memory::system(work, EngineKind::Tesseract),
-        check_installed: worker::check_models,
-    };
-    unit(work, &job, &bench).await
+    unit(work, &job, &Bench::of_image(work)?).await
+}
+
+impl Bench {
+    /// The image that this runs in.
+    pub(super) fn of_image(work: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            base: std::env::var("USNM_TESSERACT_IMAGE")
+                .context("the worker image does not name its Tesseract image")?,
+            program: worker::engine_program(),
+            memory: Memory::system(work, EngineKind::Tesseract),
+            check_installed: worker::check_models,
+            prepare: prepare::prepare,
+            measure: prepare::measure,
+        })
+    }
+
+    /// Checks that the image has the job's engine and control, and returns the engine's version.
+    pub(super) async fn check_engine(
+        &self,
+        spec: &boinc::Engine,
+        control: &Control,
+    ) -> anyhow::Result<String> {
+        ensure!(
+            locked_sum(engine::MODELS_LOCK, &control.name) == Some(control.sha256.as_str()),
+            "the control is not this image's {}",
+            control.name
+        );
+        (self.check_installed)(spec)?;
+        let version = worker::tesseract_at(spec, self.program.clone())
+            .await?
+            .version()
+            .to_owned();
+        ensure!(version == spec.version, "engine version differs from job");
+        Ok(version)
+    }
 }
 
 /// Reads the slot `work` as the image does, with the Tesseract image `base` and the engine `program`
@@ -73,6 +113,8 @@ pub(super) async fn run_as(work: &Path, base: &str, program: PathBuf) -> anyhow:
         program,
         memory: Memory::unreadable(work),
         check_installed: |_| Ok(()),
+        prepare: prepare::prepare,
+        measure: prepare::measure,
     };
     unit(work, &read_job(work)?, &bench).await
 }
@@ -121,10 +163,26 @@ async fn read_unit(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<()> 
         let mut measured = Measured::default();
         let label = format!("trial_{name}");
         let one = async {
-            let (text, layout) = read_page(work, job, bench, name, control, &mut measured).await?;
+            let tessdata = work.join(TESSDATA);
+            let call = Call {
+                program: &bench.program,
+                model: name,
+                tessdata: (!control).then_some(tessdata.as_path()),
+                psm: job.engine.psm,
+                dpi: job.engine.dpi,
+                parameters: vec![],
+                extra: vec![],
+                timeout_secs: job.engine.timeout_secs,
+            };
+            let place = |input: &Path| {
+                std::fs::copy(work.join("page"), input)
+                    .map(drop)
+                    .context("copying the scan into the scratch directory")
+            };
+            let read = read_page(&call, place, &mut measured, |_| Ok(())).await?;
             Ok((
-                Span::push(&mut texts, &text),
-                Span::push(&mut layouts, &layout),
+                Span::push(&mut texts, &read.text),
+                Span::push(&mut layouts, &read.layout),
             ))
         };
         // Killed for the VM's memory: the client retries the whole unit later.
@@ -135,7 +193,15 @@ async fn read_unit(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<()> 
             Ok((text, layout)) => Outcome::Ok { text, layout },
             // Nothing to compare the models with.
             Err(e) if control => return Err(e.context("the control reading failed")),
-            Err(e) => failed(e)?,
+            Err(e) => match failed(&e) {
+                Some((class, code, signal, detail)) => Outcome::Failed {
+                    class,
+                    code,
+                    signal,
+                    detail,
+                },
+                None => return Err(e),
+            },
         };
         readings.push(Reading {
             name: name.to_owned(),
@@ -185,21 +251,9 @@ async fn set_up(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<String>
     worker::check_complete(&scan)?;
     drop(scan);
 
-    ensure!(
-        locked_sum(engine::MODELS_LOCK, &job.control.name) == Some(job.control.sha256.as_str()),
-        "the control is not this image's {}",
-        job.control.name
-    );
-    let spec = production_engine(job)?;
-    (bench.check_installed)(&spec)?;
-    let version = worker::tesseract_at(&spec, bench.program.clone())
-        .await?
-        .version()
-        .to_owned();
-    ensure!(
-        version == job.engine.version,
-        "engine version differs from job"
-    );
+    let version = bench
+        .check_engine(&production_engine(job)?, &job.control)
+        .await?;
 
     // Left by a run that BOINC stopped.
     let tessdata = work.join(TESSDATA);
@@ -231,17 +285,34 @@ async fn set_up(work: &Path, job: &Job, bench: &Bench) -> anyhow::Result<String>
 
 /// The engine production reads a page with, in the terms of an OCR job.
 fn production_engine(job: &Job) -> anyhow::Result<boinc::Engine> {
+    let e = &job.engine;
+    engine_spec(
+        &e.image,
+        &e.version,
+        &job.control,
+        (e.psm, e.dpi),
+        e.timeout_secs,
+    )
+}
+
+pub(super) fn engine_spec(
+    image: &str,
+    version: &str,
+    control: &Control,
+    (psm, dpi): (u8, u16),
+    timeout_secs: u32,
+) -> anyhow::Result<boinc::Engine> {
     Ok(boinc::Engine {
         kind: EngineKind::Tesseract,
-        image: job.engine.image.clone(),
-        version: job.engine.version.clone(),
-        profile: job.control.name.clone(),
-        models: engine::models_digest(engine::MODELS_LOCK, &job.control.name)
+        image: image.to_owned(),
+        version: version.to_owned(),
+        profile: control.name.clone(),
+        models: engine::models_digest(engine::MODELS_LOCK, &control.name)
             .context("model digest")?
             .to_string(),
-        psm: job.engine.psm,
-        dpi: job.engine.dpi,
-        timeout_secs: job.engine.timeout_secs,
+        psm,
+        dpi,
+        timeout_secs,
         column_cut: false,
     })
 }
@@ -255,24 +326,46 @@ pub(super) fn locked_sum<'a>(lock: &'a str, name: &str) -> Option<&'a str> {
         .and_then(|f| f.get(2).copied())
 }
 
-/// Reads the page with one model, the same way for the control and the others: they differ only
-/// in the model's name and in where the engine finds it.
-async fn read_page(
-    work: &Path,
-    job: &Job,
-    bench: &Bench,
-    name: &str,
-    control: bool,
+/// One run of the engine on a page. The control and the other models are read the same way: they
+/// differ only in the model's name and in where the engine finds it.
+pub(super) struct Call<'a> {
+    pub(super) program: &'a Path,
+    pub(super) model: &'a str,
+    /// Where the engine finds the model, none for the image's own.
+    pub(super) tessdata: Option<&'a Path>,
+    pub(super) psm: u8,
+    pub(super) dpi: u16,
+    /// Each a `name=value` for `-c`.
+    pub(super) parameters: Vec<String>,
+    /// The suffixes of the files that those parameters make it write besides the text and ALTO.
+    pub(super) extra: Vec<&'static str>,
+    pub(super) timeout_secs: u32,
+}
+
+/// What the engine wrote.
+pub(super) struct Output {
+    pub(super) text: Vec<u8>,
+    pub(super) layout: Vec<u8>,
+    /// In the order of [`Call::extra`].
+    pub(super) extra: Vec<Vec<u8>>,
+}
+
+/// Reads the scan that `place` puts at the path it is given. `running` is told again and again
+/// how long the reading has run so far.
+pub(super) async fn read_page(
+    call: &Call<'_>,
+    place: impl FnOnce(&Path) -> anyhow::Result<()>,
     measured: &mut Measured,
-) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    mut running: impl FnMut(Duration) -> anyhow::Result<()>,
+) -> anyhow::Result<Output> {
     let scratch = tempfile::tempdir()?;
     // As production's runner does: the engine writes the scan's name, as it was given, in the ALTO.
-    std::fs::copy(work.join("page"), scratch.path().join("input.img"))
-        .context("copying the scan into the scratch directory")?;
-    let mut cmd = Command::new(&bench.program);
-    cmd.args(["input.img", "page", "-l", name])
-        .args(["--psm", &job.engine.psm.to_string()])
-        .args(["--dpi", &job.engine.dpi.to_string()])
+    place(&scratch.path().join("input.img"))?;
+    let mut cmd = Command::new(call.program);
+    cmd.args(["input.img", "page", "-l", call.model])
+        .args(["--psm", &call.psm.to_string()])
+        .args(["--dpi", &call.dpi.to_string()])
+        .args(call.parameters.iter().flat_map(|p| ["-c", p.as_str()]))
         .args(["txt", "alto"])
         .env("OMP_THREAD_LIMIT", "1")
         .current_dir(scratch.path())
@@ -280,11 +373,11 @@ async fn read_page(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if !control {
-        cmd.env("TESSDATA_PREFIX", work.join(TESSDATA));
+    if let Some(tessdata) = call.tessdata {
+        cmd.env("TESSDATA_PREFIX", tessdata);
     }
     let clock = PageClock::new(
-        worker::read_timeout(job.engine.timeout_secs),
+        worker::read_timeout(call.timeout_secs),
         worker::read_wall_limit(),
     );
     let mut child = cmd.spawn().context("starting tesseract")?;
@@ -312,6 +405,7 @@ async fn read_page(
                 ended = &mut read => break ended,
                 _ = sample.tick() => {
                     measured.peak_rss_kib = measured.peak_rss_kib.max(pid.and_then(engine_peak_kib));
+                    running(clock.running())?;
                 }
             }
         }
@@ -320,6 +414,7 @@ async fn read_page(
     let (status, _) = match ended {
         Ok(ended) => ended.context("waiting for tesseract")?,
         Err(over) => {
+            measured.paused_too_long = matches!(over, Over::Wall(_));
             // Its figures can be read once it has ended.
             let _ = child.start_kill();
             let killed = wait(&mut child, &mut measured.cpu_seconds);
@@ -356,7 +451,16 @@ async fn read_page(
     let layout = output("page.xml", MAX_ALTO)?;
     usnm_alto::check(&layout, &usnm_alto::Limits::default())
         .map_err(|e| BadOutput(format!("the ALTO is not valid: {e:#}")))?;
-    Ok((text, layout))
+    let extra = call
+        .extra
+        .iter()
+        .map(|suffix| output(&format!("page.{suffix}"), MAX_ALTO))
+        .collect::<anyhow::Result<_>>()?;
+    Ok(Output {
+        text,
+        layout,
+        extra,
+    })
 }
 
 /// Waits until the engine has ended, and notes the processor time it used.
@@ -415,49 +519,43 @@ fn engine_peak_kib(pid: u32) -> Option<u64> {
     crate::assess::work::vm_hwm_kib(pid).filter(|k| *k > 0)
 }
 
-/// The recorded outcome of a model's failed reading. An error that is not the engine's or the
-/// model's, such as a full disk, is returned: it fails the unit.
-fn failed(error: anyhow::Error) -> anyhow::Result<Outcome> {
-    if let Some(f) = EngineFailure::from_error(&error) {
+/// How the engine or the model failed: the class, the exit status, the signal and the detail.
+pub(super) type Failure = (FailureClass, Option<i32>, Option<i32>, Option<String>);
+
+/// What is recorded of a failed reading. None for an error that is not the engine's or the
+/// model's, such as a full disk: it fails the unit.
+pub(super) fn failed(error: &anyhow::Error) -> Option<Failure> {
+    if let Some(f) = EngineFailure::from_error(error) {
         let class = match f.class.as_str() {
             "exit" => FailureClass::Exit,
             "signal" => FailureClass::Signal,
             "timeout" => FailureClass::Timeout,
             "memory" => FailureClass::Memory,
-            _ => return Err(error),
+            _ => return None,
         };
-        return Ok(Outcome::Failed {
-            class,
-            code: f.exit_status,
-            signal: f.signal,
-            detail: f.stderr_tail,
-        });
+        return Some((class, f.exit_status, f.signal, f.stderr_tail));
     }
-    if error.downcast_ref::<BadOutput>().is_some() {
-        let spaced: String = error
-            .to_string()
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .take(usnm_ocr_contract::trial::MAX_DETAIL_CHARS)
-            .collect();
-        return Ok(Outcome::Failed {
-            class: FailureClass::Output,
-            code: None,
-            signal: None,
-            detail: Some(spaced),
-        });
-    }
-    Err(error)
+    error.downcast_ref::<BadOutput>()?;
+    let detail = one_line(&error.to_string());
+    Some((FailureClass::Output, None, None, Some(detail)))
+}
+
+/// `said` as a failure's detail may be: short and without control characters.
+pub(super) fn one_line(said: &str) -> String {
+    said.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(usnm_ocr_contract::trial::MAX_DETAIL_CHARS)
+        .collect()
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
-    use usnm_ocr_contract::trial::{Control, Engine, Scan, KIND, MAX_MODELS};
+    use usnm_ocr_contract::trial::{Engine, Scan, KIND, MAX_MODELS};
     use usnm_ocr_worker::engine::Engine as _;
 
-    const ALTO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+    pub(crate) const ALTO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <alto xmlns="http://www.loc.gov/standards/alto/ns-v3#"><Description><MeasurementUnit>pixel</MeasurementUnit><sourceImageInformation><fileName>page</fileName></sourceImageInformation></Description><Layout><Page ID="P1" WIDTH="100" HEIGHT="100" PHYSICAL_IMG_NR="1"><PrintSpace HPOS="0" VPOS="0" WIDTH="100" HEIGHT="100"></PrintSpace></Page></Layout></alto>"#;
     const BASE: &str = "registry.example/tesseract@sha256:";
 
@@ -543,6 +641,8 @@ mod tests {
                 program: self.bin.path().join("tesseract"),
                 memory,
                 check_installed: |_| Ok(()),
+                prepare: prepare::prepare,
+                measure: prepare::measure,
             }
         }
 

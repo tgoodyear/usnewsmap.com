@@ -107,6 +107,15 @@ pub fn read(path: &Path, max: usize) -> anyhow::Result<Vec<u8>> {
     ensure!(bytes.len() <= max, "file over size limit");
     Ok(bytes)
 }
+/// `bytes` bytes of a regular file, from `offset` on.
+pub(crate) fn read_range(path: &Path, offset: u64, bytes: u64) -> anyhow::Result<Vec<u8>> {
+    use std::io::Seek as _;
+    let mut file = open_regular(path)?;
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    let mut range = vec![0; usize::try_from(bytes)?];
+    file.read_exact(&mut range)?;
+    Ok(range)
+}
 /// As [`read`], for a file the BOINC client may have placed behind a symlink.
 #[cfg(any(
     target_os = "linux",
@@ -142,6 +151,23 @@ pub(crate) fn atomic_download(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     #[cfg(not(unix))]
     let permissions = None;
     atomic_with_permissions(path, bytes, permissions)
+}
+
+/// Gives a download file that is there already, and its directory, the access [`atomic_download`]
+/// gives a new one: both gain any missing bits of 0644 and 0755, and the file's bytes, inode and
+/// modification time stay.
+pub(crate) fn public_download(path: &Path) -> anyhow::Result<()> {
+    public_dirs(path.parent().context("no parent directory")?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = open_regular(path)?;
+        let mode = file.metadata()?.permissions().mode() & 0o7777;
+        if mode & 0o644 != 0o644 {
+            file.set_permissions(std::fs::Permissions::from_mode(mode | 0o644))?;
+        }
+    }
+    Ok(())
 }
 
 /// Creates missing directories as exactly 0755 whatever the umask, so the

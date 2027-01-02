@@ -283,6 +283,20 @@ fn agreeing(dir: &Path, job_id: &str) -> anyhow::Result<BTreeSet<String>> {
     Ok(out)
 }
 
+/// When the canonical result of the unit at `dir` was finished, or None when it has no readable one.
+fn finished(spool: &Path, dir: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
+    let job: Job = serde_json::from_slice(&read(&dir.join(JOB_FILE), MAX_JOB_JSON).ok()?).ok()?;
+    let name = format!("{}__file_{}", job.workunit(), super::RESULT_FILE);
+    let result: ResultManifest =
+        serde_json::from_slice(&read(&spool.join(name), MAX_RESULT_JSON).ok()?).ok()?;
+    completed(&result)
+}
+
+fn completed(result: &ResultManifest) -> Option<chrono::DateTime<chrono::Utc>> {
+    let at = chrono::DateTime::parse_from_rfc3339(&result.completed_at).ok()?;
+    Some(at.with_timezone(&chrono::Utc))
+}
+
 fn is_held_path(p: &Path) -> bool {
     p.components().any(|c| {
         c.as_os_str()
@@ -477,6 +491,12 @@ fn loc_alto(quality_root: &Path, doc: &str) -> anyhow::Result<Vec<u8>> {
 /// judged region by region, and writes the rows. Run again, it rewrites the same bytes for
 /// the same inputs.
 pub fn run(opts: &Options) -> anyhow::Result<Summary> {
+    run_with(opts, || {})
+}
+
+/// `run`, with `ordered` called between ordering the units and reading their results: the spool
+/// is live, and a test puts a result there at that moment.
+fn run_with(opts: &Options, ordered: impl FnOnce()) -> anyhow::Result<Summary> {
     ensure!(
         !is_held_path(&opts.held),
         "{}: held pages are never written under ocr-local, ocr-out, ocr-sync or search",
@@ -502,7 +522,7 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
     };
     let opts = &resolved;
     let dir = units(&opts.root);
-    let mut unit_dirs: Vec<PathBuf> = match std::fs::read_dir(&dir) {
+    let unit_dirs: Vec<PathBuf> = match std::fs::read_dir(&dir) {
         Ok(e) => e
             .filter_map(|e| e.ok())
             .map(|e| e.path())
@@ -511,18 +531,27 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e).context("reading the staging root"),
     };
-    unit_dirs.sort();
     // The spool as it is before any result is read: what the coverage record can claim (#2407).
     let mut coverage = qwen_coverage::list_page_mode(&opts.root, &opts.spool)?;
-    // The unit whose text the held page has. A page two units read is written twice, and only
-    // the last one's text is in the held root.
-    let mut held_from: BTreeMap<String, String> = BTreeMap::new();
+    // By the time of the result, then by name: when two units read one page, the newest reading is
+    // held last and stays, and `quality_gain.py` takes a page's newest row.
+    let mut unit_dirs: Vec<_> = unit_dirs
+        .into_iter()
+        .map(|dir| (finished(&opts.spool, &dir), dir))
+        .collect();
+    unit_dirs.sort();
+    ordered();
+    // The units each held page was written from. A page two units read is written twice, and only
+    // the last one's text is in the held root. The record accounts for both and lists the page as
+    // shared, so the replaced reading can be found in its unit's own files (#1864).
+    let mut held_from: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // The checked results are listed once, not for each unit.
     let seen = opts.seen.as_deref().map(Seen::scan).transpose()?;
     let mut summary = Summary::default();
-    let mut pages: Vec<PageRow> = Vec::new();
+    // One row a page, of the unit whose text stays held.
+    let mut pages: BTreeMap<String, PageRow> = BTreeMap::new();
     let mut costs: Vec<CostRow> = Vec::new();
-    for unit in unit_dirs {
+    for (ordered_at, unit) in unit_dirs {
         let job: Job = serde_json::from_slice(&read(&unit.join(JOB_FILE), MAX_JOB_JSON)?)
             .with_context(|| format!("{}", unit.display()))?;
         let Some(page_mode) = &job.page_mode else {
@@ -533,9 +562,16 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         summary.pages += staged.len();
         let canon = canonical(&opts.spool, &job)?;
         let agreeing_shas = agreeing(&opts.crop_states, &job.id)?;
+        // A result that came or changed after the units were ordered may be out of its place, and
+        // an older reading would then replace it. The unit waits for the next run.
+        let (canon, deferred) = match canon {
+            Some(c) if completed(&c.result) != ordered_at => (None, true),
+            c => (c, false),
+        };
         // A unit is settled once it has a canonical result or BOINC gave it up.
-        let gave_up =
-            canon.is_none() && crate::quality::collect::gave_up(&opts.spool, &job.workunit());
+        let gave_up = canon.is_none()
+            && !deferred
+            && crate::quality::collect::gave_up(&opts.spool, &job.workunit());
         // Cost counts every checked result (`--seen`, whose directory names are BOINC's result
         // names: the key the cost table is unique on), and only for a settled unit, so a row's
         // `validated` and `canonical` are final when it is loaded. Without `--seen` there is
@@ -603,8 +639,11 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
                 Ok(row) => {
                     summary.held += 1;
                     summary.accepted += usize::from(row.accepted);
-                    held_from.insert(p.doc_id.to_owned(), job.workunit());
-                    pages.push(row);
+                    held_from
+                        .entry(p.doc_id.to_owned())
+                        .or_default()
+                        .push(job.workunit());
+                    pages.insert(p.doc_id.to_owned(), row);
                 }
                 Err(e) => {
                     eprintln!("{}: not held: {e:#}", p.doc_id);
@@ -616,10 +655,12 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         }
         summary.units_invalid += usize::from(summary.refused > refused_before);
     }
-    pages.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
+    let pages: Vec<PageRow> = pages.into_values().collect();
     costs.sort_by(|a, b| (&a.doc_id, &a.result_name).cmp(&(&b.doc_id, &b.result_name)));
-    for (doc, workunit) in &held_from {
-        coverage.joined_from(workunit, doc);
+    for (doc, workunits) in &held_from {
+        for workunit in workunits {
+            coverage.joined_from(workunit, doc);
+        }
     }
     let mut tables = BTreeMap::new();
     for (name, bytes) in [
@@ -1515,11 +1556,11 @@ mod tests {
     }
 
     #[test]
-    fn a_unit_whose_held_page_another_unit_wrote_over_is_not_accounted_for() {
+    fn two_units_that_read_one_page_are_both_accounted_for_and_the_page_is_listed() {
         let all = [("r0001", R1), ("r0002", R2), ("r0003", R1)];
         let w = world(&all, &all);
         // The same page staged again under other limits: another job, with its own result and
-        // pair record. Its directory sorts after the first, so its text is what stays held.
+        // pair record.
         let mut again = w.job.clone();
         again.gpu_timeout_secs += 1;
         again.id = again.identity().unwrap();
@@ -1562,16 +1603,78 @@ mod tests {
             )
             .unwrap();
         }
+        // The page's rows, and whether the held text is of the first unit.
+        let kept = || {
+            let rows = std::fs::read_to_string(w.opts.held.join(OCR_OUTPUTS_FILE)).unwrap();
+            let times: Vec<String> = rows
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .map(|row| row["ocred_at"].as_str().unwrap().to_owned())
+                .collect();
+            let held = std::fs::read_to_string(w.opts.held.join(DOC).join(ALTO_OUT)).unwrap();
+            assert_ne!(held.contains(&again.id), held.contains(&w.job.id));
+            (times, held.contains(&w.job.id))
+        };
+        // Both were finished at the same time: the directory that sorts last is held.
         assert_eq!(run(&w.opts).unwrap().held, 2);
-        let accounted: BTreeMap<String, bool> = coverage(&w.opts)
-            .units
-            .into_iter()
-            .map(|u| (u.workunit, u.accounted))
-            .collect();
+        assert_eq!(kept(), (vec!["2026-11-20T10:00:00Z".to_owned()], false));
+        // The first unit's result was finished later than the second's, so it is held, whatever
+        // the directories are called.
+        let late = w
+            .opts
+            .spool
+            .join(format!("{}__file_result.json", w.job.workunit()));
+        let mut result: ResultManifest =
+            serde_json::from_slice(&std::fs::read(&late).unwrap()).unwrap();
+        result.completed_at = "2026-11-20T11:00:00Z".into();
+        std::fs::write(&late, serde_json::to_vec(&result).unwrap()).unwrap();
+        assert_eq!(run(&w.opts).unwrap().held, 2);
+        assert_eq!(kept(), (vec!["2026-11-20T11:00:00Z".to_owned()], true));
+        let record = coverage(&w.opts);
+        assert_eq!(record.units.len(), 2);
+        assert!(record.units.iter().all(|u| u.accounted));
+        let mut results = vec![w.job.workunit(), again.workunit()];
+        results.sort();
         assert_eq!(
-            accounted,
-            BTreeMap::from([(w.job.workunit(), false), (again.workunit(), true)])
+            record.shared_pages,
+            [qwen_coverage::SharedPage {
+                doc_id: DOC.into(),
+                staged: 2,
+                results
+            }]
         );
+        // The first unit's result comes after the units were ordered, when it had none: it waits
+        // for the next run, and the second's older reading does not replace it.
+        let newer = std::fs::read(&late).unwrap();
+        std::fs::remove_file(&late).unwrap();
+        let s = run_with(&w.opts, || std::fs::write(&late, &newer).unwrap()).unwrap();
+        assert_eq!((s.held, s.pending), (1, 1));
+        assert_eq!(kept(), (vec!["2026-11-20T10:00:00Z".to_owned()], false));
+        let record = coverage(&w.opts);
+        assert!(record
+            .units
+            .iter()
+            .all(|u| u.accounted == (u.workunit == again.workunit())));
+        // A result replaced by a newer one after the ordering waits too.
+        result.completed_at = "2026-11-20T09:00:00Z".into();
+        std::fs::write(&late, serde_json::to_vec(&result).unwrap()).unwrap();
+        let s = run_with(&w.opts, || std::fs::write(&late, &newer).unwrap()).unwrap();
+        assert_eq!((s.held, s.pending), (1, 1));
+        assert_eq!(run(&w.opts).unwrap().held, 2);
+        assert_eq!(kept(), (vec!["2026-11-20T11:00:00Z".to_owned()], true));
+        // The later unit is refused before it writes: what is held can't be told from a page
+        // written over in part, so neither unit is accounted for. The page stays listed.
+        result.completed_at = "2026-11-20T09:00:00Z".into();
+        std::fs::write(&late, serde_json::to_vec(&result).unwrap()).unwrap();
+        let prov = second.join(PROVENANCE_FILE);
+        let mut changed: PageProvenance =
+            serde_json::from_slice(&std::fs::read(&prov).unwrap()).unwrap();
+        changed.loc_alto_sha256 = sha256(b"another ALTO");
+        std::fs::write(&prov, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert_eq!(run(&w.opts).unwrap().refused, 1);
+        let record = coverage(&w.opts);
+        assert!(record.units.iter().all(|u| !u.accounted));
+        assert_eq!(record.shared_pages.len(), 1);
     }
 
     #[test]

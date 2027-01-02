@@ -205,14 +205,15 @@ php boinc/scripts/native-qwen-cohort.php --project /project/usnmocr \
   --plan-class nvidia_cuda_2b --workunit ID
 php boinc/scripts/native-qwen-cohort.php --project /project/usnmocr \
   --plan-class nvidia_cuda_2b --workunit ID --apply
-# Operator stop: closes BOTH NVIDIA classes, without canceling in-flight results.
+# Operator stop: closes this class and NVIDIA/Intel Vulkan, without canceling in-flight results.
+# nvidia_cuda_8b, AMD, the 6 GB class and the other independent windows have their own stops.
 php boinc/scripts/native-qwen-cohort.php --project /project/usnmocr --stop --apply
 ```
 
 `nvidia_vulkan_8b` can also take general admission, as `amd_vulkan_8b` does: no workunit
 bounds, so any NVIDIA host the class admits takes any Qwen work. It qualified on 17 audited
 units on a project host (RTX 2060 SUPER, 13 valid and none failed, October 2026). The
-CUDA classes have no such record and stay bounded. Preview, then apply:
+2B CUDA class has no such record and stays bounded. Preview, then apply:
 
 ```sh
 php boinc/scripts/native-qwen-cohort.php --project /project/usnmocr --plan-class nvidia_vulkan_8b --general
@@ -224,8 +225,8 @@ The marker comment `usnm-nvidia-general-admission-v1` records it, and
 it as it is; a window that includes `nvidia_vulkan_8b` (its own, or `shared_8b`) replaces it
 with that window's bounds, and the operator stop above closes it. `--stop --keep-general` is
 that stop without closing general admission: it bounds-closes the same classes
-(`intel_vulkan_8b`, `nvidia_vulkan_8b` and the CUDA classes, plus `docker_nvidia_cuda_8b`
-with `--plan-class shared_8b`). Neither stop touches the independent `amd_vulkan_8b`,
+(`intel_vulkan_8b`, `nvidia_vulkan_8b` and `nvidia_cuda_2b`, plus `docker_nvidia_cuda_8b`
+with `--plan-class shared_8b`). Neither stop touches the independent `amd_vulkan_8b`, `nvidia_cuda_8b`,
 `nvidia_vulkan_6gb_8b` or `nvidia_vulkan_2b` windows; close those with their own
 `--plan-class` and `--stop`.
 `intel_vulkan_8b` can take general admission too, but only after `nvidia_vulkan_8b` has it:
@@ -271,6 +272,30 @@ would also drop its admission accounting. `nvidia_vulkan_6gb_8b` keeps `<max_bat
 operator stop, `--stop --keep-general` and every other class's window leave it open. The
 bounded fresh-pair window (`--workunit ID --fresh-pair --admit-until UNIX`) still works, and
 opening one replaces general admission with that window's bounds.
+
+`nvidia_cuda_8b` (#2314) has a window of its own, so it opens and closes while the Vulkan classes
+stay as they are. A card that both the CUDA class and the Vulkan class admit gets whichever version the scheduler expects to be faster, and
+closing CUDA leaves that card on Vulkan. Open it in three steps, each previewed first:
+
+1. One workunit on project computers. Stage it with `create_work --no_new_results` and
+   `--app_version_num` set to a loaded version that only the CUDA class has; the window refuses a
+   unit without that pin. Open the window for it, then add one assignment row per test host. The
+   window takes this staging (no results, `TRANSITION_NO_NEW_RESULTS`, a future transition time) as
+   well as an ordinary pair of unsent results.
+2. Up to ten ordinary workunits for volunteers: `--workunit ID --workunit-end ID`.
+3. All work: `--plan-class nvidia_cuda_8b --general`. Its marker is
+   `usnm-nvidia-cuda-general-admission-v1`. Deploy a server image whose `refresh-plan-policy.py`
+   knows that marker first: an older one refuses to start rather than drop it.
+
+`--plan-class nvidia_cuda_8b --stop --apply` closes it alone, in any of the three.
+
+The automatic refill ([Intel GPU](intel-gpu.md#persistent-finite-nvidiaintel-refill)) runs its own
+installed copies of `qwen-auto-cohort.py` and this helper, which a server image rollout does not
+replace. A copy from before CUDA had its own window stops with an error while CUDA is open, unless
+the refill owns no window (`"status": "no-owned-window"`). If it owns one, do this before opening
+CUDA: stop its timer, install both reviewed files, set `HELPER_SHA256` to
+the new helper, pin the changed settings again with `usnm-qwen-window-renew --print-pin`, run one tick
+without `--apply`, and start the timer again. The new copy reads the state the old one saved.
 
 `intel_vulkan_8b`, like `shared_8b`, takes a range of up to ten workunits (`--workunit-end`).
 With both, the automatic refill keeps an Intel-only window beside NVIDIA's general admission
@@ -412,8 +437,11 @@ approval rule and the closed class above apply here too. A bundle ran twice on W
 2060 SUPER on 31 December 2026, outside the BOINC client. Each run read 25 of 25 crops, with 3 of
 7,187 characters different from the Windows Vulkan bundle's readings, at a peak of 7,035 MiB of GPU
 memory. The project's validator accepts those CUDA and Vulkan readings as a pair
-([note](../../notes/2026-12-31-qwen-cuda-vulkan-validation.md)). No task has gone through a BOINC
-client on Windows with it yet:
+([note](../../notes/2026-12-31-qwen-cuda-vulkan-validation.md)). On 1 January 2027 one
+task went through a BOINC client on each platform. Both read 32 of 32 crops on CUDA,
+passed the checker and agreed with each other: 40 of 18,056 characters differed. The first two tries
+on Windows failed because the model did not load within the app's 300-second limit on a computer
+with 8 GB of memory. With 12 GB it loaded in 8 seconds:
 
 ```sh
 python3 boinc/scripts/qwen_vulkan_bundle.py build-windows-cuda \

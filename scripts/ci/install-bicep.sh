@@ -11,7 +11,9 @@ BICEP_VERSION=$(<"$script_dir/bicep-version")
 : "${RUNNER_TEMP:?}"
 : "${GITHUB_PATH:?}"
 mkdir -p "$RUNNER_TEMP/bin"
-curl -fsSL -o "$RUNNER_TEMP/bin/bicep" \
+# A connection to GitHub can hang, so give up on it early and try again.
+curl -fsSL --connect-timeout 20 --max-time 120 \
+  --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 600 -o "$RUNNER_TEMP/bin/bicep" \
   "https://github.com/Azure/bicep/releases/download/${BICEP_VERSION}/bicep-linux-x64"
 chmod +x "$RUNNER_TEMP/bin/bicep"
 echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"

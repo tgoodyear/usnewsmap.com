@@ -39,6 +39,7 @@ pub mod quality;
 
 /// Trial readings of new Tesseract models, for study only.
 pub mod trial;
+pub mod trial_bundle;
 
 /// Text-only units that measure LoC's own text with the quality measure.
 pub mod qe_text;

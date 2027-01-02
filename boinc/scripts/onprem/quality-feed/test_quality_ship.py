@@ -1,6 +1,7 @@
 """Exercise the shipper's Qwen admission forwarding without network or live state."""
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 import shutil
@@ -33,23 +34,51 @@ EOF
         self.stub("tar", "#!/bin/sh\nexit 0\n")
         self.stub("mktemp", "#!/bin/sh\necho \"$SHIP_TEST_ROOT/step.err\"\n")
         self.stub("ssh", """#!/usr/bin/env python3
-import json, os, shlex, sys, time
+import json, os, shlex, subprocess, sys, time
 from pathlib import Path
 root = Path(os.environ["SHIP_TEST_ROOT"])
 args = sys.argv[1:]
 remote = next(i for i, arg in enumerate(args) if arg.startswith("root@")) + 1
 # OpenSSH joins remote arguments before invoking a shell: do not accidentally
 # validate a local argv list that production will never receive.
-args = args[:remote] + shlex.split(" ".join(args[remote:]))
+# The server's shell is bash, which also reads the $'...' that printf %q writes for a newline.
+args = args[:remote] + subprocess.run(
+    ["bash", "-c", "printf '%s\\\\0' " + " ".join(args[remote:])],
+    capture_output=True, text=True, check=True).stdout.split("\\0")[:-1]
 with (root / "calls.jsonl").open("a") as f:
     f.write(json.dumps(args) + "\\n")
 if "--max-units" in args:
-    sys.exit(int(os.environ.get("SHIP_TEST_SUBMIT_EXIT", "0")))
+    if any("--files-only" in arg for arg in args):
+        counter, codes = root / "copies", os.environ.get("SHIP_TEST_COPY_EXIT", "0")
+    else:
+        counter, codes = root / "submits", os.environ.get("SHIP_TEST_SUBMIT_EXIT", "0")
+    # One exit status a call, and the last for every call after them.
+    codes = codes.split(",")
+    with counter.open("a") as f:
+        f.write(".")
+    # A chunk with a damaged unit that staging it repairs: a call that names it, or names no chunk
+    # and so takes the whole campaign, fails until then.
+    damaged = os.environ.get("SHIP_TEST_DAMAGED_CHUNK")
+    if damaged and not (root / "repaired").exists() and (
+            any(f"/{damaged}/" in arg for arg in args) or not any("/incoming/" in arg for arg in args)):
+        sys.exit(1)
+    call = counter.stat().st_size
+    if counter.name == "copies":
+        # Jobs left of every chunk the call names; SHIP_TEST_SHARED_UNITS of them hold pages of two.
+        units = os.environ.get("SHIP_TEST_UNITS", "1")
+        named = sum("/incoming/" in arg for arg in args)
+        shared = int(os.environ.get("SHIP_TEST_SHARED_UNITS", "0")) * (named - 1)
+        print(int(units) * named - shared if units.isdigit() else units)
+    sys.exit(int(codes[min(call, len(codes)) - 1]))
 locked = os.environ.get("SHIP_TEST_LOCKED_STEP")
-if locked and locked in args:
+only = os.environ.get("SHIP_TEST_LOCKED_CHUNK", "")
+if locked and locked in args and any(only in arg for arg in args):
     print(os.environ.get("SHIP_TEST_LOCKED_MESSAGE",
                          "error: another bridge step is running on this host"), file=sys.stderr)
     sys.exit(1)
+if "quality-stage" in args and not os.environ.get("SHIP_TEST_UNREPAIRABLE") and any(
+        f"/{os.environ.get('SHIP_TEST_DAMAGED_CHUNK')}/" in arg for arg in args):
+    (root / "repaired").touch()
 if "df" in args:
     print("Avail\\n100")
     if "/srv/usnm-boinc/project/quality" in args:
@@ -95,6 +124,9 @@ elif "/project/ops/qwen-feed/qwen_submit.py" in args:
 elif "python3" in args and "-" in args:
     sys.stdin.read()
     if "--after-submit" in args:
+        # c00001 waits until so many submissions were made.
+        if "c00001" in args and (root / "submits").stat().st_size < int(os.environ.get("SHIP_TEST_FREE_AFTER", "0")):
+            sys.exit(3)
         print("freed 0 bytes")
     else:
         campaign = args[args.index("--campaign") + 1]
@@ -479,7 +511,7 @@ elif "python3" in args and "-" in args:
             env=self.env, capture_output=True, text=True, timeout=30)
 
     def steps(self):
-        """What each remote call did, in order: receive, stage, submit or free, with its chunk."""
+        """What each remote call did, in order: receive, stage, copy, submit or free, with its chunk."""
         out = []
         for c in (json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()):
             if "--after-submit" in c:
@@ -490,7 +522,7 @@ elif "python3" in args and "-" in args:
                 sample = next(v for v in c if v.startswith("QUALITY_SAMPLE="))
                 out.append(("stage", sample.split("/")[-2]))
             elif "--max-units" in c:
-                out.append(("submit", None))
+                out.append(("copy" if any("--files-only" in arg for arg in c) else "submit", None))
         return out
 
     def test_the_next_chunk_is_received_while_this_one_stages_and_before_it_submits(self):
@@ -529,6 +561,15 @@ elif "python3" in args and "-" in args:
         self.assertFalse((self.root / "outbox/test/c00001").exists())
         self.assertTrue((self.root / "outbox/test/c00002/READY").exists())
 
+    def test_a_copy_that_fails_is_not_received(self):
+        # An earlier run's copy may still be there, so the check on the server could pass.
+        self.stub("tar", "#!/bin/sh\nexit 3\n")
+        result = self.run_chunks(["c00001"], [])
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertNotIn(("receive", "c00001"), self.steps())
+        self.assertNotIn(("stage", "c00001"), self.steps())
+        self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
+
     def test_a_stage_that_fails_waits_for_the_receive_ahead(self):
         self.env["SHIP_TEST_LOCKED_STEP"] = "quality-stage"
         self.env["SHIP_TEST_LOCKED_MESSAGE"] = "error: the step's container ended with status 1"
@@ -554,11 +595,15 @@ elif "python3" in args and "-" in args:
         result = self.run_ship([], native=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
-        submit = next(c for c in calls if "--max-units" in c)
+        copy, submit = (c for c in calls if "--max-units" in c)
+        # The files are checked and copied first, with no lock.
+        self.assertNotIn("flock", copy)
+        self.assertEqual(copy[copy.index("--root") + 1], "/project/quality/test")
+        self.assertEqual(copy[copy.index("--max-units") + 1], "1")
         self.assertEqual(submit[submit.index("-w") + 1], "1800")
         self.assertIn("/run/usnm-boinc-step.lock", submit)
         self.assertEqual(submit[submit.index("--root") + 1], "/project/quality/test")
-        self.assertEqual(submit[submit.index("--max-units") + 1], "6")
+        self.assertEqual(submit[submit.index("--max-units") + 1], "1")
         self.assertFalse(any("quality-submit" in c for c in calls))
         script = submit[submit.index("-c") + 1]
         self.assertIn('usnm-boinc quality submit "$@"', script)
@@ -573,6 +618,262 @@ elif "python3" in args and "-" in args:
                 self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
                 calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
                 self.assertFalse(any("--after-submit" in c for c in calls))
+
+    def server_script(self, call, flags, submit_exit=0):
+        """Runs what CALL hands the server container's shell, against a usnm-boinc whose
+        `quality submit` has FLAGS; returns the status and the arguments of its submissions."""
+        ran = self.root / "ran"
+        ran.unlink(missing_ok=True)
+        self.stub("usnm-boinc", f"""#!/bin/sh
+case " $* " in
+  *" --help "*) printf '%s\\n' "Usage: usnm-boinc quality submit" {flags} ;;
+  *) echo "$*" >> "{ran}"; exit {submit_exit} ;;
+esac
+""")
+        result = subprocess.run(call[call.index("sh"):], env=self.env, capture_output=True, text=True, timeout=30)
+        return result.returncode, ran.read_text().splitlines() if ran.exists() else []
+
+    def test_the_flags_follow_the_server_image_at_each_call(self):
+        self.assertEqual(self.run_ship([], native=False).returncode, 0)
+        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
+        copy, submit = (c for c in calls if "--max-units" in c)
+        where = "--root /project/quality/test --project /project/usnmocr"
+        named = " --sample /project/quality/test/incoming/c00001/sample.jsonl"
+        new = "--files-only --files-prechecked"
+        self.assertEqual(self.server_script(copy, new), (0, [f"quality submit {where} --max-units 1{named} --files-only"]))
+        # The count from before the lock doesn't bound the samples' jobs: one may have come since.
+        self.assertEqual(self.server_script(submit, new),
+                         (0, [f"quality submit {where}{named} --max-units 1000000 --files-prechecked"]))
+        # An image from before the flags submits as it always did, and is never asked to copy.
+        self.assertEqual(self.server_script(copy, ""), (64, []))
+        self.assertEqual(self.server_script(submit, ""), (0, [f"quality submit --max-units 1 {where}"]))
+        # Either one's failure reaches the shipper.
+        self.assertEqual(self.server_script(copy, new, submit_exit=3)[0], 3)
+        self.assertEqual(self.server_script(submit, new, submit_exit=3)[0], 3)
+
+    def test_an_image_without_the_flags_submits_one_chunk_at_a_time(self):
+        self.env.update(SHIP_TEST_COPY_EXIT="64", SHIP_TEST_SUBMIT_EXIT="0")
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "2", "--submit-chunks", "2"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.submits(), [("1800", "6"), ("1800", "6")])
+        self.assertEqual(self.left(), [])
+
+    def chunks_of(self, kind):
+        """The chunks each `copy` or `submit` call names, in order."""
+        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
+        return [re.findall(r"/incoming/(c\d{5})/", " ".join(c)) for c in calls
+                if "--max-units" in c and ("flock" in c) == (kind == "submit")]
+
+    def test_a_damaged_unit_of_a_later_chunk_waits_for_that_chunk(self):
+        # Both chunks were staged by a run whose lock stayed held, then a crash damaged a unit of the
+        # second. Its bundles are there before this run stages it.
+        self.env["SHIP_TEST_DAMAGED_CHUNK"] = "c00002"
+        for codes, submits in (("0", [["c00001"], ["c00002"]]), ("75,0", [["c00001"], ["c00001", "c00002"]])):
+            with self.subTest(codes=codes):
+                for name in ("calls.jsonl", "submits", "copies", "repaired"):
+                    (self.root / name).unlink(missing_ok=True)
+                self.env["SHIP_TEST_SUBMIT_EXIT"] = codes
+                result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3", "--submit-chunks", "3"])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                # The second count takes in the first chunk's jobs while that one still waits.
+                self.assertEqual(self.chunks_of("copy"), submits)
+                self.assertEqual(self.chunks_of("submit"), submits)
+                self.assertEqual(self.left(), [])
+
+    def test_a_unit_that_cannot_be_copied_never_holds_back_an_earlier_chunk(self):
+        self.env.update(SHIP_TEST_DAMAGED_CHUNK="c00002", SHIP_TEST_UNREPAIRABLE="1",
+                        SHIP_TEST_SUBMIT_EXIT="75,0")
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3", "--submit-chunks", "3"])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.chunks_of("submit"), [["c00001"], ["c00001"]])
+        self.assertEqual([s for s in self.steps() if s[0] == "free"], [("free", "c00001")])
+        self.assertEqual(self.left(), ["c00002"])
+
+    def test_a_chunk_that_cannot_be_freed_yet_never_holds_back_the_chunk_it_waits_for(self):
+        self.env["SHIP_TEST_FREE_AFTER"] = "2"
+        # It doesn't count towards --max-chunks, or a limit of one would never reach the other.
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "1"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.chunks_of("submit"), [["c00001"], ["c00002"]])
+        self.assertEqual([s for s in self.steps() if s[0] == "free"],
+                         [("free", "c00001"), ("free", "c00001"), ("free", "c00002")])
+        self.assertEqual(self.left(), [])
+        self.assertIn("shipped 2 chunk(s)", result.stderr)
+
+    def test_a_chunk_still_not_freed_at_the_end_keeps_ready_and_fails_the_run(self):
+        self.env["SHIP_TEST_FREE_AFTER"] = "9"
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3"])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.left(), ["c00001"])
+        self.assertIn("error: c00001: pages in another chunk's bundle", result.stderr)
+
+    def submits(self):
+        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
+        return [(c[c.index("-w") + 1], c[c.index("--max-units") + 1]) for c in calls
+                if "--max-units" in c and "flock" in c]
+
+    def left(self):
+        return sorted(p.parent.name for p in (self.root / "outbox/test").glob("c*/READY"))
+
+    def test_one_hold_submits_the_chunks_staged_while_the_lock_was_held(self):
+        self.env["SHIP_TEST_SUBMIT_EXIT"] = "75,75,0"
+        result = self.run_chunks(["c00001", "c00002", "c00003", "c00004"],
+                                 ["--max-chunks", "4", "--submit-chunks", "3"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("shipped 4 chunk(s)", result.stderr)
+        # Two short tries, then the third chunk fills the group; the fourth is a group of its own.
+        self.assertEqual(self.submits(), [("60", "1"), ("60", "2"), ("1800", "3"), ("1800", "1")])
+        steps = [s for s in self.steps() if s[0] != "receive"]
+        self.assertEqual(steps, [
+            ("stage", "c00001"), ("copy", None), ("submit", None),
+            ("stage", "c00002"), ("copy", None), ("submit", None),
+            ("stage", "c00003"), ("copy", None), ("submit", None),
+            ("free", "c00001"), ("free", "c00002"), ("free", "c00003"),
+            ("stage", "c00004"), ("copy", None), ("submit", None), ("free", "c00004")])
+        for n in ("c00001", "c00002", "c00003", "c00004"):
+            self.assertEqual(self.steps().count(("receive", n)), 1)
+        self.assertEqual(self.left(), [])
+
+    def test_a_free_lock_is_taken_without_waiting_for_a_group(self):
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "5", "--submit-chunks", "3"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.submits(), [("60", "1"), ("1800", "1")])
+
+    def test_a_group_whose_lock_stays_held_retains_every_chunk(self):
+        self.env["SHIP_TEST_SUBMIT_EXIT"] = "75"
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "2", "--submit-chunks", "2"])
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("c00001 c00002: the lock stayed held for 30 minutes; READY retained", result.stderr)
+        self.assertEqual(self.left(), ["c00001", "c00002"])
+        self.assertNotIn("free", [s[0] for s in self.steps()])
+
+    def test_a_failed_submission_is_never_tried_again_in_the_run(self):
+        # Status 1 may leave a unit uncertain: neither the short try nor the group repeats it.
+        for codes, tries in (("1", 1), ("75,1", 2)):
+            with self.subTest(codes=codes):
+                shutil.rmtree(self.root / "outbox", ignore_errors=True)
+                for name in ("calls.jsonl", "submits"):
+                    (self.root / name).unlink(missing_ok=True)
+                self.env["SHIP_TEST_SUBMIT_EXIT"] = codes
+                result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "2", "--submit-chunks", "2"])
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(len(self.submits()), tries)
+                self.assertEqual(self.left(), ["c00001", "c00002"])
+
+    def test_a_later_chunks_failure_still_submits_the_staged_ones(self):
+        failures = {
+            "receive": {"SHIP_TEST_RECEIVE_FAIL": "c00002"},
+            "stage": {"SHIP_TEST_LOCKED_STEP": "quality-stage", "SHIP_TEST_LOCKED_CHUNK": "/c00002/",
+                      "SHIP_TEST_LOCKED_MESSAGE": "error: the step's container ended with status 1"},
+            "copy": {"SHIP_TEST_COPY_EXIT": "0,1"},
+        }
+        for step, env in failures.items():
+            with self.subTest(step=step):
+                shutil.rmtree(self.root / "outbox", ignore_errors=True)
+                for name in ("calls.jsonl", "submits", "copies"):
+                    (self.root / name).unlink(missing_ok=True)
+                before = dict(self.env)
+                self.env.update(env, SHIP_TEST_SUBMIT_EXIT="75,0")
+                result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3", "--submit-chunks", "3"])
+                self.env = before
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(self.submits(), [("60", "1"), ("1800", "1")])
+                self.assertEqual(self.left(), ["c00002"])
+                self.assertEqual([s for s in self.steps() if s[0] == "free"], [("free", "c00001")])
+
+    def test_a_later_chunks_failure_is_reported_when_the_submission_is_deferred(self):
+        # The service takes 75 for a success, so the failure must be the run's status.
+        for codes, status in (("75", 3), ("75,4", 4)):
+            with self.subTest(codes=codes):
+                for name in ("calls.jsonl", "submits", "copies"):
+                    (self.root / name).unlink(missing_ok=True)
+                self.env.update(SHIP_TEST_COPY_EXIT="0,3", SHIP_TEST_SUBMIT_EXIT=codes)
+                result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3", "--submit-chunks", "3"])
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(len(self.submits()), 2)
+                self.assertEqual(self.left(), ["c00001", "c00002"])
+
+    def test_a_later_chunks_held_stage_lock_submits_the_staged_ones_and_defers(self):
+        self.env.update(SHIP_TEST_LOCKED_STEP="quality-stage", SHIP_TEST_LOCKED_CHUNK="/c00002/",
+                        SHIP_TEST_SUBMIT_EXIT="75,0")
+        self.stub("sleep", "#!/bin/sh\n")
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3", "--submit-chunks", "3"])
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertEqual(self.left(), ["c00002"])
+
+    def test_staged_jobs_count_towards_the_unsent_limit(self):
+        # 299 unsent and two results staged pass 300: the second chunk waits, the first goes.
+        self.env.update(SHIP_TEST_QUALITY_READY="299", SHIP_TEST_SUBMIT_EXIT="75,0")
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3", "--submit-chunks", "3"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("301 results unsent (over 300); c00002 waits", result.stderr)
+        self.assertEqual(self.left(), ["c00002"])
+
+    def test_a_chunk_that_packing_split_counts_every_job(self):
+        # Two jobs, where the pages alone would make one: 297 and four results pass 300.
+        self.env.update(SHIP_TEST_QUALITY_READY="297", SHIP_TEST_UNITS="2", SHIP_TEST_SUBMIT_EXIT="75,0")
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3", "--submit-chunks", "3"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("301 results unsent (over 300); c00002 waits", result.stderr)
+        self.assertEqual(self.submits(), [("60", "2"), ("1800", "2")])
+        self.assertEqual(self.left(), ["c00002"])
+
+    def test_a_job_with_pages_of_two_staged_chunks_counts_once(self):
+        # Three jobs each, one of them the same: five to submit, and 290 and ten results stay at 300.
+        self.env.update(SHIP_TEST_QUALITY_READY="290", SHIP_TEST_UNITS="3", SHIP_TEST_SHARED_UNITS="1",
+                        SHIP_TEST_SUBMIT_EXIT="75,75,0")
+        result = self.run_chunks(["c00001", "c00002", "c00003"], ["--max-chunks", "3", "--submit-chunks", "3"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.submits(), [("60", "3"), ("60", "5"), ("1800", "7")])
+        self.assertEqual(self.left(), [])
+
+    def test_a_split_past_the_estimates_slack_is_submitted_whole(self):
+        self.env["SHIP_TEST_UNITS"] = "9"
+        self.assertEqual(self.run_ship([], native=False).returncode, 0)
+        self.assertEqual(self.submits(), [("1800", "9")])
+
+    def test_a_count_that_cannot_be_read_submits_nothing_of_that_chunk(self):
+        self.env["SHIP_TEST_UNITS"] = "x"
+        result = self.run_ship([], native=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("c00001: unexpected count of jobs to submit: x", result.stderr)
+        self.assertEqual((self.submits(), self.left()), ([], ["c00001"]))
+
+    def test_the_disk_floor_holds_back_a_grouped_chunk(self):
+        self.env["SHIP_TEST_SUBMIT_EXIT"] = "75,0"
+        # Room for the first chunk only: its stage takes the space.
+        ssh = self.bin / "ssh"
+        ssh.write_text(ssh.read_text().replace(
+            'if "df" in args:', 'if "quality-stage" in args:\n    (root / "full").touch()\n'
+            'if "df" in args and (root / "full").exists():\n    print("Avail\\n39")\nelif "df" in args:', 1))
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3", "--submit-chunks", "3"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("39 GB free (under 40); c00002 waits", result.stderr)
+        self.assertEqual(self.left(), ["c00002"])
+
+    def test_an_unreadable_queue_still_submits_the_staged_chunk(self):
+        self.env["SHIP_TEST_SUBMIT_EXIT"] = "75,0"
+        curl = (self.bin / "curl").read_text()
+        self.stub("curl", curl.replace("#!/bin/sh\n", "#!/bin/sh\n[ ! -e \"$SHIP_TEST_ROOT/submits\" ] || exit 7\n"))
+        result = self.run_chunks(["c00001", "c00002"], ["--max-chunks", "3", "--submit-chunks", "3"])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("couldn't read usnm_quality's unsent count", result.stderr)
+        self.assertEqual(self.left(), ["c00002"])
+
+    def test_submit_chunks_is_checked_and_not_for_native_qwen(self):
+        for value in ("0", "", "x", "1000"):
+            with self.subTest(value=value):
+                result = self.run_ship(["--submit-chunks", value], native=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("--submit-chunks: 1 to 999", result.stderr)
+        result = self.run_ship(["--submit-chunks", "2"])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--submit-chunks: not with --qwen-engine-plan", result.stderr)
+        self.assertFalse((self.root / "calls.jsonl").exists())
+        # Native Qwen submits as before, with no copying step of its own.
+        self.assertEqual(self.run_ship([]).returncode, 0)
+        self.assertNotIn(("copy", None), self.steps())
+        self.assertEqual(self.submits(), [("1800", "6")])
 
     def test_a_step_that_fails_for_another_reason_is_not_deferred(self):
         self.env["SHIP_TEST_LOCKED_STEP"] = "quality-stage"

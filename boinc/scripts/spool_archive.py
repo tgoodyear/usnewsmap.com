@@ -14,6 +14,10 @@ What it adds to the count:
   table given. A campaign without one is refused, even one with no file in the spool. Only the
   files a record covers, with the size and modification time the record lists, are planned. A
   file no record covers is refused.
+- When more than one staged unit reads a page, every unit's files are archived, and the tables
+  hold one unit's reading of the page at most. --apply writes those pages, with the units that
+  have a result, to `<archive-dir>/shared-pages.json` before it moves anything. A dry run prints
+  their count and a sample (#1864).
 - An exclusive lock on `<archive-dir>/.lock`, taken before the intent or the receipt is read and
   held until the receipt is written. A second run while one holds it is refused.
 - Before the first removal, on a first run and on a resume, the archive's `files/`, the archive
@@ -60,6 +64,7 @@ Refused, require, emit, iso = counted.Refused, counted.require, counted.emit, co
 list_spool, sha256_file = counted.list_spool, counted.sha256_file
 
 SCHEMA_VERSION = 2
+SHARED_PAGES = "shared-pages.json"
 INTENT, MANIFEST, RECEIPT, FILES, LOCK = "intent.json", "manifest.json", "receipt.json", "files", ".lock"
 
 
@@ -177,17 +182,18 @@ def inside(path, parent):
 
 
 def covered_files(spool, campaigns, recorded_paths=()):
-    """Every file the campaigns' coverage records cover in `spool`, by name to (bytes, mtime_ns).
-    A campaign without a usable record is refused, whether or not it has files here."""
-    covered = {}
+    """Every file the campaigns' coverage records cover in `spool`, by name to (bytes, mtime_ns),
+    and each campaign's pages that more than one staged unit reads. A campaign without a usable
+    record is refused, whether or not it has files here."""
+    covered, shared = {}, {}
     for root, table in campaigns:
         require(table is not None, f"{root}: no published table was given, so no coverage record can be read")
         try:
-            files, _, _ = counted.read_coverage(table, root, spool, recorded_paths)
+            files, _, _, shared[str(root)], _ = counted.read_coverage(table, root, spool, recorded_paths)
         except counted.NoRecord as missing:
             raise Refused(f"{root}: {missing}") from missing
         covered.update(files)
-    return covered
+    return covered, shared
 
 
 def verified(copy, entry, digest):
@@ -230,7 +236,7 @@ def plan(args, spool, target, now, lock):
     given = given_paths(args.campaign)
     report = counted.account(spool, campaigns, now, recorded_paths=args.recorded_path)
     summary = {"event": "boinc_spool_archive", "applied": False, "archive_dir": str(target), **report}
-    covered = covered_files(spool, campaigns, args.recorded_path)
+    covered, shared = covered_files(spool, campaigns, args.recorded_path)
     entries = list_spool(spool)
     if len(entries) != report["entries"]:
         report["blockers"].append("the spool changed while it was counted")
@@ -252,9 +258,13 @@ def plan(args, spool, target, now, lock):
     (target / FILES).mkdir(exist_ok=True)
     check_files_dir(target)
     require(not any((target / FILES).iterdir()), f"{target / FILES} is not empty and no intent file names its files")
-    # Only what the records cover, as they list it. The spool was checked equal to that above.
+    # Before the intent, so an archive that moved a file always has the list.
+    write_json(target / SHARED_PAGES, {"schema": SCHEMA_VERSION, "spool": str(spool), "campaigns": shared})
+    # Only what the records cover, as they list it. The spool was checked equal to that above. The
+    # digest of the shared pages' list lets a resume tell it is the plan's.
     write_json(target / INTENT, {
         "schema": SCHEMA_VERSION, "spool": str(spool), "app": APP, "account": report, "given": given,
+        "shared_pages_sha256": sha256_file(target / SHARED_PAGES),
         "files": {name: list(covered[name]) for name in sorted(entries)},
     })
     return move(spool, target, summary)
@@ -264,6 +274,10 @@ def resume(args, spool, target):
     intent = json.loads((target / INTENT).read_text())
     require(intent.get("schema") == SCHEMA_VERSION and intent.get("spool") == str(spool),
             f"{target / INTENT} is another spool's or another version's")
+    shared = target / SHARED_PAGES
+    require(shared.is_file() and not shared.is_symlink()
+            and sha256_file(shared) == intent.get("shared_pages_sha256"),
+            f"{shared} is not the list of shared pages {target / INTENT} was written with; the archive is not resumed")
     summary = {"event": "boinc_spool_archive", "applied": False, "archive_dir": str(target), "resumed": True,
                **intent["account"]}
     # The plan's own roots, not this run's --campaign: a hold set after the plan stops the rest of

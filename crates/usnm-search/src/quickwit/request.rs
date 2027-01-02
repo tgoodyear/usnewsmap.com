@@ -251,7 +251,7 @@ mod tests {
         assert_eq!(
             s["query"],
             format!(
-                "text:gold AND day:[{} TO {}] AND state:IN [GA SC] AND front_page:true",
+                "text:gold AND day:[{} TO {}] AND state:IN [\"GA\" \"SC\"] AND front_page:true",
                 filters().from_day(),
                 filters().to_day()
             )
@@ -303,7 +303,7 @@ mod tests {
         // After the exact `day` filter, the decade for the splits to open,
         // in every request: summaries, cubes, hits and the count.
         let want = format!(
-            "text:gold AND day:[{} TO {}] AND state:IN [GA SC] AND front_page:true \
+            "text:gold AND day:[{} TO {}] AND state:IN [\"GA\" \"SC\"] AND front_page:true \
              AND decade:IN [1890]",
             filters().from_day(),
             filters().to_day()
@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(
             r["query"],
             format!(
-                "text:gold AND day:[{} TO {}] AND state:IN [GA SC] AND front_page:true \
+                "text:gold AND day:[{} TO {}] AND state:IN [\"GA\" \"SC\"] AND front_page:true \
                  AND place_id:IN [P00003 P00001]",
                 filters().from_day(),
                 filters().to_day()

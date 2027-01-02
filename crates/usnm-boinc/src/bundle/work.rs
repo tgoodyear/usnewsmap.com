@@ -280,12 +280,9 @@ async fn run_in(
 /// Page `index`'s scan, checked against its job. Only this page's: a bundle's scans together
 /// are up to 512 MiB, which a VM short of memory needs for its engines.
 fn scan_of(work: &Path, bundle: &Bundle, index: usize) -> anyhow::Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
     let page = &bundle.pages[index];
-    let mut file = crate::open_regular(&work.join(PAGES_FILE))?;
-    file.seek(SeekFrom::Start(page.offset))?;
-    let mut scan = vec![0; usize::try_from(page.job.scan.bytes)?];
-    file.read_exact(&mut scan).context("reading the scan")?;
+    let scan = crate::read_range(&work.join(PAGES_FILE), page.offset, page.job.scan.bytes)
+        .context("reading the scan")?;
     ensure!(
         sha256(&scan) == page.job.scan.sha256,
         "input scan checksum mismatch"

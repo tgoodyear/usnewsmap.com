@@ -59,7 +59,7 @@ MIN_QUIET_DAYS = 30
 DAY = 86400
 # crates/usnm-boinc/src/quality/qwen_coverage.rs: FILE, SCHEMA and the tables a record names.
 COVERAGE_FILE = "qwen-coverage.json"
-COVERAGE_SCHEMA = 1
+COVERAGE_SCHEMA = 2
 PAGES_TABLE = "pages.parquet"
 # crates/usnm-boinc/src/qwen/page_collect.rs: OCR_OUTPUTS_FILE, the table of a page-collect record.
 PAGE_MODE_TABLE = "ocr_outputs.jsonl"
@@ -156,10 +156,18 @@ class NoRecord(RuntimeError):
     """A campaign's coverage record is missing or is not one this count can use."""
 
 
+def staged_digest(workunits):
+    """The record's `staged_sha256` for these workunit names."""
+    return hashlib.sha256("\n".join(sorted(workunits)).encode()).hexdigest()
+
+
 def read_coverage(table, root, spool, recorded_paths=()):
     """The files the coverage record beside `table` covers in `spool`, and those it lists
-    without covering them: two dicts of name to (bytes, mtime_ns), and when the run listed
-    the spool. `recorded_paths` maps the record's directories to this host's (`here`).
+    without covering them: two dicts of name to (bytes, mtime_ns), when the run listed the
+    spool, the pages more than one staged unit reads, where a unit of this spool has a
+    result for one, and the digest of the units that were staged (`staged_digest`). The tables
+    hold one unit's reading of a shared page at most.
+    `recorded_paths` maps the record's directories to this host's (`here`).
     Raises NoRecord with the reason when the record can't be used."""
     path = table.with_name(COVERAGE_FILE)
     if not path.is_file():
@@ -169,8 +177,10 @@ def read_coverage(table, root, spool, recorded_paths=()):
         if not isinstance(record, dict) or record.get("schema") != COVERAGE_SCHEMA:
             raise ValueError(f"its schema is not {COVERAGE_SCHEMA}")
         tables, spools, units = record["tables"], record["spools"], record["units"]
-        if not (isinstance(tables, dict) and isinstance(spools, list) and isinstance(units, list)):
-            raise ValueError("tables, spools or units has the wrong type")
+        shared_pages, staged_sha256 = record["shared_pages"], record["staged_sha256"]
+        if not (isinstance(tables, dict) and isinstance(spools, list) and isinstance(units, list)
+                and isinstance(shared_pages, list) and isinstance(staged_sha256, str)):
+            raise ValueError("tables, spools, units, shared_pages or staged_sha256 has the wrong type")
         main = next((name for name in (PAGES_TABLE, PAGE_MODE_TABLE) if name in tables), None)
         if main is None:
             raise ValueError(f"it names no {PAGES_TABLE} and no {PAGE_MODE_TABLE}")
@@ -186,13 +196,14 @@ def read_coverage(table, root, spool, recorded_paths=()):
                     or sha256_file(beside) != digest:
                 raise NoRecord(f"{path} is not the record of the {name} beside it, so it covers nothing")
         spools = [here(path, recorded_paths) for path in spools]
-        covered, listed = {}, {}
+        covered, listed, here_units = {}, {}, set()
         for unit in units:
             index = unit["spool"]
             if not (isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(spools)):
                 raise ValueError("a unit names a spool the record does not list")
             if spools[index] != str(spool):
                 continue
+            here_units.add(unit["workunit"])
             into = covered if unit["accounted"] is True else listed
             for entry in unit["files"]:
                 size, mtime = entry["bytes"], entry["mtime_ns"]
@@ -203,7 +214,15 @@ def read_coverage(table, root, spool, recorded_paths=()):
                 if not match or match[1] != unit["workunit"]:
                     raise ValueError(f"unit {unit['workunit']} lists {entry['name']}, which is not one of its files")
                 into[entry["name"]] = (size, mtime)
-        return covered, listed, record.get("listed_at")
+        shared = []
+        for page in shared_pages:
+            doc_id, staged, results = page["doc_id"], page["staged"], page["results"]
+            if not (isinstance(doc_id, str) and type(staged) is int and isinstance(results, list)
+                    and all(isinstance(workunit, str) for workunit in results)):
+                raise ValueError("a shared page has the wrong type")
+            if here_units.intersection(results):
+                shared.append({"doc_id": doc_id, "staged": staged, "results": results})
+        return covered, listed, record.get("listed_at"), shared, staged_sha256
     except (ValueError, KeyError, TypeError) as error:
         raise NoRecord(f"{path} can't be read as a coverage record ({error})") from error
     except OSError as error:
@@ -264,7 +283,7 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS, recorded_paths
         coverage = None
         if files_of[root] and published is not None:
             try:
-                covered, listed, listed_at = read_coverage(table, root, spool, recorded_paths)
+                covered, listed, listed_at, shared, then_staged = read_coverage(table, root, spool, recorded_paths)
             except NoRecord as missing:
                 coverage = {"record": None, "reason": str(missing)}
             else:
@@ -279,7 +298,9 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS, recorded_paths
                             "covered": len(files_of[root]) - len(changed) - len(unaccounted) - len(unlisted),
                             "not_listed": {"count": len(unlisted), "sample": unlisted[:SAMPLE]},
                             "changed_since": {"count": len(changed), "sample": changed[:SAMPLE]},
-                            "unit_not_accounted": {"count": len(unaccounted), "sample": unaccounted[:SAMPLE]}}
+                            "unit_not_accounted": {"count": len(unaccounted), "sample": unaccounted[:SAMPLE]},
+                            "staged_as_recorded": then_staged == staged_digest(staged[root]),
+                            "shared_pages": {"count": len(shared), "sample": shared[:SAMPLE]}}
         row = {"staged_units": len(staged[root]), "units_in_spool": len(in_spool), "files": len(files_of[root]),
                "staged_without_files": len(staged[root]) - len(in_spool),
                "newest": None if newest[root] is None else iso(newest[root] / 1e9),
@@ -300,6 +321,10 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS, recorded_paths
         elif coverage["covered"] != len(files_of[root]):
             blockers.append(f"{root}: {len(files_of[root]) - coverage['covered']} of its {len(files_of[root])} "
                             f"files are not covered by {coverage['record']}")
+        elif not coverage["staged_as_recorded"]:
+            # Another unit of a page the record lists, or a second one of a page it doesn't.
+            blockers.append(f"{root}: units were staged or removed after the collect of {coverage['record']}, so its "
+                            "shared pages may be out of date; collect this campaign again")
     return {
         "spool": str(spool), "app": APP, "entries": len(entries), "files": len(regular),
         "units": {"total": len(units), "with_result": with_result, "gave_up": gave_up, "partial": len(partial),

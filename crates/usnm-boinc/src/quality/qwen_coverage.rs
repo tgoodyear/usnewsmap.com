@@ -25,7 +25,8 @@ use super::exclusions::Exclusions;
 
 /// The record's name beside the tables it describes.
 pub const FILE: &str = "qwen-coverage.json";
-pub const SCHEMA: u32 = 1;
+/// 2 added `shared_pages` and `staged_sha256`.
+pub const SCHEMA: u32 = 2;
 /// What the assimilator leaves, after the workunit's name, for a unit BOINC gave up.
 const GAVE_UP: [&str; 2] = ["_error", "_no_output_files"];
 
@@ -63,12 +64,24 @@ pub struct Unit {
     pub pages: usize,
     /// How many of them have rows in this publication. `quality collect` looks a page's Qwen
     /// readings up when it builds the page's rows, and only then. `qwen page-collect` counts the
-    /// pages whose rows came from this unit.
+    /// pages it held from this unit, also one whose text another unit's then replaced.
     pub pages_joined: usize,
     /// Whether the publication accounts for the unit's files: a result with every page joined,
     /// a result the exclusion list drops, or a unit BOINC gave up.
     pub accounted: bool,
     pub files: Vec<SpoolFile>,
+}
+
+/// A page more than one staged unit reads, with a result for at least one of them. The tables
+/// hold one unit's reading of it at most, so the others are only in the units' own files (#1864).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedPage {
+    pub doc_id: String,
+    /// The staged units that read the page, with or without a file in the spool, those this
+    /// collect reads no result of included.
+    pub staged: usize,
+    /// The workunits of those with a result in the spool.
+    pub results: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,8 +108,14 @@ pub struct Record {
     pub spools: Vec<String>,
     /// SHA-256 of each table published with this record.
     pub tables: BTreeMap<String, String>,
+    /// SHA-256 of the workunit names of every unit staged under the root, sorted and joined by
+    /// newlines. A job's name is made from all it says, its pages included, so with the same
+    /// digest `shared_pages` is of the units staged now.
+    pub staged_sha256: String,
     pub counts: Counts,
     pub units: Vec<Unit>,
+    /// By doc id.
+    pub shared_pages: Vec<SharedPage>,
 }
 
 /// The spool as a run saw it before it read any result, and the pages the run then joined.
@@ -106,10 +125,14 @@ pub struct Listing {
     qwen_root: String,
     spools: Vec<String>,
     staged: usize,
+    staged_workunits: BTreeSet<String>,
     /// Each unit with the doc ids of its pages.
     units: Vec<(Unit, Vec<String>)>,
+    /// How many staged units read each page, those without a file in a spool this run lists
+    /// included.
+    readers: BTreeMap<String, usize>,
     joined: BTreeSet<String>,
-    /// Workunit and doc id of each page whose rows came from that unit alone.
+    /// Workunit and doc id of each page the run took from that unit.
     unit_joined: BTreeSet<(String, String)>,
 }
 
@@ -184,12 +207,24 @@ fn list_units<'a>(
     unit_dirs.sort();
     let staged = unit_dirs.len();
     let mut units = Vec::new();
+    let mut readers = BTreeMap::new();
+    let mut staged_workunits = BTreeSet::new();
     for unit in unit_dirs {
         let job: qwen::Job = serde_json::from_slice(&crate::read(
             &unit.join(crate::qwen::JOB_FILE),
             qwen::MAX_JOB_JSON,
         )?)
         .with_context(|| format!("{}", unit.display()))?;
+        // Before the units this collect doesn't read are left out: they read the page too.
+        let docs: Vec<String> = if job.pages.is_empty() {
+            vec![job.doc_id.clone()]
+        } else {
+            job.pages.iter().map(|p| p.doc_id.clone()).collect()
+        };
+        for doc in docs.iter().collect::<BTreeSet<_>>() {
+            *readers.entry(doc.clone()).or_insert(0) += 1;
+        }
+        staged_workunits.insert(job.workunit());
         let Some(at) = spool_for(&job) else {
             continue;
         };
@@ -215,11 +250,6 @@ fn list_units<'a>(
         } else {
             continue;
         };
-        let docs: Vec<String> = if job.pages.is_empty() {
-            vec![job.doc_id.clone()]
-        } else {
-            job.pages.iter().map(|p| p.doc_id.clone()).collect()
-        };
         units.push((
             Unit {
                 workunit: wu,
@@ -240,7 +270,9 @@ fn list_units<'a>(
         qwen_root: resolved(root),
         spools: spools.iter().map(|s| resolved(s)).collect(),
         staged,
+        staged_workunits,
         units,
+        readers,
         joined: BTreeSet::new(),
         unit_joined: BTreeSet::new(),
     })
@@ -252,8 +284,8 @@ impl Listing {
         self.joined.insert(doc.to_owned());
     }
 
-    /// The page `doc` has rows in the publication that came from `workunit`. It says nothing of
-    /// another unit that reads the same page.
+    /// The run took the page `doc` from `workunit`'s result. It says nothing of another unit that
+    /// reads the same page.
     pub fn joined_from(&mut self, workunit: &str, doc: &str) {
         self.unit_joined
             .insert((workunit.to_owned(), doc.to_owned()));
@@ -266,7 +298,16 @@ impl Listing {
             ..Counts::default()
         };
         let mut units = Vec::with_capacity(self.units.len());
+        let mut results: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (mut unit, docs) in self.units {
+            if unit.state == State::Result {
+                for doc in docs.iter().filter(|d| self.readers[*d] > 1) {
+                    results
+                        .entry(doc.clone())
+                        .or_default()
+                        .insert(unit.workunit.clone());
+                }
+            }
             unit.pages_joined = docs
                 .iter()
                 .filter(|d| {
@@ -300,8 +341,23 @@ impl Listing {
             qwen_root: self.qwen_root,
             spools: self.spools,
             tables,
+            staged_sha256: usnm_ocr_contract::boinc::sha256(
+                self.staged_workunits
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .as_bytes(),
+            ),
             counts,
             units,
+            shared_pages: results
+                .into_iter()
+                .map(|(doc_id, results)| SharedPage {
+                    staged: self.readers[&doc_id],
+                    results: results.into_iter().collect(),
+                    doc_id,
+                })
+                .collect(),
         }
     }
 }
@@ -508,6 +564,87 @@ mod tests {
         let half = unit(&record, &partial);
         assert_eq!(half.state, State::Partial);
         assert!(!half.accounted);
+        assert!(record.shared_pages.is_empty());
+    }
+
+    /// The tables hold one unit's reading of a page, and the record names every unit with one.
+    #[tokio::test]
+    async fn a_page_more_than_one_unit_reads_is_listed_with_the_units_that_have_a_result() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let (opts, quality_unit, quality) = cached_fixture(dir.path()).await;
+        // The same page under other limits is another job.
+        let again = |name: &str, doc: &str, more: u32| {
+            let mut job = stage(&opts, &quality_unit, name, doc);
+            job.gpu_timeout_secs += more;
+            job.id = job.identity().unwrap();
+            let at = crate::qwen::units(&opts.qwen_root).join(name);
+            std::fs::write(
+                at.join(crate::qwen::JOB_FILE),
+                serde_json::to_vec(&job).unwrap(),
+            )
+            .unwrap();
+            job
+        };
+        let first = again("a", &quality.doc_id, 0);
+        let second = again("b", &quality.doc_id, 1);
+        result(&opts, &first);
+        result(&opts, &second);
+        again("c", &quality.doc_id, 2);
+        // Two units and no result for either: no reading to look for.
+        again("d", "a-page-still-out", 0);
+        again("e", "a-page-still-out", 1);
+
+        run(&opts).await.unwrap();
+        let record = published(&opts);
+        assert!(unit(&record, &first).accounted && unit(&record, &second).accounted);
+        let mut results = vec![first.workunit(), second.workunit()];
+        results.sort();
+        assert_eq!(
+            record.shared_pages,
+            [SharedPage {
+                doc_id: quality.doc_id.clone(),
+                staged: 3,
+                results
+            }]
+        );
+    }
+
+    /// A Xiaomi unit collect was given no spool for, and a unit `qwen page-collect` doesn't read,
+    /// still read the page.
+    #[tokio::test]
+    async fn a_unit_the_collect_does_not_read_counts_as_a_reader_of_its_page() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let (opts, quality_unit, quality) = cached_fixture(dir.path()).await;
+        let first = stage(&opts, &quality_unit, "a", &quality.doc_id);
+        result(&opts, &first);
+        let mut other = stage(&opts, &quality_unit, "b", &quality.doc_id);
+        other.model = Some("xiaomi-ocr-0-q8".into());
+        other.id = other.identity().unwrap();
+        std::fs::write(
+            crate::qwen::units(&opts.qwen_root)
+                .join("b")
+                .join(crate::qwen::JOB_FILE),
+            serde_json::to_vec(&other).unwrap(),
+        )
+        .unwrap();
+
+        run(&opts).await.unwrap();
+        let record = published(&opts);
+        assert_eq!(record.units.len(), 1);
+        let mut staged = [first.workunit(), other.workunit()];
+        staged.sort();
+        assert_eq!(record.staged_sha256, sha256(staged.join("\n").as_bytes()));
+        assert_eq!(
+            record.shared_pages,
+            [SharedPage {
+                doc_id: quality.doc_id.clone(),
+                staged: 2,
+                results: vec![first.workunit()]
+            }]
+        );
+        let listing = list_page_mode(&opts.qwen_root, &opts.qwen_spool).unwrap();
+        assert!(listing.units.is_empty());
+        assert_eq!(listing.readers[&quality.doc_id], 2);
     }
 
     /// The case #2407 was filed for: the table is published and newer than the Qwen result,
