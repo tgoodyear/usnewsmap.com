@@ -258,6 +258,21 @@ echo json_encode(["policy_sha256" => hash_file("sha256", $argv[2]),
         self.assertEqual(publisher.returncode, 0, error)
         self.assertEqual(json.loads(output)["stranded_unsent_workunits"],
                          {"status": "ok", "workunits": 1, "results": 2, "ids": [90]})
+        # The short second look takes only the results made since the first, and a change that holds
+        # the table locks, with a writer waiting for them, does not hold it up.
+        publisher = self.publisher()
+        self.assertEqual(self.line(publisher), "validated")
+        writer = self.writer("UPDATE result SET server_state=4, hostid=9, sent_time=1 WHERE id=200")
+        self.assert_blocked(writer, self.line(writer))
+        for after, units in ((900, [[90, 1]]), (901, [])):
+            read = subprocess.run(
+                ["php", str(HELPER), "--unsent-inventory", "5", "--unsent-after", str(after),
+                 "--db-project", str(self.project)], env=self.env, text=True, capture_output=True, timeout=15)
+            found = json.loads(read.stdout)
+            self.assertEqual([[int(unit["id"]), int(unit["unsent"])] for unit in found["units"]], units)
+            self.assertEqual((found["last_result"], len(found["versions"])), (911, 2))
+        _, error = publisher.communicate("\n", timeout=10)
+        self.assertEqual(publisher.returncode, 0, error)
 
     def test_lock_wait_is_bounded_and_never_opens_policy(self):
         self.reset("InnoDB")

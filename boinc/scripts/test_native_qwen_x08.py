@@ -22,7 +22,20 @@ class BoincDb {
   if (str_starts_with($sql, 'SELECT /*+ MAX_EXECUTION_TIME')) {
    $set = json_decode(@file_get_contents(__DIR__.'/../../unsent.json') ?: 'null', true);
    if ($set === null) exit(1); // as BOINC's own code can end PHP when the database is down
-   return new class($set[str_contains($sql, 'app_version av') ? 'versions' : 'units']) {
+   if (str_contains($sql, 'r.id>')) {
+    // The second look, under the locks: what it finds, and whether the policy lock was held.
+    $policy = fopen(__DIR__.'/../../.native-qwen-cohort.lock', 'c');
+    file_put_contents(__DIR__.'/../../second.json', json_encode(
+     [(bool)strpos($sql, 'r.id>1000 '), !flock($policy, LOCK_EX | LOCK_NB)]));
+    if (($set['later'] ?? null) === 'slow') sleep(60);
+    $set['units'] = $set['later'] ?? [];
+   } elseif (str_contains($sql, 'w.id,w.batch')) {
+    $policy = fopen(__DIR__.'/../../.native-qwen-cohort.lock', 'c');
+    file_put_contents(__DIR__.'/../../first.json', json_encode(!flock($policy, LOCK_EX | LOCK_NB)));
+   }
+   $rows = str_contains($sql, 'MAX(id)') ? [['last' => '1000']]
+    : $set[str_contains($sql, 'app_version av') ? 'versions' : 'units'];
+   return new class($rows) {
     function __construct(private $rows) {}
     function fetch_assoc() { return array_shift($this->rows); }
    };
@@ -60,14 +73,23 @@ class X08AdmissionTest(unittest.TestCase):
         self.policy.write_bytes((ROOT / "boinc/project/plan_class_spec.xml").read_bytes())
         self.wus = []
         self.unsent([])
+        self.recheck_limit(60)  # a busy runner can't reach it
 
-    def unsent(self, units, versions=None, minimum=0):
-        """The unsent work the helper reads: (workunit id, batch, pinned version number) each."""
+    def recheck_limit(self, seconds):
+        limit, text = "const STRANDED_RECHECK_SECONDS = 2;", HELPER.read_text()
+        self.assertEqual(text.count(limit), 1)
+        self.helper = self.share / "helper.php"
+        self.helper.write_text(text.replace(limit, limit.replace("2", str(seconds))))
+
+    def unsent(self, units, versions=None, minimum=0, later=()):
+        """The unsent work the helper reads: (workunit id, batch, pinned version number) each.
+        `later` is what its second look, under the locks, finds."""
+        as_rows = lambda found: [{"id": str(wu), "batch": str(batch), "app_version_num": str(pin), "unsent": "2"}
+                                 for wu, batch, pin in found]
         rows = [{"version_num": str(number), "plan_class": name, "platformid": "1", "min_version": str(minimum)}
                 for name, number in versions or [(name, 120) for name in (*CLASSES, "mt_x08")]]
-        (self.project / "unsent.json").write_text(json.dumps({"versions": rows, "units": [
-            {"id": str(wu), "batch": str(batch), "app_version_num": str(pin), "unsent": "2"}
-            for wu, batch, pin in units]}))
+        (self.project / "unsent.json").write_text(json.dumps({
+            "versions": rows, "units": as_rows(units), "later": later if later == "slow" else as_rows(later)}))
 
     def unit(self, root, number, wu_id, batch=108, model="xiaomi-ocr-0-q8", version=5):
         job_id = f"{number:064x}"
@@ -80,7 +102,7 @@ class X08AdmissionTest(unittest.TestCase):
 
     def run_helper(self, *args, group="x08"):
         (self.project / "workunits.json").write_text(json.dumps(self.wus))
-        return subprocess.run(["php", str(HELPER), "--project", str(self.project), "--plan-class", group,
+        return subprocess.run(["php", str(self.helper), "--project", str(self.project), "--plan-class", group,
                                *args], capture_output=True, text=True)
 
     def windows(self, classes=CLASSES):
@@ -258,6 +280,32 @@ class X08AdmissionTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(json.loads(Path(json.loads(proc.stdout)["journal"]).read_text())["stranded_unsent_workunits"],
                          report)
+        self.assertEqual(set(self.windows().values()), {("600", "600")})
+
+    def test_a_retry_made_after_the_first_read_is_refused_under_the_locks(self):
+        self.set_windows(500, 510)
+        self.unit("x08-eng-two", 1, 600)
+        before = self.policy.read_bytes()
+        args = ("--root", "x08-eng-two", "--production")
+        seen = lambda name: json.loads((self.project / name).read_text())
+        # Nothing is stranded at the first read; then a retry of an older unit is made.
+        self.unsent([(600, 108, 0)], later=[(505, 108, 0)])
+        self.assertEqual(self.run_helper(*args).returncode, 0)
+        self.assertFalse((self.project / "second.json").exists())  # a preview doesn't look twice
+        proc = self.run_helper(*args, "--apply")
+        self.assertIn("1 unsent workunits (505)", proc.stderr)
+        # The long read holds no policy lock; the short one asks only for newer results, under it.
+        self.assertEqual((seen("first.json"), seen("second.json")), (False, [True, True]))
+        queries = [json.loads(line) for line in (self.project / "queries.jsonl").read_text().splitlines()]
+        self.assertEqual(queries[-1], "UNLOCK TABLES")
+        # A second look that doesn't answer in time refuses too, and soon.
+        self.unsent([(600, 108, 0)], later="slow")
+        self.recheck_limit(1)
+        self.assertIn("Cannot read the unsent work", self.run_helper(*args, "--apply").stderr)
+        self.assertEqual(self.policy.read_bytes(), before)
+        self.assertFalse((self.project / "ops-issue-559").exists())
+        proc = self.run_helper(*args, "--accept-stranded", "--apply")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(set(self.windows().values()), {("600", "600")})
 
     def test_work_submitted_while_closed_is_reported_when_another_root_opens(self):

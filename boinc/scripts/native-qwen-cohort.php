@@ -71,6 +71,10 @@ const STRANDED_IDS = 20;
 // preview has the numbers. An opening that may refuse waits longer, since it needs the answer.
 const STRANDED_READ_SECONDS = 3;
 const STRANDED_GATE_SECONDS = 15;
+// That long read is made before the policy lock, so it holds up no stop or controller tick. Under
+// the lock, and under the table locks where the change takes them, an opening reads only the live
+// versions and the results made since, with this limit.
+const STRANDED_RECHECK_SECONDS = 2;
 const STRANDED_UNIT_LIMIT = 100000;
 
 // Before the 6 GB class opens generally, the live scheduler binary must parse max_gpu_ram_mb
@@ -618,6 +622,8 @@ function native_qwen_cohort_write($project, $plan_class, $workunit_id, $apply, $
     if (is_link($path)) throw new RuntimeException("Refusing symlinked plan XML");
     $lock_path = "$project/.native-qwen-cohort.lock";
     if (is_link($lock_path)) throw new RuntimeException("Refusing symlinked cohort lock");
+    // Before the policy lock: it may take STRANDED_GATE_SECONDS.
+    $stranded_report = $stranded === null ? null : $stranded($apply);
     $lock = fopen($lock_path, "c");
     if (!$lock || !flock($lock, LOCK_EX)) throw new RuntimeException("Cannot lock cohort policy");
     $staged = null;
@@ -629,8 +635,6 @@ function native_qwen_cohort_write($project, $plan_class, $workunit_id, $apply, $
             || hash("sha256", $original) !== $expected_sha256)) {
             throw new RuntimeException("Policy changed since reviewed preview");
         }
-        // Read before the table locks, which cover only the tables the guard names.
-        $stranded_report = $stranded === null ? null : $stranded($apply);
         if ($publication_guard !== null) $unlock_database = $publication_guard();
         // Under the policy lock, with the policy text this write changes (#2173); the x08 callback
         // takes no argument and ignores it.
@@ -721,8 +725,8 @@ function native_qwen_cohort_write($project, $plan_class, $workunit_id, $apply, $
 }
 
 // The child's half of native_qwen_unsent_inventory: the live Qwen versions and the unsent,
-// unassigned workunits, as JSON.
-function native_qwen_unsent_read($db_project, $seconds) {
+// unassigned workunits, as JSON. With $after, only the units with a result newer than that id.
+function native_qwen_unsent_read($db_project, $seconds, $after = 0) {
     chdir("$db_project/html/inc");
     require_once("boinc_db.inc");
     $db = BoincDb::get();
@@ -734,6 +738,8 @@ function native_qwen_unsent_read($db_project, $seconds) {
         return $out;
     };
     $limit = max(1, $seconds - 1) * 1000;
+    // Taken first: a result made during the reads below is then newer than this.
+    $last = $rows("SELECT /*+ MAX_EXECUTION_TIME($limit) */ MAX(id) AS last FROM DBNAME.result");
     $versions = $rows("SELECT /*+ MAX_EXECUTION_TIME($limit) */ av.version_num,av.plan_class,av.platformid,a.min_version"
         ." FROM DBNAME.app_version av JOIN DBNAME.app a ON a.id=av.appid WHERE av.deprecated=0 AND a.name='usnm_qwen'");
     // feed_collect.py's reading of unsent work, without the assigned (targeted) workunits.
@@ -742,17 +748,19 @@ function native_qwen_unsent_read($db_project, $seconds) {
         ." LEFT JOIN (SELECT DISTINCT workunitid FROM DBNAME.assignment) x ON x.workunitid=w.id"
         ." WHERE a.name='usnm_qwen' AND r.server_state=2 AND r.hostid=0 AND r.sent_time=0 AND r.outcome=0"
         ." AND w.canonical_resultid=0 AND w.error_mask=0 AND w.batch<>7301 AND x.workunitid IS NULL"
+        .($after > 0 ? " AND r.id>$after" : "")
         ." GROUP BY w.id ORDER BY w.id LIMIT ".(STRANDED_UNIT_LIMIT + 1));
     if (count($units) > STRANDED_UNIT_LIMIT) throw new RuntimeException("Too much unsent work");
-    return ["versions" => $versions, "units" => $units];
+    return ["versions" => $versions, "units" => $units, "last_result" => intval($last[0]["last"] ?? 0)];
 }
 
 // The inventory, or null when it can't be read in $seconds. Never throws.
-function native_qwen_unsent_inventory($db_project, $seconds) {
+function native_qwen_unsent_inventory($db_project, $seconds, $after = 0) {
     $process = null;
     $pipes = [];
     try {
-        $process = @proc_open([PHP_BINARY, __FILE__, "--unsent-inventory", $seconds, "--db-project", $db_project],
+        $process = @proc_open([PHP_BINARY, __FILE__, "--unsent-inventory", $seconds, "--unsent-after", $after,
+            "--db-project", $db_project],
             [["file", "/dev/null", "r"], ["pipe", "w"], ["file", "/dev/null", "w"]], $pipes);
         if (!is_resource($process)) return null;
         stream_set_blocking($pipes[1], false);
@@ -768,7 +776,7 @@ function native_qwen_unsent_inventory($db_project, $seconds) {
         }
         $found = json_decode($text, true);
         return is_array($found) && is_array($found["versions"] ?? null) && is_array($found["units"] ?? null)
-            ? $found : null;
+            && is_int($found["last_result"] ?? null) ? $found : null;
     } catch (Throwable $error) {
         return null;
     } finally {
@@ -843,8 +851,9 @@ function native_qwen_stranded($original, $updated, $opened, $inventory) {
 }
 
 // native_qwen_cohort_write's $stranded callback for one change: reads the inventory at once, before
-// any table is locked, and returns ($original, $updated, $apply) => the report, or refuses. An
-// --apply in a report-only scope reads nothing.
+// anything is locked, and returns ($original, $updated, $apply) => the report, or refuses. An
+// opening's --apply that would go ahead first looks again, under the locks, for a loaded version
+// that changed or a retry made since. An --apply in a report-only scope reads nothing.
 function native_qwen_stranded_check($db_project, $plan_class, $stop, $accept) {
     return function($applying) use ($db_project, $plan_class, $stop, $accept) {
         $report_only = in_array($plan_class, STRANDED_REPORT_ONLY, true);
@@ -853,11 +862,19 @@ function native_qwen_stranded_check($db_project, $plan_class, $stop, $accept) {
         }
         $gate = !$stop && !$report_only;
         $inventory = native_qwen_unsent_inventory($db_project, $gate ? STRANDED_GATE_SECONDS : STRANDED_READ_SECONDS);
-        return function($original, $updated, $apply) use ($inventory, $plan_class, $stop, $accept, $gate) {
+        return function($original, $updated, $apply) use ($db_project, $inventory, $plan_class, $stop, $accept, $gate) {
             $opened = $stop ? [] : (X08_GROUPS[$plan_class]["classes"]
                 ?? ($plan_class === "shared_8b" ? SHARED_QWEN_CLASSES : [$plan_class]));
             $report = native_qwen_stranded($original, $updated, $opened, $inventory);
-            if (!$apply || !$gate || $accept || $report["workunits"] === 0) return $report;
+            if (!$apply || !$gate || $accept) return $report;
+            if ($report["workunits"] === 0) {
+                $since = native_qwen_unsent_inventory($db_project, STRANDED_RECHECK_SECONDS, $inventory["last_result"]);
+                if ($since !== null) {
+                    $since["units"] = array_column($since["units"], null, "id") + array_column($inventory["units"], null, "id");
+                }
+                $report = native_qwen_stranded($original, $updated, $opened, $since);
+                if ($report["workunits"] === 0) return $report;
+            }
             if ($report["status"] !== "ok") {
                 throw new RuntimeException("Cannot read the unsent work this change could strand; try again or pass --accept-stranded");
             }
@@ -926,12 +943,13 @@ function native_qwen_x08_main($options, $project, $db_project, $group) {
 }
 
 function native_qwen_cohort_main() {
-    $options = getopt("", ["project:", "db-project:", "plan-class:", "workunit:", "workunit-end:", "stop", "keep-general", "general", "ordinary-canary", "tiebreaker", "apply", "fresh-pair", "expected-policy-sha256:", "admit-until:", "root:", "production", "study", "accept-stranded", "unsent-inventory:"]);
+    $options = getopt("", ["project:", "db-project:", "plan-class:", "workunit:", "workunit-end:", "stop", "keep-general", "general", "ordinary-canary", "tiebreaker", "apply", "fresh-pair", "expected-policy-sha256:", "admit-until:", "root:", "production", "study", "accept-stranded", "unsent-inventory:", "unsent-after:"]);
     $project = isset($options["project"]) ? realpath($options["project"]) : false;
     $db_project = isset($options["db-project"]) ? realpath($options["db-project"]) : $project;
     if (array_key_exists("unsent-inventory", $options)) {
         if (!$db_project) throw new RuntimeException("--unsent-inventory needs --db-project");
-        echo json_encode(native_qwen_unsent_read($db_project, intval($options["unsent-inventory"])), JSON_THROW_ON_ERROR);
+        echo json_encode(native_qwen_unsent_read($db_project, intval($options["unsent-inventory"]),
+            intval($options["unsent-after"] ?? 0)), JSON_THROW_ON_ERROR);
         return;
     }
     $plan_class = $options["plan-class"] ?? "nvidia_cuda_2b";

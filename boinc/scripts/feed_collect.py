@@ -1301,6 +1301,20 @@ def validate_wrapper_stops(record, now):
         raise ValueError("wrapper stops from the future")
 
 
+def batch_ranges(name, plan):
+    """The batches a plan class takes, as (first, last) ranges. A class that sets neither bound follows
+    the patched scheduler's own table (patch-server-apple-gpu.py), which never refuses batch 0."""
+    first, last = int(plan.get("min_batch") or 0), int(plan.get("max_batch") or 0)
+    if not first and not last:
+        if plan.get("docker", "0").strip() in ("", "1"):
+            expected = {"docker_mt_2b": 12, "docker_nvidia_cuda_8b": 18, "docker_intel_opencl_4b": 104}.get(name, 1)
+        else:
+            expected = 8 if "_8b" in name else 2 if "_2b" in name or name == "mt" else 0
+        if expected:
+            return (0, 0), (expected, expected)
+    return (first, last or 2**63),
+
+
 def version_windows(database):
     """What each loaded app version takes by workunit: {app: {(version number, first and last
     workunit, first and last batch)}}. Loaded as host_profile reads it: every live version at or above
@@ -1313,11 +1327,11 @@ def version_windows(database):
         if name and name not in database["plans"]:
             continue  # the scheduler sends nothing for a class the policy doesn't have
         plan = database["plans"][name] if name else {}
-        low, high, first, last = (int(plan.get(key) or 0) for key in (
-            "min_wu_id", "max_wu_id", "min_batch", "max_batch"))
+        low, high = (int(plan.get(key) or 0) for key in ("min_wu_id", "max_wu_id"))
         minimum = database["minimum_versions"][app]
         for number in (n for n in numbers if n >= minimum) if minimum else (max(numbers),):
-            windows.setdefault(app, set()).add((number, low, high or 2**63, first, last or 2**63))
+            windows.setdefault(app, set()).update(
+                (number, low, high or 2**63, first, last) for first, last in batch_ranges(name, plan))
     return windows
 
 
@@ -1427,6 +1441,8 @@ def server(project, env_file, container=None, container_project="/project/usnmoc
         enabled_until = window(env_file)
     data |= {"plans": plans, "enabled_until": enabled_until}
     data["unsendable_work"] = unsendable_work(data, created, int(time.time()))
+    # Such a version can be sent to nobody, and fresh() refuses a document that has one.
+    data["versions"] = [v for v in data["versions"] if not v["plan_class"] or v["plan_class"] in plans]
     if feeder_guard:
         data["feeder_allocation"] = feeder_allocation(feeder_guard, project, container, container_project)
     if admission_journal:

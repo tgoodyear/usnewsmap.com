@@ -157,6 +157,31 @@ class Pilot(unittest.TestCase):
         self.assertEqual(xp.step(self.a, hours(1), fake)["action"], "submitted members-000.json")
         self.assertEqual([c[2] for c in fake.cmds if "--before-opening" in c], ["submit"])
 
+    def test_a_refused_chunk_is_not_a_stall_and_the_clock_starts_when_it_goes_out(self):
+        class Closed(Fake):
+            def __call__(self, cmd):
+                if "submit" in cmd and "--before-opening" not in cmd:
+                    raise SystemExit("no open plan class")
+                return super().__call__(cmd)
+
+        staged = {"pages": 500, "pages_pending": 500}
+        with self.assertRaises(SystemExit):
+            xp.step(self.a, T0, Closed({"pages": 0}))
+        with self.assertRaises(SystemExit):  # Still refused after 50 hours: nothing was out.
+            xp.step(self.a, hours(50), Closed(staged))
+        self.assertNotIn("stopped", self.saved())
+        self.a.before_opening = True
+        self.assertEqual(xp.step(self.a, hours(60), Closed(staged))["action"], "submitted members-000.json")
+        self.a.max_in_flight = 500  # No second chunk, so only the first one's clock runs.
+        self.assertIsNone(xp.step(self.a, hours(107), Fake(staged))["stopped"])
+        self.assertEqual(xp.step(self.a, hours(109), Fake(staged))["stopped"], "no-return")
+
+    def test_pages_already_out_still_stall_beside_a_refused_chunk(self):
+        self.state.write_text(json.dumps({"started_at": T0.isoformat(), "next_chunk": 1,
+                                          "active_chunk": "members-001.json"}))
+        rec = xp.step(self.a, hours(49), Fake({"pages": 1000, "pages_pending": 1000}))
+        self.assertEqual(rec["stopped"], "no-return")
+
     def test_a_chunk_with_units_lacking_a_receipt_is_not_advanced_or_replayed(self):
         class Uncertain(Fake):
             def __call__(self, cmd):

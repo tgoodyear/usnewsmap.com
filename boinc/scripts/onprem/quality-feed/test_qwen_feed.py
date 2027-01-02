@@ -1018,6 +1018,27 @@ class SubsetShipmentTest(unittest.TestCase):
                         self.assertEqual(error.code, 2)
                 self.assertEqual(run.called, accepted)
 
+    def test_before_opening_reaches_the_transaction_only_when_asked(self):
+        argv = ["qwen_feed.py", "--ship-subsets", "--qwen-subsets", "--campaign", "test", "--server-host", "s",
+                "--server-ct", "903", "--outbox", str(self.outbox), "--engine-image", "sha256:" + "a" * 64,
+                "--qwen-engine-plan", "/project/plan.json", "--qwen-models", "/project/models", "--ship-lock-fd", "9"]
+        for flags, wanted in (([], False), (["--qwen-before-opening"], True)):
+            with self.subTest(flags=flags), mock.patch.object(sys, "argv", [*argv, *flags]), \
+                    mock.patch.object(driver, "ship_subsets", return_value=0) as ship:
+                driver.ship_main()
+                self.assertEqual(ship.call_args.args[0].before_opening, wanted)
+        submits, remote = [], driver.remote
+
+        def record(host, args):
+            if args[:2] == ["python3", "-c"] and "locked_transaction" in args[2]:
+                submits.append(json.loads(args[-1])[-1])
+            return remote(host, args)
+
+        for self.args.before_opening in (False, True):
+            with mock.patch.object(driver, "remote", side_effect=record):
+                self.ship()
+        self.assertEqual(["--before-opening" in command for command in submits], [False, True])
+
     def test_a_subset_shipment_starts_only_from_the_shipper(self):
         # quality-ship.sh pays the owed verifies and holds the roots' locks; its open lock shows it did.
         argv = ["qwen_feed.py", "--ship-subsets", "--qwen-subsets", "--campaign", "test", "--server-host", "s",

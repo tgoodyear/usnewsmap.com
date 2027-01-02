@@ -2477,6 +2477,20 @@ class BoincDb {
             with self.subTest(minimum=minimum):
                 self.assertEqual(self.unsendable(units, plans, versions, minimum)["workunits"], stuck)
 
+    def test_a_class_without_batch_bounds_takes_only_the_schedulers_own_batch(self):
+        for name, plan, taken in (("docker", {"docker": ""}, 1), ("docker_mt_2b", {"docker": ""}, 12),
+                                  ("docker_nvidia_cuda_8b", {"docker": ""}, 18),
+                                  ("docker_intel_opencl_4b", {"docker": ""}, 104),
+                                  ("nvidia_cuda_8b", {}, 8), ("mt", {}, 2), ("nvidia_cuda_2b", {}, 2)):
+            with self.subTest(name=name):
+                units = [(50 + batch, batch, 0, 200) for batch in (0, 1, 2, 8, 12, 18, 104, 108)]
+                record = self.unsendable(units, {name: plan}, [(name, 120)])
+                self.assertEqual({g["batch"] for g in record["groups"]}, {1, 2, 8, 12, 18, 104, 108} - {taken})
+        # Any bound of its own replaces that table.
+        for bound in ({"min_batch": "1"}, {"max_batch": "200"}):
+            record = self.unsendable([(50, 108, 0, 200)], {"docker": {"docker": ""} | bound}, [("docker", 120)])
+            self.assertEqual(record["workunits"], 0)
+
     def test_unsendable_work_leaves_out_targeted_units_and_survives_an_odd_policy(self):
         units = [(50, 108, 0, 700, {"assignments": 1}), (51, 108, 0, 700)]
         record = self.unsendable(units)
@@ -2512,6 +2526,18 @@ class BoincDb {
             self.assertEqual((result["unsendable_work"]["workunits"], result["unsendable_work"]["sendable"]),
                              (1, {"usnm_ocr": 0, "usnm_qwen": 1}))
             self.assertNotIn("create_time", result["units"][0])
+            # A live version whose class the policy no longer has reaches collect() as the fault.
+            policy = root / "plan_class_spec.xml"
+            policy.write_text(policy.read_text().replace(">intel<", ">other<"))
+            with patch.object(C.time, "time", return_value=NOW):
+                result = C.server(root, root / "window.env") | {
+                    "schema_version": 1, "source": "server", "observed_at": NOW}
+                self.assertEqual(result["versions"], [])
+                docs = self.documents() | {"/server": json.loads(json.dumps(result))}
+                with patch.object(C, "read_source", side_effect=lambda path: deepcopy(docs[path])):
+                    facts = C.collect({"server": "/server", "controller": "/controller", "unsendable_work": True})
+            self.assertNotIn("server", facts["errors"])
+            self.assertEqual((facts["unsendable_work"]["status"], facts["unsendable_work"]["workunits"]), ("ok", 2))
 
     def test_unsendable_work_is_opt_in_and_absent_from_an_older_source(self):
         docs = self.documents()

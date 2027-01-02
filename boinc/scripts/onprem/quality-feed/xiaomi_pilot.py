@@ -27,7 +27,9 @@ Stop conditions (the first that holds is written to the state as `stopped`):
   invalid-share  once --min-returned units have come back, more than --max-invalid-share of
                  them are invalid (the canonical result unfinished or no agreeing pair, BOINC
                  gave the unit up, or a page of it was refused at assembly).
-  no-return      no page has come back for --stall-hours (default 48) while some are out.
+  no-return      no page has come back for --stall-hours (default 48) while some are out,
+                 counted from the last return or the last submission, whichever is later. A
+                 chunk that is staged but that submit refused is not out.
 
 Nothing here writes ocr-local, ocr-out or the search index: the pages are held, and the
 collector refuses a held root under any of them. Loading the rows into usnm_quality is
@@ -89,8 +91,9 @@ def chunks(pilot_dir):
 
 
 def decide(summary, state, total, now, min_returned=MIN_RETURNED,
-           max_invalid_share=MAX_INVALID_SHARE, stall_hours=STALL_HOURS, staged_all=False):
-    """The stop reason, or None. `summary` is page-collect's."""
+           max_invalid_share=MAX_INVALID_SHARE, stall_hours=STALL_HOURS, staged_all=False, unsent=0):
+    """The stop reason, or None. `summary` is page-collect's. `unsent` pages are staged but were
+    never submitted: page-collect counts them as pending, and no result can come back for them."""
     pages = summary.get("pages", 0)
     pending = summary.get("pages_pending", 0)
     returned = pages - pending
@@ -102,8 +105,9 @@ def decide(summary, state, total, now, min_returned=MIN_RETURNED,
         return "all-settled"
     if units_returned >= min_returned and units_invalid > max_invalid_share * units_returned:
         return "invalid-share"
-    since = parse_time(state.get("last_return_at") or state.get("started_at"))
-    if pending > 0 and returned <= state.get("last_returned", 0) \
+    since = max(parse_time(state[key]) for key in ("started_at", "last_return_at", "last_submitted_at")
+                if state.get(key))
+    if pending > unsent and returned <= state.get("last_returned", 0) \
             and (now - since).total_seconds() > stall_hours * 3600:
         return "no-return"
     return None
@@ -176,8 +180,10 @@ def step(a, now=None, run=run_cmd):
     in_flight = summary.get("pages_pending", 0)
     staged_all = state["next_chunk"] >= len(names)
     if "stopped" not in state:
+        # An active chunk was staged and its submit refused or failed; an unresolved one is partly out.
+        unsent = a.chunk_pages if "active_chunk" in state and "unresolved" not in state else 0
         reason = decide(summary, state, a.total, now, a.min_returned, a.max_invalid_share,
-                        a.stall_hours, staged_all)
+                        a.stall_hours, staged_all, unsent)
         if reason:
             state["stopped"] = {"reason": reason, "at": now.isoformat(), "returned": returned}
     action = "none"
@@ -200,6 +206,7 @@ def step(a, now=None, run=run_cmd):
         state["active_chunk"] = name
         save_state(a.state, state)
         got = submit_chunk(a, name, run)
+        state["last_submitted_at"] = now.isoformat()
         if got.get("uncertain", 0) != 0:
             # Not every unit has a `submitted` receipt: keep the chunk active and say which.
             state["unresolved"] = {"chunk": name, "uncertain": got.get("uncertain"), "at": now.isoformat()}

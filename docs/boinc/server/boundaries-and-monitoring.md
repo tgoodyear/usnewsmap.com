@@ -314,7 +314,7 @@ To turn it on, in this order:
 
 A workunit can wait for weeks although no computer will ever be given it: every class that reads its batch is closed, or a moved window left it outside. The queue totals still count it as waiting work. 121 workunits of batch 108 waited like that for up to five weeks: 114 belonged to sets whose classes were never opened, and 7 lay below a window that had moved on.
 
-The server source always reports `unsendable_work`: the unsent workunits and results that no version on offer can take, whatever the computer. It compares each workunit with the versions the scheduler loads (not deprecated, at or above the app's `min_version`, or only the newest for each platform and class when that is 0), their class's `min_wu_id` to `max_wu_id` and `min_batch` to `max_batch` windows, and the version number the workunit is pinned to.
+The server source always reports `unsendable_work`: the unsent workunits and results that no version on offer can take, whatever the computer. It compares each workunit with the versions the scheduler loads (not deprecated, at or above the app's `min_version`, or only the newest for each platform and class when that is 0), their class's `min_wu_id` to `max_wu_id` and `min_batch` to `max_batch` windows, the scheduler's own batch rule for a class that sets neither batch bound, and the version number the workunit is pinned to.
 
 - Work counts once it is 6 hours old (`UNSENDABLE_GRACE_S` in `feed_collect.py`), because a range is opened only after its workunits exist.
 - Targeted (assigned) work and batch 7301 are left out. Work held for another reason can't be told apart, so open it, cancel it or expect the alert.
