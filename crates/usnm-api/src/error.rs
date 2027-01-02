@@ -27,7 +27,8 @@ pub enum ApiError {
     /// or the backend gave up on it.
     Timeout,
     /// Every slot for search computations is taken (`USNM_COMPUTE_CONCURRENCY`)
-    /// and the queue for one is full (`USNM_SEARCH_QUEUE`), or the search
+    /// and the queue for one is full (`USNM_SEARCH_QUEUE`, or
+    /// `USNM_AGENT_QUEUE` for a program using `/mcp`), or the search
     /// waited in it past its limit (`USNM_COMPUTE_CAP_SECS`).
     Busy,
     Backend(String),

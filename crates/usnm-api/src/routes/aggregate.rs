@@ -20,6 +20,7 @@ use usnm_search::plan::{self, Planned};
 use super::hits::Item;
 use super::{cached_body, mount_prefix, uses_fuzzy, with_timeout, Ctx, Job};
 use crate::error::ApiError;
+use crate::flights::Asker;
 use crate::searchlog::{self, Admission, SearchLog};
 use crate::{version, AppState};
 
@@ -186,7 +187,20 @@ pub async fn aggregate(
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let ctx = Ctx::serving(&state);
+    aggregate_for(Asker::Reader, state, uri, headers).await
+}
+
+/// [`aggregate`], for a reader or for a program using `/mcp`.
+pub(crate) async fn aggregate_for(
+    asker: Asker,
+    state: Arc<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let ctx = Ctx {
+        asker,
+        ..Ctx::serving(&state)
+    };
     let log = state
         .search_log
         .as_deref()
@@ -226,7 +240,7 @@ pub(crate) async fn aggregate_in(
     snap.refdata.check_source(&req)?;
     let key = cache_key(&snap.refdata, &canonical, &req.query);
     let prefix = mount_prefix(uri.path(), "/aggregate").to_owned();
-    let mut job = Job::search("aggregate", ctx.warm_up, ctx.timeout);
+    let mut job = Job::search("aggregate", ctx.warm_up, ctx.timeout).asked_by(ctx.asker);
     job.refresh = ctx.refresh_search;
     let search = match log {
         Some((_, Admission::Record)) => Some(searchlog::Search::new(&raw, &req, &serving)),

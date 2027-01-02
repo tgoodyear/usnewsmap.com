@@ -12,13 +12,14 @@ mod titles;
 mod word_feedback;
 
 pub use aggregate::aggregate;
-pub(crate) use aggregate::{aggregate_in, cache_key as aggregate_key};
+pub(crate) use aggregate::{aggregate_for, aggregate_in, cache_key as aggregate_key};
 pub use beacon::beacon;
 pub(crate) use beacon::is_bot;
 pub use coverage::coverage;
 pub(crate) use coverage::coverage_in;
 pub use days::days;
 pub use hits::hits;
+pub(crate) use hits::hits_for;
 pub use layout::layout;
 pub use meta::{meta, places, readyz};
 pub(crate) use meta::{meta_body, places_in};
@@ -57,7 +58,7 @@ use tokio::time::Instant;
 use usnm_store::ObjectStore;
 
 use crate::error::ApiError;
-use crate::flights::{Entry, Interest, Landing, Made, SearchSlot, Spot};
+use crate::flights::{Asker, Entry, Interest, Landing, Made, SearchSlot, Spot};
 use crate::telemetry::ServedVersion;
 use crate::version::{self, Pinning};
 use crate::{AppState, Snapshot};
@@ -77,6 +78,8 @@ pub(crate) struct Ctx {
     pub warm_up: bool,
     /// Recompute searches even when the response caches are warm.
     pub refresh_search: bool,
+    /// Who the request is from, which decides its search's turn for a slot.
+    pub asker: Asker,
 }
 
 impl Ctx {
@@ -86,6 +89,7 @@ impl Ctx {
             timeout: state.config.compute_cap,
             warm_up: false,
             refresh_search: false,
+            asker: Asker::Reader,
         }
     }
 }
@@ -217,6 +221,8 @@ pub(crate) struct Job {
     pub search: bool,
     /// Refresh without removing the response visitors can still read.
     pub refresh: bool,
+    /// Who a search is for, which decides its turn for a slot.
+    pub asker: Asker,
     /// Limit on the whole computation, after which it is cancelled.
     pub limit: Duration,
 }
@@ -229,8 +235,14 @@ impl Job {
             warm_up,
             search: true,
             refresh: false,
+            asker: Asker::Reader,
             limit,
         }
+    }
+
+    pub(crate) fn asked_by(mut self, asker: Asker) -> Self {
+        self.asker = asker;
+        self
     }
 
     /// A response computed from reference data alone.
@@ -240,6 +252,7 @@ impl Job {
             warm_up,
             search: false,
             refresh: false,
+            asker: Asker::Reader,
             limit,
         }
     }
@@ -482,14 +495,20 @@ where
         // Do not join a visitor's flight: it might only be reading Blob.
         // Keep the old body available while warming the backend, and leave
         // it intact if the refresh fails or is cancelled.
-        let made = produce(state, job, &Spot::default(), persistent, compute).await?;
+        let made = produce(state, job, &Spot::new(job.asker), persistent, compute).await?;
         if made.keep {
             state.cache.insert(key.to_owned(), made.body.clone()).await;
         }
         return Ok(Source::Refreshed(made));
     }
     let flights = &state.flights;
+    let join = |entry: &Entry| {
+        if job.search && !job.warm_up && job.asker == Asker::Reader {
+            flights.asked_by_reader(&entry.spot);
+        }
+    };
     if let Some(entry) = flights.get(key) {
+        join(&entry);
         return Ok(Source::Flight {
             entry,
             started: false,
@@ -502,6 +521,7 @@ where
         {
             let mut running = flights.lock();
             if let Some(entry) = running.get(key) {
+                join(entry);
                 return Ok(Source::Flight {
                     entry: entry.clone(),
                     started: false,
@@ -546,7 +566,7 @@ where
     let state = state.clone();
     let interest = Interest::new();
     let watched = interest.clone();
-    let spot = Arc::new(Spot::default());
+    let spot = Arc::new(Spot::new(job.asker));
     let place = spot.clone();
     let task = tokio::spawn(async move {
         let landing = Landing {
@@ -595,7 +615,9 @@ where
             && job.search
             && (outcome == "busy" || started.elapsed() >= visitor_wait(&state))
         {
-            state.metrics.slow_search(job.endpoint, outcome);
+            state
+                .metrics
+                .slow_search(job.endpoint, place.asker(), outcome);
         }
         result
     });
@@ -653,27 +675,29 @@ where
     let slot = async {
         match (job.search, job.warm_up) {
             (false, _) => Ok(Held::Nothing),
-            (true, false) => state.flights.slot(spot).await.map(Held::Search),
-            // The semaphore is never closed.
-            (true, true) => state
+            (true, false) => state
                 .flights
-                .warm_up_slot
-                .clone()
-                .acquire_owned()
+                .slot_within(spot, job.limit)
                 .await
-                .map(Held::WarmUp)
-                .map_err(|e| ApiError::Backend(e.to_string())),
+                .map(Held::Search),
+            // The semaphore is never closed.
+            (true, true) => {
+                let slot = state.flights.warm_up_slot.clone().acquire_owned();
+                match tokio::time::timeout(job.limit, slot).await {
+                    Ok(slot) => slot
+                        .map(Held::WarmUp)
+                        .map_err(|e| ApiError::Backend(e.to_string())),
+                    Err(_) => Err(ApiError::Busy),
+                }
+            }
         }
     };
-    let queued = Instant::now();
-    let slot = tokio::time::timeout(job.limit, slot)
-        .await
-        .unwrap_or(Err(ApiError::Busy));
+    let slot = slot.await;
     if job.search && !job.warm_up {
         let got = !matches!(slot, Err(ApiError::Busy));
         state
             .metrics
-            .queue_wait(job.endpoint, queued.elapsed(), got);
+            .queue_wait(job.endpoint, spot.asker(), spot.since().elapsed(), got);
     }
     let _slot = slot?;
     let started = Instant::now();

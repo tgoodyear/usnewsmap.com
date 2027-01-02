@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use axum::body::to_bytes;
-use axum::extract::{OriginalUri, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -22,6 +22,7 @@ use serde_json::{json, Map, Value};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::set_header::SetResponseHeaderLayer;
 
+use crate::flights::Asker;
 use crate::telemetry::ServedVersion;
 use crate::{routes, AppState};
 
@@ -349,11 +350,9 @@ impl CorpusServer {
             HeaderValue::from_static("1"),
         )]);
         let response = match name {
-            "search" => {
-                routes::aggregate(State(self.state.clone()), OriginalUri(uri), headers).await
-            }
+            "search" => routes::aggregate_for(Asker::Agent, self.state.clone(), uri, headers).await,
             "search_pages" => {
-                routes::hits(State(self.state.clone()), OriginalUri(uri), headers).await
+                routes::hits_for(Asker::Agent, self.state.clone(), uri, headers).await
             }
             _ => Ok(routes::meta(State(self.state.clone())).await),
         }

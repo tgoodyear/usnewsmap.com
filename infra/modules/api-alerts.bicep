@@ -127,12 +127,14 @@ union
 // At least 3 searches in an hour took longer than a visitor waits (outcome
 // ok, timeout or error, counted once per search however often its visitor
 // asked again), or were refused because every computation slot was taken
-// (busy). Cold searches after a new index version is published can trip it.
+// (busy). Searches from programs using /mcp are left out: they wait behind
+// readers on purpose (#2969). Cold searches after a new index version is published can trip it.
 // Severity 3, checked every 15 minutes; it emails the same action group as
 // the other alerts. Split by the endpoint and outcome with the most.
 var slowSearches = '''
 let slow = AppMetrics
-    | where _ResourceId =~ "__COMPONENT_ID__" and AppRoleName == "usnm-api" and Name == "api.slow_searches";
+    | where _ResourceId =~ "__COMPONENT_ID__" and AppRoleName == "usnm-api" and Name == "api.slow_searches"
+    | where tostring(Properties["asker"]) != "agent";
 let top = slow
     | summarize n = sum(Sum) by Endpoint = tostring(Properties["endpoint"]), Outcome = tostring(Properties["outcome"])
     | top 1 by n desc;
@@ -169,14 +171,15 @@ AppRequests
 // 10% of the searches waited over 3 s, and a row's searches count as over
 // when the row's mean wait is. At today's traffic a row holds one search
 // or a few, so this is close to exact. Searches refused as busy count with
-// the time they waited. The rule reads 2 days, the most a log search alert
+// the time they waited. Searches from programs using /mcp are left out:
+// they wait behind readers on purpose (#2969). The rule reads 2 days, the most a log search alert
 // can, once a day, and is stateless (Azure doesn't resolve rules checked
 // less often than every 12 hours), so it emails every day the condition
 // holds: seven in a row is the week #238 asks for.
 var queueWait = '''
 AppMetrics
 | where _ResourceId =~ "__COMPONENT_ID__" and AppRoleName == "usnm-api" and Name == "api.search_queue_wait_seconds"
-| where ItemCount > 0
+| where ItemCount > 0 and tostring(Properties["asker"]) != "agent"
 | extend Day = toint((now() - TimeGenerated) / 1d)
 | where Day in (0, 1)
 | summarize Searches = sum(ItemCount), Over = sumif(ItemCount, Sum / ItemCount > 3.0) by Day
