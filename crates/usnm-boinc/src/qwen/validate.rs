@@ -30,7 +30,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use usnm_ocr_contract::qwen::{
-    self, Readings, ResultManifest, MAX_DIAG, MAX_READINGS, MAX_RESULT_JSON,
+    self, crops_left_out_allowed, Readings, ResultManifest, CROPS_PER_LEFT_OUT, MAX_DIAG,
+    MAX_READINGS, MAX_RESULT_JSON,
 };
 
 pub struct Loaded {
@@ -141,18 +142,63 @@ pub fn count_empty(l: &Loaded, loc_blank: Option<&BTreeMap<String, bool>>) -> Em
     c
 }
 
-/// Which crops of the unit LoC's text is blank for, read from its `qwen.json`.
-/// None when the file is missing or is not this result's job, so the guard
-/// falls back to counting every empty reading. A bundle's crop ids carry the
-/// `<doc_id>:` prefix in the job's flattened list, as in the readings.
-pub fn loc_blank_crops(job: &Path, job_id: &str) -> Option<BTreeMap<String, bool>> {
-    let job: qwen::Job = serde_json::from_slice(&read(job, qwen::MAX_JOB_JSON).ok()?).ok()?;
-    (job.id == job_id).then(|| {
-        job.crops
-            .iter()
-            .map(|c| (c.id.clone(), c.loc_text.trim().is_empty()))
-            .collect()
-    })
+/// The unit's staged job was asked for and could not be used: missing, unreadable, or another
+/// unit's. That says nothing about the results, so it is transient: script_validator tries the
+/// unit again on exit 3, from its init script and its compare script alike.
+#[derive(Debug)]
+pub struct StagedJobError(pub anyhow::Error);
+
+impl std::fmt::Display for StagedJobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the unit's staged job can't be used, must retry: {:#}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for StagedJobError {}
+
+/// Reads `job_id`'s staged job from its `qwen.json`.
+fn staged_job(path: &Path, job_id: &str) -> Result<qwen::Job, StagedJobError> {
+    let parse = || -> anyhow::Result<qwen::Job> {
+        let job: qwen::Job = serde_json::from_slice(&read(path, qwen::MAX_JOB_JSON)?)?;
+        anyhow::ensure!(job.id == job_id, "it is another unit's job");
+        Ok(job)
+    };
+    parse().map_err(|e| StagedJobError(e.context(path.display().to_string())))
+}
+
+/// Where `job_id`'s `qwen.json` is: `job`, or in `project`'s download tree. None only when neither
+/// was given; a project that doesn't have it is an error, never a unit without a job.
+fn staged_job_path(
+    job: Option<&Path>,
+    project: Option<&Path>,
+    job_id: &str,
+) -> Result<Option<PathBuf>, StagedJobError> {
+    match (job, project) {
+        (Some(job), _) => Ok(Some(job.to_path_buf())),
+        (None, Some(project)) => project_job_file(project, job_id).map(Some).ok_or_else(|| {
+            StagedJobError(anyhow::anyhow!("{job_id}: no qwen.json in the project"))
+        }),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Which crops of the unit LoC's text is blank for. A bundle's crop ids carry the `<doc_id>:`
+/// prefix in the job's flattened list, as in the readings.
+fn loc_blank_crops(job: &qwen::Job) -> BTreeMap<String, bool> {
+    job.crops
+        .iter()
+        .map(|c| (c.id.clone(), c.loc_text.trim().is_empty()))
+        .collect()
+}
+
+/// Whether the staged `job` is a benchmark's, by where its image came from. The crop ids a result
+/// reports can't hide it, as they can from [`is_benchmark`].
+fn staged_benchmark(job: Option<&qwen::Job>) -> bool {
+    job.is_some_and(|j| j.input.source.starts_with("benchmark:"))
 }
 
 /// Finds the unit's `qwen.json` in a BOINC project's download tree with the
@@ -180,6 +226,28 @@ pub fn project_job_file(project: &Path, job_id: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// The job id in a result file's BOINC name, `usnm_qwen_<job id>_<n>_r<random>_<i>`, which the
+/// server chose. None for a file named any other way, such as one checked by hand.
+fn assigned_job_id(file: &Path) -> Option<&str> {
+    let name = file.file_name()?.to_str()?.strip_prefix("usnm_qwen_")?;
+    let (id, _) = name.split_once('_')?;
+    usnm_ocr_contract::boinc::is_sha256(id).then_some(id)
+}
+
+/// Fails unless the result names the job its files were assigned to. The host writes `job_id`, so
+/// nothing is looked up by it or kept under it before this. A wrong id makes the result invalid;
+/// it is never a [`StagedJobError`], which BOINC would try again without end.
+fn check_assigned(files: &[PathBuf], l: &Loaded) -> anyhow::Result<()> {
+    for id in files.iter().filter_map(|f| assigned_job_id(f)) {
+        anyhow::ensure!(
+            id == l.result.job_id,
+            "the result names job {:?}, but was assigned job {id}",
+            l.result.job_id
+        );
+    }
+    Ok(())
+}
+
 /// Where the guard looks for LoC's text per crop.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Guard<'a> {
@@ -193,22 +261,24 @@ pub struct Guard<'a> {
 /// result: more than 10% empty readings (see [`EmptyCounts`]) is invalid.
 /// The result is kept first, so an invalid one stays on record. One log line
 /// says what was counted. A benchmark result and one that did not finish
-/// (its outcome already says so) are not guarded.
+/// (its outcome already says so) are not guarded. A job that was asked for and can't be used is a
+/// [`StagedJobError`], before anything is kept: the result may be a benchmark's. A result that
+/// names another job than it was assigned is invalid before that.
 pub fn check_with(files: &[PathBuf], keep: Option<&Path>, guard: Guard<'_>) -> anyhow::Result<()> {
     let l = load(files)?;
-    let benchmark = is_benchmark(&l);
+    check_assigned(files, &l)?;
+    let id = &l.result.job_id;
+    let job = staged_job_path(guard.job, guard.project, id)?
+        .map(|path| staged_job(&path, id))
+        .transpose()?;
+    let benchmark = is_benchmark(&l) || staged_benchmark(job.as_ref());
     if let Some(dir) = keep.filter(|_| !benchmark) {
         super::retain::capture(files, &l, dir).map_err(super::retain::CaptureError)?;
     }
     if benchmark || l.result.outcome != qwen::Outcome::Ok {
         return Ok(());
     }
-    let job = guard.job.map(Path::to_path_buf).or_else(|| {
-        guard
-            .project
-            .and_then(|p| project_job_file(p, &l.result.job_id))
-    });
-    let loc = job.and_then(|j| loc_blank_crops(&j, &l.result.job_id));
+    let loc = job.as_ref().map(loc_blank_crops);
     let c = count_empty(&l, loc.as_ref());
     let invalid = c.too_empty();
     eprintln!(
@@ -260,7 +330,9 @@ pub enum BundleVerdict {
     /// the unit inconclusive.
     Unit,
     /// Each page on its own (#1435): the pair passes once every page's
-    /// record is written and at least half of the pages agree.
+    /// record is written and at least half of the pages agree. A benchmark pair passes once at
+    /// least half of its crops agree, or of its pages in a unit of up to [`CROPS_PER_LEFT_OUT`]
+    /// crops, and leaves no record.
     PageV1,
 }
 
@@ -284,14 +356,16 @@ pub struct Compare<'a> {
     /// Under `crop-consensus-v2`, where each pair's crop states are kept.
     pub crop_states: Option<&'a Path>,
     /// The unit's `qwen.json`, for `page-blocks-v1`'s empty-return guard to leave out the
-    /// regions LoC's text also has blank. Without it every empty region counts.
+    /// regions LoC's text also has blank. Without it every empty region counts. A benchmark pair
+    /// is held to its crops, and never settles without it.
     pub guard_job: Option<&'a Path>,
 }
 
 /// `--page-rule page-blocks-v1` (the wrapper passes it while `<project>/qwen/page-mode-rule`
 /// holds it): the rule for a page-mode unit, found by `--job` or by `--project` and the
 /// result's job id, so a unit staged any other way keeps `rule`. Returns the rule to judge with
-/// and the unit's `qwen.json` for the guard.
+/// and the unit's `qwen.json`, found with or without a page rule, for the guard and for a
+/// benchmark pair. A job that was asked for and can't be used is a [`StagedJobError`].
 pub fn resolve_page_rule(
     files: &[PathBuf],
     rule: Rule,
@@ -299,19 +373,17 @@ pub fn resolve_page_rule(
     job: Option<&Path>,
     project: Option<&Path>,
 ) -> anyhow::Result<(Rule, Option<PathBuf>)> {
-    if !page_rule {
-        return Ok((rule, job.map(Path::to_path_buf)));
+    if job.is_none() && project.is_none() {
+        return Ok((rule, None));
     }
-    let job_id = load(files)?.result.job_id;
-    let found = job
-        .map(Path::to_path_buf)
-        .or_else(|| project.and_then(|p| project_job_file(p, &job_id)));
-    let is_page_mode = found.as_ref().is_some_and(|j| {
-        read(j, qwen::MAX_JOB_JSON)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<qwen::Job>(&b).ok())
-            .is_some_and(|j| j.id == job_id && j.page_mode.is_some())
-    });
+    let l = load(files)?;
+    check_assigned(files, &l)?;
+    let job_id = l.result.job_id;
+    let found = staged_job_path(job, project, &job_id)?;
+    let is_page_mode = match &found {
+        Some(path) => staged_job(path, &job_id)?.page_mode.is_some() && page_rule,
+        None => false,
+    };
     Ok((
         if is_page_mode {
             Rule::PageBlocksV1
@@ -373,8 +445,13 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
         bundle_verdict
     };
     let (la, lb) = (load(a)?, load(b)?);
+    check_assigned(a, &la)?;
+    check_assigned(b, &lb)?;
+    let staged = guard_job
+        .map(|path| staged_job(path, &la.result.job_id))
+        .transpose()?;
     // A benchmark pair is judged in memory only (see [`is_benchmark`]).
-    let benchmark = is_benchmark(&la) || is_benchmark(&lb);
+    let benchmark = is_benchmark(&la) || is_benchmark(&lb) || staged_benchmark(staged.as_ref());
     let (log, pages, crop_states) = if benchmark {
         (None, None, None)
     } else {
@@ -400,7 +477,7 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
             strict.clone(),
         )),
         Rule::PageBlocksV1 => {
-            let loc = guard_job.and_then(|j| loc_blank_crops(j, &la.result.job_id));
+            let loc = staged.as_ref().map(loc_blank_crops);
             Some(super::consensus::judge_page_blocks(
                 &la,
                 &lb,
@@ -440,6 +517,21 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
             }
         }
     }
+    // The unit's crops are those of its staged job, never the count the two hosts give: two
+    // results that both leave most of a job out would agree on a smaller unit.
+    let unit = if benchmark {
+        match &staged {
+            None => Err("a benchmark pair needs the unit's staged job".into()),
+            Some(job) => accounts_for(&la, job)
+                .and_then(|()| accounts_for(&lb, job))
+                .map(|()| job.crops.len()),
+        }
+    } else {
+        Ok(la.result.crops.max(lb.result.crops) as usize)
+    };
+    if let Err(reason) = &unit {
+        verdict = Err(reason.clone());
+    }
     let names = pages.filter(|_| !page_verdicts.is_empty()).and_then(|dir| {
         match (
             crate::quality::validate::result_name(&a[1]),
@@ -470,17 +562,38 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
         }
     }
     let agreed_pages = page_verdicts.iter().filter(|p| p.agree).count();
+    // What a benchmark pair is settled by. The crops both hosts refused are not in `crops`, and
+    // count as crops that do not agree.
+    let counted = *unit.as_ref().unwrap_or(&0);
+    let long = counted > CROPS_PER_LEFT_OUT;
+    let (agreeing, voting, voting_pages) = match &consensus {
+        Some(j) if j.basis == super::consensus::Basis::CropConsensusV2 => {
+            let (agreeing, voting) = consensus_vote(j, [&la.readings, &lb.readings], counted);
+            (agreeing, voting, consensus_pages(j, &page_verdicts))
+        }
+        _ => (
+            agreeing_crops(&crops, worded.as_ref(), min_dice),
+            counted,
+            agreed_pages,
+        ),
+    };
+    // A unit the released versions take settles by its pages as well, as it always has.
+    let by_pages = !long && same_crops(&la, &lb) && pages_settle(voting_pages, page_verdicts.len());
+    let same_set = same_crops(&la, &lb) || same_crops_but_few_left_out(&la, &lb);
     // Whether this pair settled the bundle by its pages (`page-v1`).
     let mut settled_by_pages = false;
     if benchmark
+        && unit.is_ok()
         && bundle_verdict == BundleVerdict::PageV1
         && verdict.is_err()
         && !page_verdicts.is_empty()
-        && same_crops(&la, &lb)
-        && pages_settle(agreed_pages, page_verdicts.len())
+        && same_set
+        && (pages_settle(agreeing, voting) || by_pages)
     {
-        // A benchmark bundle settles by its pages as any bundle does, in memory: nothing
-        // repacks its disagreeing pages, so it needs no marker.
+        // A benchmark bundle settles as any bundle does, in memory: nothing repacks its
+        // disagreeing pages, so it needs no marker. Its pages only group unrelated crops, so the
+        // crops are counted: with one crop a page that is the same count, and a page of 60 is
+        // not lost to the one crop two cards read differently.
         verdict = Ok(());
         settled_by_pages = true;
     } else if bundle_verdict == BundleVerdict::PageV1
@@ -498,6 +611,15 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
             // Without the marker staging would never retry its disagreeing
             // pages, so the unit's rule decides as before.
             Err(e) => eprintln!("unit verdict not written, the unit's rule decides: {e:#}"),
+        }
+    }
+    // The rule passes a pair whose few readings agree, however many crops both hosts refused, and
+    // one where a host has no reading of a crop the other read as blank.
+    if benchmark && long && bundle_verdict == BundleVerdict::PageV1 && verdict.is_ok() {
+        if !same_set {
+            verdict = Err("the results do not account for the same crops".into());
+        } else if !pages_settle(agreeing, voting) {
+            verdict = Err(format!("only {agreeing} of {voting} crops agree"));
         }
     }
     if let Some(log) = log {
@@ -565,6 +687,67 @@ fn worded_crops<'a>(
         .collect()
 }
 
+/// How many crops agree by the rule [`qwen::agree_pages`] applies to a page of one crop, and under
+/// `strict-v2` hold a word on either side.
+fn agreeing_crops(
+    crops: &[qwen::CropAgreement],
+    worded: Option<&std::collections::HashSet<&str>>,
+    min_dice: f64,
+) -> usize {
+    crops
+        .iter()
+        .filter(|c| {
+            c.refused.0 == c.refused.1
+                && c.read == (true, true)
+                && c.dice.is_none_or(|d| d >= min_dice)
+                && worded.is_none_or(|w| w.contains(c.id.as_str()))
+        })
+        .count()
+}
+
+/// Under a rule that judges crop by crop, how many of a unit's `counted` crops agree and how many
+/// have a vote. The rule's own states decide: two looped readings are no agreement however alike
+/// they are. A crop both hosts read and found no text in has no vote, as in the rule itself; one
+/// that a host refused or has no reading of still counts against the pair.
+fn consensus_vote(
+    judged: &super::consensus::Judged,
+    hosts: [&Readings; 2],
+    counted: usize,
+) -> (usize, usize) {
+    use super::consensus::CropState;
+    // A blank answer is a reading here: the rule takes a crop a host has no answer for as blank too.
+    let [a, b] = hosts.map(|h| -> std::collections::HashSet<&str> {
+        h.readings.iter().map(|r| r.id.as_str()).collect()
+    });
+    let of = |state| judged.crops.iter().filter(move |c| c.state == state);
+    let textless = (of(CropState::NoText))
+        .filter(|c| a.contains(c.id.as_str()) && b.contains(c.id.as_str()))
+        .count();
+    (
+        of(CropState::Agree).count(),
+        counted.saturating_sub(textless),
+    )
+}
+
+/// Under a rule that judges crop by crop, how many pages agree: those with a crop in the rule's own
+/// `agree` state and none that it found looped or read differently. The page verdict itself is not
+/// asked: it compares words, and this rule may have compared characters.
+fn consensus_pages(judged: &super::consensus::Judged, pages: &[qwen::PageAgreement]) -> usize {
+    use super::consensus::CropState;
+    let states: std::collections::HashMap<&str, CropState> = (judged.crops.iter())
+        .map(|c| (c.id.as_str(), c.state))
+        .collect();
+    pages
+        .iter()
+        .filter(|p| {
+            let has = |state| {
+                (p.crops.iter()).any(|c| states.get(c.id.as_str()).is_some_and(|s| *s == state))
+            };
+            has(CropState::Agree) && !has(CropState::Looped) && !has(CropState::Disagree)
+        })
+        .count()
+}
+
 /// Under `strict-v2`, a page that agreed only on crops with no word on
 /// either side no longer agrees.
 fn demote_wordless_pages(
@@ -614,6 +797,48 @@ fn wordless(crops: &[qwen::CropAgreement], a: &Loaded, b: &Loaded) -> Vec<serde_
         .collect()
 }
 
+/// Whether a benchmark result fits its staged job: it was made with the job's engine, request
+/// version and model, as benchmark collection asks, gives the job's number of crops, and names
+/// only crops of the job. `load` takes no result that names a crop twice, nor a finished one that
+/// names fewer crops than it says it has, so a finished result that fits has every crop of the
+/// job, as read or as refused.
+fn accounts_for(l: &Loaded, job: &qwen::Job) -> Result<(), String> {
+    if l.result.engine != job.engine {
+        return Err("a result has another engine than its job".into());
+    }
+    if l.readings.prompt_version != job.prompt_version {
+        let (has, wants) = (l.readings.prompt_version, job.prompt_version);
+        return Err(format!(
+            "a result has prompt version {has}, its job has {wants}"
+        ));
+    }
+    let expected = |name: &str| match &job.model {
+        Some(pin) => pin == name,
+        None => job.engine.models.iter().any(|m| m.name == name),
+    };
+    // A result that did not finish may have loaded no model.
+    let fits = match &l.result.model {
+        Some(name) => expected(name),
+        None => l.result.outcome != qwen::Outcome::Ok,
+    };
+    if !fits {
+        let has = l.result.model.as_deref().unwrap_or("none");
+        return Err(format!("a result has model {has}, not its job's model"));
+    }
+    if l.result.crops as usize != job.crops.len() {
+        let (says, has) = (l.result.crops, job.crops.len());
+        return Err(format!("a result says {says} crops, its job has {has}"));
+    }
+    let crops: std::collections::HashSet<&str> = job.crops.iter().map(|c| c.id.as_str()).collect();
+    let read = l.readings.readings.iter().map(|r| r.id.as_str());
+    for id in read.chain(l.readings.refused.iter().map(String::as_str)) {
+        if !crops.contains(id) {
+            return Err(format!("{id}: not a crop of the job"));
+        }
+    }
+    Ok(())
+}
+
 /// Whether both results read the same crops, each one once, as many as
 /// each says the unit has. Crop counts are the hosts' own, so a host that
 /// left a crop out could otherwise settle a unit whose page the ledger then
@@ -639,6 +864,35 @@ fn same_crops(a: &Loaded, b: &Loaded) -> bool {
         && refused(a) == refused(b)
         && a.result.crops == b.result.crops
         && x.len() + a.readings.refused.len() == a.result.crops as usize
+}
+
+/// Whether both results account for the same crops, each once as read or as refused, where a host
+/// may have left out a few because each kept failing on its card: as many as
+/// [`crops_left_out_allowed`] grants for the crops the other host read, so that what is left still
+/// carries the pair. For benchmark units only: another pair would meet the same crop on the
+/// same card again, and the crop scores as empty. A crop one side left out still counts as one
+/// that does not agree (see [`agreeing_crops`]). Units the worker leaves no crop out of are held
+/// to [`same_crops`].
+fn same_crops_but_few_left_out(a: &Loaded, b: &Loaded) -> bool {
+    use std::collections::BTreeSet;
+    /// The refused crops and all crops, if each is named once and they are as many as the
+    /// result says.
+    fn named(l: &Loaded) -> Option<(BTreeSet<&str>, BTreeSet<&str>)> {
+        let refused: BTreeSet<&str> = l.readings.refused.iter().map(String::as_str).collect();
+        let all: BTreeSet<&str> = (l.readings.readings.iter().map(|r| r.id.as_str()))
+            .chain(refused.iter().copied())
+            .collect();
+        let count = l.readings.readings.len() + l.readings.refused.len();
+        (all.len() == count && count == l.result.crops as usize).then_some((refused, all))
+    }
+    let (Some((ra, xa)), Some((rb, xb))) = (named(a), named(b)) else {
+        return false;
+    };
+    // Whether the crops only `x` refused are few beside those the other side read.
+    let few = |x: &BTreeSet<&str>, y: &BTreeSet<&str>, other: &Loaded| {
+        x.difference(y).count() <= crops_left_out_allowed(other.readings.readings.len())
+    };
+    xa == xb && few(&ra, &rb, b) && few(&rb, &ra, a)
 }
 
 /// Writes `<pages>/<job_id>/unit-verdict.json` for a bundle pair that
@@ -855,6 +1109,23 @@ pub(crate) mod tests {
         std::fs::write(&files[1], serde_json::to_vec(&r).unwrap()).unwrap();
         std::fs::write(&files[2], "diag").unwrap();
         files
+    }
+
+    /// The staged job of `files`, with the crops `ids`.
+    pub(crate) fn job_of(dir: &Path, tag: &str, files: &[PathBuf], ids: &[String]) -> PathBuf {
+        let bytes = std::fs::read(dir.join(format!("unit_{tag}/qwen.json"))).unwrap();
+        let mut job: qwen::Job = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(job.id, load(files).unwrap().result.job_id);
+        let like = job.crops[0].clone();
+        job.crops = (ids.iter())
+            .map(|id| qwen::Crop {
+                id: id.clone(),
+                ..like.clone()
+            })
+            .collect();
+        let path = dir.join(format!("job_{tag}.json"));
+        std::fs::write(&path, serde_json::to_vec(&job).unwrap()).unwrap();
+        path
     }
 
     /// [`write`], with `refused` crops (#2168): a finished result that read `texts` and
@@ -1162,7 +1433,7 @@ pub(crate) mod tests {
             .collect();
         let path = tmp.path().join("job.json");
         std::fs::write(&path, serde_json::to_vec(&job).unwrap()).unwrap();
-        let map = loc_blank_crops(&path, &job_id).unwrap();
+        let map = loc_blank_crops(&staged_job(&path, &job_id).unwrap());
         assert_eq!(map.values().filter(|b| **b).count(), 3);
         let guard = Guard {
             job: Some(&path),
@@ -1170,9 +1441,7 @@ pub(crate) mod tests {
         };
         check_with(&files, None, guard).unwrap();
         assert!(check_with(&files, None, Guard::default()).is_err());
-        // Another job's file is not used: the guard counts every empty reading.
-        assert!(loc_blank_crops(&path, &"0".repeat(64)).is_none());
-        assert!(loc_blank_crops(&tmp.path().join("missing"), &job_id).is_none());
+        assert!(staged_job(&path, &"0".repeat(64)).is_err());
     }
 
     #[cfg(unix)]
@@ -1292,6 +1561,8 @@ pub(crate) mod tests {
             );
             check(&a, Some(&seen)).unwrap();
             check(&b, Some(&seen)).unwrap();
+            let ids = t.each_ref().map(|(id, _)| id.clone());
+            let job = job_of(tmp.path(), &format!("{tag}a"), &a, &ids);
             for rule in [Rule::StrictV1, Rule::CropConsensusV2] {
                 compare_with(
                     &a,
@@ -1303,7 +1574,7 @@ pub(crate) mod tests {
                         log: Some(&log),
                         pages: Some(&pages),
                         crop_states: Some(&states),
-                        guard_job: None,
+                        guard_job: Some(&job),
                     },
                 )
                 .unwrap();
@@ -1324,6 +1595,8 @@ pub(crate) mod tests {
         let mut off = mixed.clone();
         off[3].1 = "nothing alike here at all".into();
         let (a, b) = (write_owned("ma", &mixed), write_owned("mb", &off));
+        let ids: Vec<String> = mixed.iter().map(|(id, _)| id.clone()).collect();
+        let job = job_of(tmp.path(), "ma", &a, &ids);
         let dir = tmp.path().join("qwen-mixed");
         for (verdict, settles) in [(BundleVerdict::Unit, false), (BundleVerdict::PageV1, true)] {
             for rule in [Rule::StrictV1, Rule::CropConsensusV2] {
@@ -1337,7 +1610,7 @@ pub(crate) mod tests {
                         log: Some(&dir.join("pairs.jsonl")),
                         pages: Some(&dir.join("pages")),
                         crop_states: Some(&dir.join("crop-states")),
-                        guard_job: None,
+                        guard_job: Some(&job),
                     },
                 );
                 assert_eq!(got.is_ok(), settles, "{verdict:?} {rule:?}");
@@ -1352,6 +1625,496 @@ pub(crate) mod tests {
         let a = write_owned("da", &sample);
         let b = write_owned("db", &other);
         assert!(compare(&a, &b, 0.7, None, None).is_err());
+    }
+
+    /// Pages of 64 and 4 crops: one page that agrees is half of the pages, however few crops it
+    /// holds, and in a small unit that is enough. So are half of the crops with no page agreeing.
+    #[test]
+    fn a_small_benchmark_unit_settles_by_its_pages_or_by_its_crops() {
+        let tmp = tempfile::tempdir().unwrap();
+        // `other(page, crop)` says whether the host reads that crop unlike the first host.
+        let host = |tag: &str, pages: [usize; 2], other: &dyn Fn(usize, usize) -> bool| {
+            let texts: Vec<(String, &str)> = (pages.iter().enumerate())
+                .flat_map(|(p, n)| (0..*n).map(move |c| (p, c)))
+                .map(|(p, c)| {
+                    let id = format!("sample-synthetic-public_public-00{p}:c{c:03}");
+                    (id, if other(p, c) { LONG_B } else { LONG_A })
+                })
+                .collect();
+            let refs: Vec<(&str, &str)> = texts.iter().map(|(i, t)| (i.as_str(), *t)).collect();
+            write_crops(tmp.path(), tag, &refs, Some(refs.len() as u32))
+        };
+        let settles = |a: &[PathBuf], b: &[PathBuf]| {
+            let ids: Vec<String> = (load(a).unwrap().readings.readings.iter())
+                .map(|r| r.id.clone())
+                .collect();
+            let job = job_of(tmp.path(), "small", a, &ids);
+            [Rule::StrictV1, Rule::StrictV2, Rule::CropConsensusV2].map(|rule| {
+                let opts = Compare {
+                    min_dice: 0.7,
+                    rule,
+                    bundle_verdict: BundleVerdict::PageV1,
+                    log: None,
+                    pages: Some(tmp.path()),
+                    crop_states: Some(tmp.path()),
+                    guard_job: Some(&job),
+                };
+                compare_with(a, b, opts).is_ok()
+            })
+        };
+        let small = host("small", [64, 4], &|_, _| false);
+        let page = host("page", [64, 4], &|p, c| p == 0 && c < 40);
+        assert_eq!(settles(&small, &page), [true; 3]);
+        let crops = host("crops", [64, 4], &|_, c| c == 0);
+        assert_eq!(settles(&small, &crops), [true; 3]);
+        let neither = host("neither", [64, 4], &|_, c| c < 40);
+        assert_eq!(settles(&small, &neither), [false; 3]);
+        // Above 256 crops only the crops count.
+        let long = host("long", [256, 4], &|_, _| false);
+        let page = host("long-page", [256, 4], &|p, c| p == 0 && c < 200);
+        assert_eq!(settles(&long, &page), [false; 3]);
+    }
+
+    /// Under `crop-consensus-v2` a benchmark unit is counted by that rule's own states.
+    #[test]
+    fn a_benchmark_unit_under_consensus_counts_only_the_crops_that_rule_passes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let looped = "the same words again ".repeat(60);
+        // `n` crops on pages of `page` crops each.
+        let unit = |tag: &str,
+                    (n, page): (usize, usize),
+                    a: &dyn Fn(usize) -> String,
+                    b: &dyn Fn(usize) -> String| {
+            let ids: Vec<String> = (0..n)
+                .map(|i| format!("sample-synthetic-public_public-{:03}:c{i:03}", i / page))
+                .collect();
+            let host = |side: &str, text: &dyn Fn(usize) -> String| {
+                let texts: Vec<String> = (0..n).map(text).collect();
+                let refs: Vec<(&str, &str)> = (ids.iter().zip(&texts))
+                    .map(|(i, t)| (i.as_str(), t.as_str()))
+                    .collect();
+                write_crops(tmp.path(), &format!("{tag}-{side}"), &refs, Some(n as u32))
+            };
+            let (a, b) = (host("a", a), host("b", b));
+            let job = job_of(tmp.path(), &format!("{tag}-a"), &a, &ids);
+            let opts = Compare {
+                min_dice: 0.7,
+                rule: Rule::CropConsensusV2,
+                bundle_verdict: BundleVerdict::PageV1,
+                log: None,
+                pages: Some(tmp.path()),
+                crop_states: Some(tmp.path()),
+                guard_job: Some(&job),
+            };
+            compare_with(&a, &b, opts).map_err(|e| e.to_string())
+        };
+        let settles = |tag: &str, a: &dyn Fn(usize) -> String, b: &dyn Fn(usize) -> String| {
+            unit(tag, (300, 300), a, b)
+        };
+        let first = |n: usize, then: &str| {
+            let then = then.to_owned();
+            move |i: usize| {
+                if i < n {
+                    then.clone()
+                } else {
+                    LONG_A.to_owned()
+                }
+            }
+        };
+        // Identical on both sides, and looped.
+        settles("looped", &first(300, &looped), &first(300, &looped)).unwrap_err();
+        settles("mostly", &first(200, &looped), &first(200, &looped)).unwrap_err();
+        settles("some", &first(100, &looped), &first(100, &looped)).unwrap();
+        // Blank on both sides: no vote either way.
+        settles("blank", &first(200, ""), &first(200, "")).unwrap();
+        settles("all-blank", &first(300, ""), &first(300, "")).unwrap_err();
+        // Read differently.
+        settles("differ", &first(200, LONG_A), &first(200, LONG_B)).unwrap_err();
+        settles("few", &first(100, LONG_A), &first(100, LONG_B)).unwrap();
+        // A unit that also settles by its pages: 3 pages of 2 crops. A page with a looped crop does
+        // not count, nor one with no text, however alike the two readings are.
+        let pages =
+            |tag: &str, n: usize, text: &str| unit(tag, (6, 2), &first(n, text), &first(n, text));
+        pages("pages-looped", 6, &looped).unwrap_err();
+        pages("pages-mostly-looped", 4, &looped).unwrap_err();
+        pages("pages-some-looped", 2, &looped).unwrap();
+        // One page looped and one without a word: neither counts.
+        let no_words = |i: usize| {
+            if i < 2 {
+                looped.clone()
+            } else {
+                "* * *".to_owned()
+            }
+        };
+        unit("pages-no-words", (4, 2), &no_words, &no_words).unwrap_err();
+        // A page of 2 crops alike in their characters but not in their words, beside a page of 4
+        // read differently: the first counts, and is half of the pages.
+        let uneven = |tag: &str, other: &str| {
+            let host = |side: &str, small: &str, large: &str| {
+                let texts: Vec<(String, &str)> = (0..6)
+                    .map(|i| {
+                        let (page, text) = if i < 2 { (0, small) } else { (1, large) };
+                        let id = format!("sample-synthetic-public_public-{page:03}:c{i:03}");
+                        (id, text)
+                    })
+                    .collect();
+                let refs: Vec<(&str, &str)> = texts.iter().map(|(i, t)| (&**i, *t)).collect();
+                let files = write_crops(tmp.path(), &format!("{tag}-{side}"), &refs, Some(6));
+                (files, texts.into_iter().map(|t| t.0).collect::<Vec<_>>())
+            };
+            let (a, ids) = host("a", "abcdefghij klmnopqrst", LONG_A);
+            let (b, _) = host("b", other, LONG_B);
+            let job = job_of(tmp.path(), &format!("{tag}-a"), &a, &ids);
+            let opts = Compare {
+                min_dice: 0.7,
+                rule: Rule::CropConsensusV2,
+                bundle_verdict: BundleVerdict::PageV1,
+                log: None,
+                pages: Some(tmp.path()),
+                crop_states: Some(tmp.path()),
+                guard_job: Some(&job),
+            };
+            compare_with(&a, &b, opts).map_err(|e| e.to_string())
+        };
+        uneven("pages-characters", "abcdefghix klmnopqrsx").unwrap();
+        uneven("pages-unlike", "zyxwvutsrq ponmlkjihg").unwrap_err();
+    }
+
+    /// `files` as a result that ran out of time.
+    fn timed_out(files: Vec<PathBuf>) -> Vec<PathBuf> {
+        let mut readings: Readings =
+            serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+        readings.outcome = Outcome::Timeout;
+        let rb = serde_json::to_vec(&readings).unwrap();
+        let mut r: ResultManifest =
+            serde_json::from_slice(&std::fs::read(&files[1]).unwrap()).unwrap();
+        r.outcome = Outcome::Timeout;
+        r.readings_bytes = rb.len() as u64;
+        r.readings_sha256 = sha256(&rb);
+        std::fs::write(&files[0], rb).unwrap();
+        std::fs::write(&files[1], serde_json::to_vec(&r).unwrap()).unwrap();
+        files
+    }
+
+    /// A benchmark pair is held to the crops of its staged job, whatever the two hosts say.
+    #[test]
+    fn a_benchmark_pair_settles_only_with_the_crops_of_its_staged_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = (0..300)
+            .map(|i| format!("sample-synthetic-public_public-{:03}:c{i:03}", i / 60))
+            .collect();
+        let host = |tag: &str, texts: &[(&str, &str)], outcome: Outcome, crops: usize| {
+            let files = write_crops(tmp.path(), tag, texts, Some(crops as u32));
+            if outcome == Outcome::Ok {
+                files
+            } else {
+                timed_out(files)
+            }
+        };
+        let texts =
+            |n: usize| -> Vec<(&str, &str)> { ids[..n].iter().map(|id| (&**id, LONG_A)).collect() };
+        let whole = host("whole", &texts(300), Outcome::Ok, 300);
+        let job = job_of(tmp.path(), "whole", &whole, &ids);
+        let judge = |a: &[PathBuf], b: &[PathBuf], job: Option<&Path>, bundle_verdict| {
+            let opts = Compare {
+                min_dice: 0.7,
+                rule: Rule::StrictV1,
+                bundle_verdict,
+                log: None,
+                pages: Some(tmp.path()),
+                crop_states: None,
+                guard_job: job,
+            };
+            compare_with(a, b, opts).map_err(|e| {
+                let retry = e.downcast_ref::<StagedJobError>().is_some();
+                format!("{}{e}", if retry { "retry: " } else { "" })
+            })
+        };
+        let both = [BundleVerdict::Unit, BundleVerdict::PageV1];
+        for v in both {
+            judge(&whole, &whole, Some(&job), v).unwrap();
+            // Without its job, or with another unit's, a pair stays open: one that was asked for
+            // is looked for again.
+            let missing = tmp.path().join("no-such-job.json");
+            let mut other: qwen::Job =
+                serde_json::from_slice(&std::fs::read(&job).unwrap()).unwrap();
+            other.id = "0".repeat(64);
+            let other_path = tmp.path().join("other.json");
+            std::fs::write(&other_path, serde_json::to_vec(&other).unwrap()).unwrap();
+            for job in [None, Some(missing.as_path()), Some(other_path.as_path())] {
+                let err = judge(&whole, &whole, job, v).unwrap_err();
+                assert!(err.contains("staged job"), "{err}");
+                assert_eq!(err.starts_with("retry: "), job.is_some(), "{err}");
+            }
+            // Two matching results made with something else than the job asks for.
+            let staged: qwen::Job = serde_json::from_slice(&std::fs::read(&job).unwrap()).unwrap();
+            let changed = |change: &dyn Fn(&mut qwen::Job)| {
+                let mut other = staged.clone();
+                change(&mut other);
+                let path = tmp.path().join("changed.json");
+                std::fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+                judge(&whole, &whole, Some(&path), v).unwrap_err()
+            };
+            let err = changed(&|j| j.engine.image = format!("sha256:{}", "1".repeat(64)));
+            assert!(err.contains("another engine"), "{err}");
+            let err = changed(&|j| j.prompt_version += 1);
+            assert!(err.contains("prompt version"), "{err}");
+            let err = changed(&|j| j.model = Some("another-model".into()));
+            assert!(err.contains("not its job's model"), "{err}");
+            // Two results that both say the unit has 200 crops.
+            let few = host("few", &texts(200), Outcome::Ok, 200);
+            let err = judge(&few, &few, Some(&job), v).unwrap_err();
+            assert!(err.contains("200 crops, its job has 300"), "{err}");
+            // Two that agree on a crop the job does not have.
+            let mut swapped = texts(300);
+            swapped[7].0 = "sample-synthetic-public_public-000:c999";
+            let swapped = host("swapped", &swapped, Outcome::Ok, 300);
+            let err = judge(&swapped, &swapped, Some(&job), v).unwrap_err();
+            assert!(err.contains("not a crop of the job"), "{err}");
+        }
+        // Two hosts that both ran out of time agree as they did, in a unit of up to 256 crops.
+        let partial = host("partial", &texts(10), Outcome::Timeout, 20);
+        let small = job_of(tmp.path(), "partial", &partial, &ids[..20]);
+        for v in both {
+            judge(&partial, &partial, Some(&small), v).unwrap();
+        }
+    }
+
+    /// Two results that name their crops as no benchmark does are still held to the benchmark job
+    /// they were sent, and neither they nor their pair leave a record.
+    #[test]
+    fn a_benchmark_job_is_known_by_its_source_whatever_ids_the_results_give() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = (0..32).map(|i| format!("c{i:03}")).collect();
+        let texts: Vec<(&str, &str)> = ids.iter().map(|id| (&**id, LONG_A)).collect();
+        let files = write_crops(tmp.path(), "bare", &texts, Some(32));
+        assert!(!is_benchmark(&load(&files).unwrap()));
+        let own: Vec<String> = (0..32)
+            .map(|i| format!("sample-synthetic-public_public-000:c{i:03}"))
+            .collect();
+        let path = job_of(tmp.path(), "bare", &files, &own);
+        let mut job: qwen::Job = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        job.input.source = format!("benchmark:{}", "0".repeat(64));
+        std::fs::write(&path, serde_json::to_vec(&job).unwrap()).unwrap();
+        let (kept, log) = (tmp.path().join("kept"), tmp.path().join("pairs.jsonl"));
+        for bundle_verdict in [BundleVerdict::Unit, BundleVerdict::PageV1] {
+            let opts = Compare {
+                min_dice: 0.7,
+                rule: Rule::StrictV1,
+                bundle_verdict,
+                log: Some(&log),
+                pages: Some(&kept),
+                crop_states: None,
+                guard_job: Some(&path),
+            };
+            let err = compare_with(&files, &files, opts).unwrap_err().to_string();
+            assert!(err.contains("not a crop of the job"), "{err}");
+        }
+        let guard = Guard {
+            job: Some(&path),
+            project: None,
+        };
+        check_with(&files, Some(&kept), guard).unwrap();
+        assert!(!kept.exists() && !log.exists());
+        // A lookup that fails is tried again, before anything is kept: the ids alone would pass
+        // these results as production.
+        let (gone, project) = (tmp.path().join("gone.json"), tmp.path().join("no-project"));
+        for (job, project) in [
+            (Some(gone.as_path()), None),
+            (None, Some(project.as_path())),
+        ] {
+            let guard = Guard { job, project };
+            let err = check_with(&files, Some(&kept), guard).unwrap_err();
+            assert!(err.downcast_ref::<StagedJobError>().is_some(), "{err}");
+            let err = resolve_page_rule(&files, Rule::StrictV1, false, job, project).unwrap_err();
+            assert!(err.downcast_ref::<StagedJobError>().is_some(), "{err}");
+        }
+        assert!(!kept.exists() && !log.exists());
+    }
+
+    /// A crop read as blank is as good as no reading to the strict rule, so a long pair whose
+    /// strict verdict passes still needs both results to account for the same crops.
+    #[test]
+    fn a_long_pair_the_strict_rule_passes_still_needs_the_same_crops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = (0..300)
+            .map(|i| format!("sample-synthetic-public_public-000:c{i:03}"))
+            .collect();
+        let blank = |i: usize| (100..103).contains(&i);
+        let text = |i: usize| if blank(i) { "" } else { LONG_A };
+        let texts: Vec<(&str, &str)> = (0..300).map(|i| (ids[i].as_str(), text(i))).collect();
+        let a = write_crops(tmp.path(), "a", &texts, Some(300));
+        let job = job_of(tmp.path(), "a", &a, &ids);
+        let settles = |a: &[PathBuf], b: &[PathBuf]| {
+            let opts = Compare {
+                min_dice: 0.7,
+                rule: Rule::StrictV1,
+                bundle_verdict: BundleVerdict::PageV1,
+                log: None,
+                pages: Some(tmp.path()),
+                crop_states: None,
+                guard_job: Some(&job),
+            };
+            compare_with(a, b, opts).map_err(|e| e.to_string())
+        };
+        settles(&a, &a).unwrap();
+        let without = |tag: &str, refused: &[usize]| {
+            let kept: Vec<(&str, &str)> = (texts.iter().enumerate())
+                .filter(|(i, _)| !refused.contains(i))
+                .map(|(_, t)| *t)
+                .collect();
+            let refused: Vec<&str> = refused.iter().map(|i| ids[*i].as_str()).collect();
+            write_partial(tmp.path(), tag, &kept, &refused, true)
+        };
+        // Two of 300 crops may be refused by one side alone, and a third may not.
+        settles(&a, &without("two", &[100, 101])).unwrap();
+        settles(&a, &without("three", &[100, 101, 102])).unwrap_err();
+        // With 44 refused by both, the peer read 256 crops: too few to leave one more out.
+        let both: Vec<usize> = (200..244).collect();
+        let peer = without("both", &both);
+        settles(&peer, &peer).unwrap();
+        for more in [&[100][..], &[100, 101]] {
+            let b = without("more", &[more, &both].concat());
+            settles(&peer, &b).unwrap_err();
+            settles(&b, &peer).unwrap_err();
+        }
+        // With 43, it read 257.
+        let peer = without("both43", &both[..43]);
+        let b = without("more43", &[&[100, 101], &both[..43]].concat());
+        settles(&peer, &b).unwrap();
+        // The blank crop under another crop's name.
+        let mut swapped = texts.clone();
+        swapped[100].0 = "sample-synthetic-public_public-000:c999";
+        settles(&a, &write_crops(tmp.path(), "swapped", &swapped, Some(300))).unwrap_err();
+        // Two results that ran out of time, of which one has no reading of the blank crop.
+        let c = timed_out(write_crops(tmp.path(), "c", &texts[..299], Some(300)));
+        let fewer = [&texts[..100], &texts[101..299]].concat();
+        let d = timed_out(write_crops(tmp.path(), "d", &fewer, Some(300)));
+        let err = settles(&c, &d).unwrap_err();
+        assert!(err.contains("same crops"), "{err}");
+    }
+
+    /// The crops both hosts refused count towards a small unit's crops as well: seven agreeing
+    /// crops of a page of 64 settle nothing because fifty others were not read.
+    #[test]
+    fn a_small_benchmark_unit_counts_the_crops_both_hosts_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = |p: usize, c: usize| format!("sample-synthetic-public_public-00{p}:c{c:03}");
+        let ids: Vec<String> = (0..4)
+            .flat_map(|p| (0..64).map(move |c| id(p, c)))
+            .collect();
+        // Of each page, crops 0 to 49 are refused, and `same` of the other fourteen agree.
+        let host = |tag: &str, refused: usize, same: usize, other: &'static str| {
+            let of = |i: usize| i % 64;
+            let texts: Vec<(&str, &str)> = (ids.iter().enumerate())
+                .filter(|(i, _)| of(*i) >= refused)
+                .map(|(i, id)| {
+                    let text = if of(i) < refused + same {
+                        LONG_A
+                    } else {
+                        other
+                    };
+                    (id.as_str(), text)
+                })
+                .collect();
+            let left: Vec<&str> = (ids.iter().enumerate())
+                .filter(|(i, _)| of(*i) < refused)
+                .map(|(_, id)| id.as_str())
+                .collect();
+            write_partial(tmp.path(), tag, &texts, &left, true)
+        };
+        let settles = |a: &[PathBuf], b: &[PathBuf], tag: &str| {
+            let job = job_of(tmp.path(), tag, a, &ids);
+            [Rule::StrictV1, Rule::StrictV2].map(|rule| {
+                let opts = Compare {
+                    min_dice: 0.7,
+                    rule,
+                    bundle_verdict: BundleVerdict::PageV1,
+                    log: None,
+                    pages: Some(tmp.path()),
+                    crop_states: None,
+                    guard_job: Some(&job),
+                };
+                compare_with(a, b, opts).is_ok()
+            })
+        };
+        let (a, b) = (host("a", 50, 7, LONG_A), host("b", 50, 7, LONG_B));
+        assert_eq!(settles(&a, &b, "a"), [false; 2]);
+        let (c, d) = (host("c", 10, 32, LONG_A), host("d", 10, 32, LONG_B));
+        assert_eq!(settles(&c, &d, "c"), [true; 2]);
+    }
+
+    /// The pair's job is looked up in the project with no page rule as well.
+    #[cfg(unix)]
+    #[test]
+    fn the_staged_job_is_found_without_a_page_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = write_crops(tmp.path(), "a", &[("c01", "one two")], Some(1));
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join("bin")).unwrap();
+        let job = project.join("job.json");
+        std::fs::copy(tmp.path().join("unit_a/qwen.json"), &job).unwrap();
+        usnm_test_support::write_executable(
+            project.join("bin/dir_hier_path"),
+            "#!/bin/sh\necho job.json\n",
+        )
+        .unwrap();
+        let (rule, found) =
+            resolve_page_rule(&files, Rule::StrictV2, false, None, Some(&project)).unwrap();
+        assert_eq!(rule, Rule::StrictV2);
+        assert_eq!(
+            found,
+            Some(project.canonicalize().unwrap().join("job.json"))
+        );
+    }
+
+    /// The host writes the job id, so it is held to the one in BOINC's file name before the
+    /// staged job is looked up, and a wrong one is invalid, not a lookup to try again.
+    #[test]
+    fn a_result_that_names_another_job_than_it_was_assigned_is_invalid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = write_crops(tmp.path(), "a", &[("c01", LONG_A)], Some(1));
+        let own = load(&files).unwrap().result.job_id;
+        let named = |id: &str, dir: &str| -> Vec<PathBuf> {
+            let dir = tmp.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            (files.iter().enumerate())
+                .map(|(i, f)| {
+                    let to = dir.join(format!("usnm_qwen_{id}_0_r1234567_{i}"));
+                    std::fs::copy(f, &to).unwrap();
+                    to
+                })
+                .collect()
+        };
+        let (right, wrong) = (named(&own, "right"), named(&"b".repeat(64), "wrong"));
+        // A project that can't be asked, which would be tried again.
+        let project = tmp.path().join("no-project");
+        let guard = Guard {
+            job: None,
+            project: Some(&project),
+        };
+        let resolve =
+            |f: &[PathBuf]| resolve_page_rule(f, Rule::StrictV1, true, None, Some(&project));
+        let kept = tmp.path().join("kept");
+        for err in [
+            check_with(&wrong, Some(&kept), guard).unwrap_err(),
+            check_with(&wrong, Some(&kept), Guard::default()).unwrap_err(),
+            resolve(&wrong).unwrap_err(),
+            compare(&wrong, &right, 0.7, None, None).unwrap_err(),
+            compare(&right, &wrong, 0.7, None, None).unwrap_err(),
+        ] {
+            assert!(err.downcast_ref::<StagedJobError>().is_none(), "{err}");
+            assert!(err.to_string().contains("was assigned job"), "{err}");
+        }
+        assert!(!kept.exists());
+        // The right one goes on to the lookup, and settles without one.
+        for err in [
+            check_with(&right, Some(&kept), guard).unwrap_err(),
+            resolve(&right).unwrap_err(),
+        ] {
+            assert!(err.downcast_ref::<StagedJobError>().is_some(), "{err}");
+        }
+        compare(&right, &right, 0.7, None, None).unwrap();
     }
 
     /// Rewrites `files` as a result of `plan_class` run on `device`.

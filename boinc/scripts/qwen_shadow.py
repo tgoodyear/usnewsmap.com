@@ -13,7 +13,8 @@ import sys
 
 
 SHA256 = re.compile(r"[0-9a-f]{64}")
-MAX_JOB_BYTES = 512 * 1024
+# crates/usnm-ocr-contract/src/qwen.rs: MAX_JOB_JSON.
+MAX_JOB_BYTES = 4 * 1024 * 1024
 MAX_AUDIT_BYTES = 16 * 1024 * 1024
 MAX_UNITS = 10000
 

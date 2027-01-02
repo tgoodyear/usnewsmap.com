@@ -309,7 +309,7 @@ s.serve_forever()
                 "POST",
                 "/v1/chat/completions",
                 Some(b"{}"),
-                Duration::from_secs(3600),
+                &|| Duration::from_secs(3600),
             );
             (r.is_err(), t.elapsed())
         });

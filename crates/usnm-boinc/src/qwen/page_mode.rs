@@ -18,7 +18,7 @@
 //!   a second: the fastest admitted class's rate decides whether the page fills a unit
 //!   ([`Params::min_unit_secs`]), the slowest's sets the page's deadline. Pages that would
 //!   not fill a unit are packed, up to [`Params::pack_pages`] of them, into the bundle format
-//!   with regions in place of crops; a page whose deadline would pass `MAX_DEADLINE_SECS` is
+//!   with regions in place of crops; a page whose deadline would pass `STAGE_MAX_DEADLINE_SECS` is
 //!   not staged.
 //! - **Provenance.** The campaign id is the job's `group`, and every page unit and bundle
 //!   carries a `page-mode.json` with the campaign, the digests of the page, the ALTO and the
@@ -42,8 +42,9 @@ use usnm_ocr_contract::{
         Job as QualityJob, MAX_ALTO, MAX_BUNDLE_SCAN, MAX_JOB_JSON as MAX_QUALITY_JOB, MAX_SCAN,
     },
     qwen::{
-        Crop, Engine, Job, PageMode, Region, MAX_CROP_TEXT, MAX_DEADLINE_SECS, MAX_JOB_JSON,
-        MAX_PAGE_REGIONS, MAX_READINGS, PROMPT_VERSION_XIAOMI, VERSION,
+        Crop, Engine, Job, PageMode, Region, MAX_CROP_TEXT, MAX_PAGE_REGIONS,
+        PROMPT_VERSION_XIAOMI, STAGE_MAX_DEADLINE_SECS, STAGE_MAX_JOB_JSON, STAGE_MAX_READINGS,
+        VERSION,
     },
 };
 
@@ -53,7 +54,7 @@ pub const PROVENANCE_FILE: &str = "page-mode.json";
 pub const MAX_REGION_LINES: usize = 1024;
 /// The marker on a page with no region to read.
 pub const NO_REGIONS: &str = "no_regions";
-/// The marker on a page whose deadline would pass `MAX_DEADLINE_SECS`.
+/// The marker on a page whose deadline would pass `STAGE_MAX_DEADLINE_SECS`.
 pub const OVER_DEADLINE: &str = "over_deadline";
 /// The marker on a page whose ALTO has no usable ids, or too many regions.
 pub const UNSTAGEABLE: &str = "unstageable";
@@ -703,7 +704,7 @@ fn bind_campaign(root: &Path, campaign: &str) -> anyhow::Result<()> {
 
 /// Refuses a page staged for another campaign: a root belongs to one.
 fn check_same_campaign(unit: &Path, campaign: &str) -> anyhow::Result<()> {
-    if let Ok(bytes) = read(&unit.join(JOB_FILE), MAX_JOB_JSON) {
+    if let Ok(bytes) = read(&unit.join(JOB_FILE), STAGE_MAX_JOB_JSON) {
         let page_mode = serde_json::from_slice::<Job>(&bytes).is_ok_and(|j| j.page_mode.is_some());
         ensure!(
             page_mode,
@@ -809,11 +810,11 @@ fn stage_page(
     }
     let chars = plan.stats.chars;
     let deadline = params.deadline_secs(chars);
-    if deadline > u64::from(MAX_DEADLINE_SECS) {
+    if deadline > u64::from(STAGE_MAX_DEADLINE_SECS) {
         mark(
             &waiting,
             OVER_DEADLINE,
-            format!("{chars} characters would need {deadline} s, over {MAX_DEADLINE_SECS} s"),
+            format!("{chars} characters would need {deadline} s, over {STAGE_MAX_DEADLINE_SECS} s"),
         )?;
         summary.over_deadline += 1;
         return Ok(());
@@ -916,7 +917,7 @@ fn pack(opts: &Options, summary: &mut Summary) -> anyhow::Result<()> {
             continue;
         }
         existing += 1;
-        if let Ok(bytes) = read(&p.join(JOB_FILE), MAX_JOB_JSON) {
+        if let Ok(bytes) = read(&p.join(JOB_FILE), STAGE_MAX_JOB_JSON) {
             if let Ok(job) = serde_json::from_slice::<Job>(&bytes) {
                 bundled.extend(job.pages.iter().map(|bp| bp.doc_id.clone()));
             }
@@ -928,7 +929,7 @@ fn pack(opts: &Options, summary: &mut Summary) -> anyhow::Result<()> {
         if !dir.join(JOB_FILE).is_file() || dir.join(TOO_LARGE).exists() {
             continue;
         }
-        let job: Job = serde_json::from_slice(&read(&dir.join(JOB_FILE), MAX_JOB_JSON)?)
+        let job: Job = serde_json::from_slice(&read(&dir.join(JOB_FILE), STAGE_MAX_JOB_JSON)?)
             .with_context(|| format!("reading {}/qwen.json", dir.display()))?;
         if bundled.contains(&job.doc_id) || job.page_mode.is_none() {
             continue;
@@ -1011,7 +1012,7 @@ fn pack(opts: &Options, summary: &mut Summary) -> anyhow::Result<()> {
 
 /// Whether `next` can join `group` in one unit: pages, regions, scan bytes, `qwen.json`, the
 /// longest `readings.json` and the summed deadlines (a bundle's is its pages' summed, and may
-/// not pass `MAX_DEADLINE_SECS`) within the limits the workers read them with.
+/// not pass `STAGE_MAX_DEADLINE_SECS`) within the limits the workers read them with.
 fn fits(group: &[Waiting], next: &Waiting, params: &Params) -> anyhow::Result<bool> {
     let mut jobs: Vec<Job> = group.iter().map(|w| w.job.clone()).collect();
     jobs.push(next.job.clone());
@@ -1032,11 +1033,11 @@ fn fits(group: &[Waiting], next: &Waiting, params: &Params) -> anyhow::Result<bo
         .unwrap_or(usize::MAX);
     let deadline = |f: fn(&Job) -> u32| jobs.iter().map(|j| u64::from(f(j))).sum::<u64>();
     Ok(regions <= MAX_PAGE_REGIONS
-        && deadline(|j| j.gpu_timeout_secs) <= u64::from(MAX_DEADLINE_SECS)
-        && deadline(|j| j.cpu_timeout_secs) <= u64::from(MAX_DEADLINE_SECS)
+        && deadline(|j| j.gpu_timeout_secs) <= u64::from(STAGE_MAX_DEADLINE_SECS)
+        && deadline(|j| j.cpu_timeout_secs) <= u64::from(STAGE_MAX_DEADLINE_SECS)
         && bytes <= MAX_BUNDLE_SCAN
-        && bundle_json_len(&jobs)? <= MAX_JOB_JSON
-        && longest_readings_len(&jobs)? <= MAX_READINGS)
+        && bundle_json_len(&jobs)? <= STAGE_MAX_JOB_JSON
+        && longest_readings_len(&jobs)? <= STAGE_MAX_READINGS)
 }
 
 #[cfg(test)]
@@ -1236,8 +1237,8 @@ mod tests {
         assert_eq!(p.fast_secs(2201), 101);
         // 1.5 x 1000 / 10 + 300.
         assert_eq!(p.deadline_secs(1000), 450);
-        assert!(p.deadline_secs(40_000) < u64::from(MAX_DEADLINE_SECS));
-        assert!(p.deadline_secs(100_000) > u64::from(MAX_DEADLINE_SECS));
+        assert!(p.deadline_secs(40_000) < u64::from(STAGE_MAX_DEADLINE_SECS));
+        assert!(p.deadline_secs(100_000) > u64::from(STAGE_MAX_DEADLINE_SECS));
         assert!(Params {
             slowest_cps: 30.0,
             ..p.clone()
@@ -1500,7 +1501,7 @@ mod tests {
 
     #[test]
     fn a_unit_is_sized_for_its_readings_not_for_sample_crops() {
-        // 1,024 regions of the longest LoC text a crop may carry would pass MAX_READINGS if
+        // 1,024 regions of the longest LoC text a crop may carry would pass STAGE_MAX_READINGS if
         // sized like sample crops; a page-mode job is sized by its own text.
         let tmp = tempfile::tempdir().unwrap();
         quality_pages(tmp.path(), 1);
@@ -1514,7 +1515,7 @@ mod tests {
         );
         let len = longest_readings_len(std::slice::from_ref(&job)).unwrap();
         assert!(len < 16 * 1024 + 4096, "{len}");
-        assert!(len <= MAX_READINGS);
+        assert!(len <= STAGE_MAX_READINGS);
     }
 
     /// A staged quality page like `quality_pages`' but with `alto` for LoC's.
@@ -1583,13 +1584,13 @@ mod tests {
             },
         );
         let each = read_job_deadline(&opts, &docs[0]);
-        assert!(each > 7000 && 2 * each > MAX_DEADLINE_SECS, "{each}");
+        assert!(each > 7000 && 2 * each > STAGE_MAX_DEADLINE_SECS, "{each}");
         let s = run(&opts, None).unwrap();
         assert_eq!((s.bundles, s.bundled, s.held), (2, 2, 1));
         for entry in std::fs::read_dir(units(&opts.root)).unwrap() {
             let job = read_job(&entry.unwrap().path());
             assert_eq!(job.pages.len(), 1);
-            assert!(job.gpu_timeout_secs <= MAX_DEADLINE_SECS);
+            assert!(job.gpu_timeout_secs <= STAGE_MAX_DEADLINE_SECS);
         }
     }
 
@@ -1675,7 +1676,7 @@ mod tests {
         assert_eq!((s.staged, s.too_large), (2, 1), "{s:?}");
         let big = opts.root.join("pages/sn83045462_1890-05-03_ed-1_seq-1");
         assert!(big.join(JOB_FILE).exists() && big.join(TOO_LARGE).exists());
-        assert!(std::fs::read(big.join(JOB_FILE)).unwrap().len() <= MAX_JOB_JSON);
+        assert!(std::fs::read(big.join(JOB_FILE)).unwrap().len() <= STAGE_MAX_JOB_JSON);
         // The small page is still packed (held: it alone cannot fill a unit at a 5 s floor).
         assert_eq!(s.held, 1);
         // Marked pages are skipped on the next run, not met again.
