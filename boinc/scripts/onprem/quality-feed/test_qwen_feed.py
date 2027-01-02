@@ -7,6 +7,7 @@ import io
 import inspect
 import json
 import os
+import queue
 import re
 from pathlib import Path
 import shutil
@@ -2260,8 +2261,27 @@ class ArchiveTest(unittest.TestCase):
                 release.set()
                 for thread in left:
                     thread.join(30)
-                # The thread of the failed check may have taken one more before the rest were dropped.
-                self.assertLessEqual(len(begun), archive.CHECK_THREADS + 1)
+                self.assertLessEqual(len(begun), archive.CHECK_THREADS)
+
+    def test_a_failed_check_drops_the_rest_before_its_error_is_read(self):
+        begun, ended = [], threading.Event()
+
+        class ReadLate(queue.SimpleQueue):
+            def get(self):
+                ended.wait(1)  # a check after the failed one would begin while the error waits here
+                return super().get()
+
+        def check(n):
+            begun.append(n)
+            if n == 0:
+                raise OSError("disk")
+            if n == 9:
+                ended.set()
+        with mock.patch.object(archive, "CHECK_THREADS", 1), \
+                mock.patch.object(archive.queue, "SimpleQueue", ReadLate):
+            with self.assertRaises(OSError):
+                archive.check_all(check, range(10))
+        self.assertEqual(begun, [0])
 
     def test_a_damaged_receipt_still_raises(self):
         with tempfile.TemporaryDirectory() as folder:

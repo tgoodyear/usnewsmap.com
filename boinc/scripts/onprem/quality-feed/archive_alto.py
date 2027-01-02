@@ -96,7 +96,9 @@ def check_all(call, checks):
             try:
                 done.put((check, call(check), None))
             except BaseException as error:
+                todo.clear()  # before the error is out, so this thread and the others take no more
                 done.put((check, None, error))
+                return
 
     threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(CHECK_THREADS, len(checks)))]
     results = {}
