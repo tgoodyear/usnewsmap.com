@@ -1,7 +1,7 @@
 use super::*;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use usnm_ocr_contract::boinc::Job;
 use usnm_ocr_quality::slot::{write_mmap_channel, PROCESS_CONTROL_REQUEST_OFFSET};
 
@@ -154,7 +154,6 @@ fn a_gold_unit_is_bound_to_the_build_and_its_engine() {
         image: image.to_owned(),
         base: Some(base.to_owned()),
         timeout_secs: 300,
-        restart_after_suspend: true,
     };
     check_unit(&unit(&build.image, &build.base), &build).unwrap();
     assert!(check_unit(&unit(&build.image, "sha256:other"), &build).is_err());
@@ -212,9 +211,9 @@ fn sleeping(secs: u32) -> String {
 fn a_finished_unit_ends_the_task_and_a_failed_one_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let control = BoincControl::noop();
-    let done = supervise(dir.path(), &|| shell("exit 0"), &control, false, 1800).unwrap();
+    let done = supervise(dir.path(), &|| shell("exit 0"), &control, 1800).unwrap();
     assert_eq!(done, Ended::Finished);
-    assert!(supervise(dir.path(), &|| shell("exit 3"), &control, false, 1800).is_err());
+    assert!(supervise(dir.path(), &|| shell("exit 3"), &control, 1800).is_err());
 }
 
 #[cfg(unix)]
@@ -242,13 +241,12 @@ fn a_unit_that_exits_at_the_cpu_limit_status_is_reported_as_too_slow() {
         dir.path(),
         &|| shell(&format!("exit {CPU_LIMIT_EXIT}")),
         &control,
-        false,
         3600,
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "too slow: SIGXCPU at timeout_secs 3600");
     assert_eq!(exit_code(&error), CPU_LIMIT_EXIT);
-    let other = supervise(dir.path(), &|| shell("exit 3"), &control, false, 3600).unwrap_err();
+    let other = supervise(dir.path(), &|| shell("exit 3"), &control, 3600).unwrap_err();
     assert_eq!(exit_code(&other), 1);
 }
 
@@ -313,7 +311,7 @@ fn a_cpu_limit_keeps_how_the_engine_ended_through_the_unit_and_the_task() {
         leave_engine_failure(dir.path(), &error);
         shell(&format!("exit {CPU_LIMIT_EXIT}"))
     };
-    let task = supervise(dir.path(), &start, &control, false, 1800).unwrap_err();
+    let task = supervise(dir.path(), &start, &control, 1800).unwrap_err();
     assert_eq!(task.to_string(), "too slow: SIGXCPU at timeout_secs 1800");
     assert_eq!(exit_code(&task), CPU_LIMIT_EXIT);
     assert_eq!(engine_failure_line(&task).unwrap(), line);
@@ -323,7 +321,6 @@ fn a_cpu_limit_keeps_how_the_engine_ended_through_the_unit_and_the_task() {
         dir.path(),
         &|| shell(&format!("exit {CPU_LIMIT_EXIT}")),
         &control,
-        false,
         1800,
     )
     .unwrap_err();
@@ -348,7 +345,7 @@ fn a_failed_unit_s_engine_failure_is_the_task_s_last_line_and_a_stale_one_is_not
         leave_engine_failure(dir.path(), &crashed);
         shell("exit 1")
     };
-    let task = supervise(dir.path(), &start, &control, false, 1800).unwrap_err();
+    let task = supervise(dir.path(), &start, &control, 1800).unwrap_err();
     assert!(task.to_string().starts_with("the unit failed: "), "{task}");
     assert_eq!(exit_code(&task), 1);
     assert_eq!(
@@ -359,7 +356,7 @@ fn a_failed_unit_s_engine_failure_is_the_task_s_last_line_and_a_stale_one_is_not
     // fails without the engine (a bad job file) reports none.
     leave_engine_failure(dir.path(), &crashed);
     assert!(dir.path().join(ENGINE_FAILURE_FILE).exists());
-    let other = supervise(dir.path(), &|| shell("exit 1"), &control, false, 1800).unwrap_err();
+    let other = supervise(dir.path(), &|| shell("exit 1"), &control, 1800).unwrap_err();
     assert_eq!(engine_failure_line(&other), None);
     // Neither is a file that is not a worker's record: an unknown class, the server's own
     // class, or one too large to be a record.
@@ -371,7 +368,7 @@ fn a_failed_unit_s_engine_failure_is_the_task_s_last_line_and_a_stale_one_is_not
             std::fs::write(&path, &bad).unwrap();
             shell("exit 1")
         };
-        let error = supervise(dir.path(), &start, &control, false, 1800).unwrap_err();
+        let error = supervise(dir.path(), &start, &control, 1800).unwrap_err();
         assert_eq!(engine_failure_line(&error), None, "{bad}");
         assert!(!path.exists());
     }
@@ -431,7 +428,7 @@ fn a_quit_stops_the_whole_group_without_finishing() {
     // The grandchild stands for Tesseract: the stop has to reach it too.
     let pid = dir.path().join("grandchild");
     let script = format!("sleep 60 & echo $! > {}; wait", pid.display());
-    let ended = supervise(dir.path(), &|| shell(&script), &control, false, 1800).unwrap();
+    let ended = supervise(dir.path(), &|| shell(&script), &control, 1800).unwrap();
     client.join().unwrap();
     assert_eq!(ended, Ended::Stopped("quit"));
     let grandchild = std::fs::read_to_string(pid).unwrap();
@@ -463,7 +460,7 @@ fn a_quit_stops_the_whole_job_without_finishing() {
             unit.store(child.id(), Ordering::SeqCst);
             Ok(child)
         };
-        supervise(dir.path(), &start, &control, false, 1800).unwrap()
+        supervise(dir.path(), &start, &control, 1800).unwrap()
     });
     assert_eq!(ended, Ended::Stopped("quit"));
     let seen = seen.into_inner().unwrap();
@@ -475,26 +472,37 @@ fn a_quit_stops_the_whole_job_without_finishing() {
     }
 }
 
+/// A client told to use 99% of the CPU time suspends a task for a second in every 100. Units
+/// that started again each time ran for days on volunteers' computers.
 #[test]
-fn a_suspended_gold_unit_starts_again_on_resume() {
+fn a_unit_longer_than_the_gap_between_suspensions_ends() {
     let (dir, control) = client_slot();
     let starts = AtomicUsize::new(0);
-    let path = dir.path().to_owned();
-    let client = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(400));
-        send(&path, "<suspend/>");
-        std::thread::sleep(Duration::from_millis(600));
-        send(&path, "<resume/>");
+    let done = AtomicBool::new(false);
+    let ended = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Gives up, so that a unit that never ends fails the test instead of hanging it.
+            for _ in 0..40 {
+                for message in ["<suspend/>", "<resume/>"] {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if done.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    send(dir.path(), message);
+                }
+            }
+            send(dir.path(), "<quit/>");
+        });
+        let start = || {
+            starts.fetch_add(1, Ordering::SeqCst);
+            shell(&sleeping(3))
+        };
+        let ended = supervise(dir.path(), &start, &control, 1800);
+        done.store(true, Ordering::SeqCst);
+        ended.unwrap()
     });
-    let start = || {
-        // The first run would take a minute; the run after the resume ends at once.
-        let first = starts.fetch_add(1, Ordering::SeqCst) == 0;
-        shell(&if first { sleeping(60) } else { "exit 0".into() })
-    };
-    let ended = supervise(dir.path(), &start, &control, true, 1800).unwrap();
-    client.join().unwrap();
     assert_eq!(ended, Ended::Finished);
-    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -519,7 +527,7 @@ fn a_suspended_page_stays_stopped_and_carries_on() {
         shell(&script)
     };
     assert_eq!(
-        supervise(dir.path(), &start, &control, false, 1800).unwrap(),
+        supervise(dir.path(), &start, &control, 1800).unwrap(),
         Ended::Finished
     );
     client.join().unwrap();

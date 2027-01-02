@@ -176,13 +176,12 @@ const NATIVE_WALL_TIMEOUT: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// The container worker's outer limit on one page by the clock, suspensions included: a unit's
 /// BOINC deadline (`delay_bound`), after which its result is late anyway.
-const CONTAINER_WALL_LIMIT: Duration = Duration::from_secs(72 * 3600);
+pub(crate) const CONTAINER_WALL_LIMIT: Duration = Duration::from_secs(72 * 3600);
 
 /// The limit on one page. In the container it is the time the worker runs: BOINC pauses the whole
 /// container, and [`read_wall_limit`] bounds the page by the clock. Under the native worker the
 /// engine has a CPU limit instead, which doesn't run during a suspension either. A gold unit
-/// keeps its limit by the clock: it starts again after a suspension, and its validator bounds
-/// crop times.
+/// doesn't use this: its validator bounds each crop's running time, so both workers limit that.
 pub(crate) fn read_timeout(secs: u32) -> Duration {
     if std::env::var_os(CPU_DEADLINE_ENV).is_some() {
         NATIVE_WALL_TIMEOUT

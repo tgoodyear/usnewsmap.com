@@ -10,12 +10,13 @@
 # --prepared  the challenge's prepared.json (boinc/project/challenges/eng-d8cd7279.prepared.json)
 # --mirror    the project download path of each input (boinc/project/challenges/eng-d8cd7279.mirror.json)
 # --out       where gold-result.json, the build's identity and the unit's timing are written
+# --unit-only writes the unit's input files to --out and runs nothing, for native_ocr_client_test.py --unit
 #
 # The bundle tar and the BLN600 zip come from the project's public download URL (anonymous GET),
 # both checked against the sizes and sha256 values in prepared.json before use.
 # Nothing here is a secret, and no credential is read.
 set -euo pipefail
-build='' fixture='' prepared='' mirror='' out=''
+build='' fixture='' prepared='' mirror='' out='' unit_only=''
 base_url="${PROJECT_DOWNLOAD_URL:-https://boinc.usnewsmap.com/usnmocr_download}"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -24,7 +25,8 @@ while [ $# -gt 0 ]; do
     --prepared) prepared=$(realpath "$2"); shift 2 ;;
     --mirror) mirror=$(realpath "$2"); shift 2 ;;
     --out) mkdir -p "$2"; out=$(realpath "$2"); shift 2 ;;
-    *) echo "usage: run-native-challenge.sh --build DIR --fixture FILE --prepared FILE --mirror FILE --out DIR" >&2; exit 2 ;;
+    --unit-only) unit_only=1; shift ;;
+    *) echo "usage: run-native-challenge.sh --build DIR --fixture FILE --prepared FILE --mirror FILE --out DIR [--unit-only]" >&2; exit 2 ;;
   esac
 done
 for v in build fixture prepared mirror out; do
@@ -60,14 +62,18 @@ PY
 
 image="sha256:$(sha256 "$build/usnm_native_build.json")"
 engine_base="sha256:$(sha256 "$build/usnm_tesseract")"
-for file in "$build"/*; do
-  [ "$(basename "$file")" = usnm_ocr ] ||
-    printf '<soft_link>%s</soft_link>\n' "$file" > "$work/slot/$(basename "$file")"
-done
 "$fixture" --gold-root "$root" --gold-base "$engine_base" --image "$image" --dir "$work/slot"
 # The project's input template marks the originals <copy_file/>, so the slot holds the bytes.
 for f in "$work"/inputs/*; do
   mv "$f" "$work/slot/$(basename "$f")"
+done
+if [ -n "$unit_only" ]; then
+  cp "$work"/slot/* "$out/"
+  exit
+fi
+for file in "$build"/*; do
+  [ "$(basename "$file")" = usnm_ocr ] ||
+    printf '<soft_link>%s</soft_link>\n' "$file" > "$work/slot/$(basename "$file")"
 done
 start=$(date +%s)
 (cd "$work/slot" && "$build/usnm_ocr")
