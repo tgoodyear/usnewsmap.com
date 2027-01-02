@@ -491,7 +491,7 @@ class PublishReadsTest(unittest.TestCase):
         self.a.phase = "publish"
         with self.count_job_reads() as reads:
             self.assertEqual(self.new_admission(), (2, 3))
-        self.assertEqual([p.parent.name for p in reads], ["bundle-00004-d", "bundle-00005-e"])
+        self.assertEqual([p.parent.name for p in sorted(reads)], ["bundle-00004-d", "bundle-00005-e"])
         # An audited unit that lost its marker, or another unit with its identity, is never sent.
         marker = self.root / "units/bundle-00003-c/submitted"
         marker.unlink()
@@ -576,7 +576,7 @@ class PublishReadsTest(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "Incomplete or changed"):
                         qwen_submit.audit(self.root, self.root, 8)
             self.assertEqual(sent, expected)
-            self.assertEqual(reads, units)
+            self.assertEqual(sorted(reads), units)
             sent.clear()
             result = qwen_submit.audit(self.root, self.root, 8)
         self.assertEqual(sent, expected)
@@ -625,7 +625,7 @@ class PublishReadsTest(unittest.TestCase):
             out, submitted, asked = self.run_phase(*self.PUBLISH)
         # Under the step lock: each unsent unit once, for admission, and no audit.
         self.assertEqual(submitted, ["bundle-00004-d", "bundle-00005-e"])
-        self.assertEqual([p.parent.name for p in reads], submitted)
+        self.assertEqual([p.parent.name for p in sorted(reads)], submitted)
         self.assertEqual((asked, receipt.read_bytes()), ([], before))
         self.assertEqual(out[-1], {"campaign": "camp", "phase": "published"})
         # Stopped before its verify: the next publication has nothing to send and reads no unit.
@@ -637,7 +637,7 @@ class PublishReadsTest(unittest.TestCase):
             out, submitted, asked = self.run_phase("verify")
         self.assertEqual((submitted, asked), ([], ["bundle-00004-d", "bundle-00005-e"]))
         units = sorted((self.root / "units").glob("*/qwen.json"))
-        self.assertEqual(reads[:5], units)  # the rest is the database check's stand-in
+        self.assertEqual(sorted(reads[:5]), units)  # the rest is the database check's stand-in
         self.assertEqual(out, [{"campaign": "camp", "phase": "verified", "unsent_units": 0, "verified_new": 2,
                                 "verified_total": 5, "workunit_ids": [7, 7]}])
         rows = json.loads(receipt.read_text())
@@ -793,6 +793,22 @@ class PublishReadsTest(unittest.TestCase):
         self.assertTrue(out[0]["unsent_units"] or "bundle-00004-d" in asked, out)
         self.assertEqual(self.run_phase("verify")[0][0]["unsent_units"], 0)
 
+    def test_submitted_jobs_keep_the_units_order_and_name_the_first_bad_unit(self):
+        self.fixture()
+        units = sorted(p.parent for p in (self.root / "units").glob("*/submitted"))
+        self.assertGreater(len(units), 1)
+        jobs = [unit / "qwen.json" for unit in units]
+        self.assertEqual([p for p, _, _ in qwen_submit.submitted_jobs(self.root)], jobs)
+        self.assertEqual(qwen_submit.read_jobs(jobs[::-1]), qwen_submit.submitted_jobs(self.root)[::-1])
+        jobs[-1].unlink()
+        with self.assertRaisesRegex(RuntimeError, f"{units[-1].name} has no qwen.json"):
+            qwen_submit.submitted_jobs(self.root)
+        with self.assertRaises(FileNotFoundError):
+            qwen_submit.read_jobs(jobs)
+        jobs[0].write_text("{not json")
+        with self.assertRaisesRegex(RuntimeError, f"{units[0].name} has an unreadable qwen.json"):
+            qwen_submit.submitted_jobs(self.root)
+
     def test_the_receipt_is_replaced_whole(self):
         self.fixture()
         receipt = self.root / "audit.json"
@@ -890,6 +906,41 @@ class ClientGoneTest(unittest.TestCase):
         with qwen_submit.stage_roots_lock(self.share):
             self.assert_stops(self.start(
                 "print('ready', flush=True)\nwith qwen_submit.stage_roots_lock(share):\n    pass\n"))
+
+    # One read that never ends (a stalled share) among others that do. An idle thread in `read` stands
+    # in for it, as it does for a file operation: neither is interrupted by the signal.
+    STALLED = ("import os, threading\nstalled = os.pipe()[0]\nreached = threading.Event()\n"
+               "def read(n):\n    if n == 1:\n        reached.set()\n        os.read(stalled, 1)\n"
+               "    elif n == 0:\n        reached.wait()\n        first()\n    return n\n")
+
+    def test_a_stalled_read_keeps_neither_the_lock_nor_the_process(self):
+        # After the lock is released the child waits for a line, so the test can take the lock
+        # before the process ends.
+        child = self.start(
+            self.STALLED + "def first():\n    print('ready', flush=True)\n"
+            "try:\n    with qwen_submit.stage_roots_lock(share):\n        qwen_submit.in_threads(read, range(100))\n"
+            "finally:\n    (share / 'released').touch()\n    while not (share / 'go').exists():\n        time.sleep(0.02)\n")
+        time.sleep(0.2)
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
+            with qwen_submit.stage_roots_lock(self.share, wait_secs=0):
+                pass
+        child.stdin.close()
+        deadline = time.monotonic() + 20
+        while not (self.share / "released").exists():
+            self.assertLess(time.monotonic(), deadline, "the stalled read kept the staging lock")
+            time.sleep(0.02)
+        self.assertIsNone(child.poll())
+        with qwen_submit.stage_roots_lock(self.share, wait_secs=0):
+            pass
+        (self.share / "go").touch()
+        self.assertEqual(child.wait(20), 1)
+        self.assertIn(b"the shipper went away", child.stderr.read())
+
+    def test_a_failed_read_ends_the_process_though_another_is_stalled(self):
+        child = self.start(self.STALLED + "def first():\n    raise OSError('read failed')\n"
+                           "print('ready', flush=True)\nqwen_submit.in_threads(read, range(100))\n")
+        self.assertEqual(child.wait(20), 1)
+        self.assertIn(b"read failed", child.stderr.read())
 
     def test_a_step_that_has_begun_finishes_before_it_stops(self):
         # Killed half-way, a stage can leave a page a retry refuses, and a model copy its temporary file.

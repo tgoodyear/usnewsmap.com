@@ -6,6 +6,8 @@ uses the existing Rust stage/submit commands and shared pinned models, never a n
 quorum, retry identity or manually generated BOINC result.
 """
 import argparse
+from collections import deque
+from concurrent.futures import Future
 import contextlib
 import fcntl
 import hashlib
@@ -13,6 +15,7 @@ import json
 import os
 import logging
 from pathlib import Path
+import queue
 import re
 import shutil
 import signal
@@ -89,32 +92,149 @@ def jobs(root):
         yield path, json.loads(path.read_text())
 
 
+# The roots are on a network share where each small-file operation is a round trip: read one after
+# another, 50,000 jobs took over 35 minutes on 1 Jan 2027.
+READ_THREADS = 16
+READ_AHEAD = 4 * READ_THREADS  # items handed to the threads beyond the results already taken
+
+
+def in_threads(call, items):
+    """`[call(item) for item in items]`, up to READ_THREADS at a time: the same order, and on
+    failure the error of the first item in that order that failed. Once one fails, or a signal
+    ends this run, no item after it begins, and calls still running are left behind: `call` must
+    only read.
+
+    Not a ThreadPoolExecutor: the interpreter joins that one's threads when it exits, whatever
+    `shutdown` was told. A read stalled on the share would keep the process, and with it the step
+    lock that its parent holds until it ends. Daemon threads are not joined."""
+    items = list(items)
+    failures, work = [], queue.SimpleQueue()
+
+    def worker():
+        while (job := work.get()) is not None:
+            n, future = job
+            if failures and n > min(failures):
+                continue  # nobody waits for it: the failure before it is raised
+            try:
+                result = call(items[n])
+            except BaseException as error:
+                failures.append(n)
+                future.set_exception(error)
+            else:
+                future.set_result(result)
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(READ_THREADS, len(items)))]
+    results, ahead = [], deque()
+    try:
+        for thread in threads:
+            thread.start()
+        for n in range(len(items)):
+            if len(ahead) == READ_AHEAD:
+                results.append(ahead.popleft().result())
+            ahead.append(Future())
+            work.put((n, ahead[-1]))
+        while ahead:
+            results.append(ahead.popleft().result())
+    except BaseException:
+        failures.append(-1)  # before every item
+        raise
+    finally:
+        for _ in threads:
+            work.put(None)
+    for thread in threads:
+        thread.join()
+    return results
+
+
+# What permissions hide is skipped, and so is a directory removed or replaced since it was listed.
+SKIPPED = (PermissionError, FileNotFoundError, NotADirectoryError)
+
+
+def look_in(directory):
+    """One directory of `find_jobs`: whether it holds a qwen.json, the directories in it, and
+    whether permissions hide any of that. Errors other than SKIPPED are raised: a list cut short
+    by a failing share must not pass for a whole one."""
+    job, folders, hidden = False, [], False
+    try:
+        job = (directory / "qwen.json").exists()
+    except PermissionError:
+        hidden = True
+    try:
+        with os.scandir(directory) as listing:
+            entries = list(listing)
+    except SKIPPED as error:
+        return job, folders, hidden or isinstance(error, PermissionError)
+    for entry in entries:
+        try:
+            folder = entry.is_dir(follow_symlinks=False)
+        except PermissionError:
+            try:
+                folder = not entry.is_symlink()  # unknown: look in it, unless it is a link
+            except SKIPPED:
+                folder, hidden = False, True
+        except (FileNotFoundError, NotADirectoryError):
+            folder = False  # gone, or `directory` itself was replaced by a file
+        if folder:
+            folders.append(directory / entry.name)
+    return job, folders, hidden
+
+
+def find_jobs(root):
+    """The paths of `sorted(root.glob("**/qwen.json"))`. Each directory is listed in a thread of
+    its own, a level at a time. As Python 3.11's glob does, `**` enters no symlinked directory and
+    skips what permissions hide, but here with a warning."""
+    paths, hidden = [], []
+    level = [root] if root.is_dir() else []
+    while level:
+        below = []
+        for directory, (job, folders, unread) in zip(level, in_threads(look_in, level)):
+            if job:
+                paths.append(directory / "qwen.json")
+            if unread:
+                hidden.append(directory)
+            below += folders
+        level = below
+    if hidden:
+        logging.warning("No permission to read all of %d directories: Qwen jobs in them may be missed; the first is %s",
+                        len(hidden), min(hidden))
+    return sorted(paths)
+
+
+def entries_of(directory):
+    """The paths of `directory.glob("*")`, which enters a symlinked directory. SKIPPED errors are
+    not raised."""
+    with contextlib.suppress(*SKIPPED):
+        if directory.is_dir():
+            return [directory / name for name in os.listdir(directory)]
+    return []
+
+
+def read_job(path):
+    raw = path.read_bytes()
+    return path, raw, json.loads(raw.decode())
+
+
 def read_jobs(paths):
     """(path, bytes, job) of each job file: one open and one read a job, for a caller that would
     otherwise read the same file again to check or hash it (#2387)."""
-    found = []
-    for path in paths:
-        raw = path.read_bytes()
-        found.append((path, raw, json.loads(raw.decode())))
-    return found
+    return in_threads(read_job, paths)
 
 
 def jobs_once(root):
-    return read_jobs(sorted(root.glob("**/qwen.json")))
+    return read_jobs(find_jobs(root))
 
 
 def submitted_jobs(root):
     """`read_jobs` of the root's submitted units. Each must have a readable qwen.json."""
-    found = []
-    for marker in sorted((root / "units").glob("*/submitted")):
+    def read(marker):
         unit = marker.parent
         try:
-            found += read_jobs([unit / "qwen.json"])
+            return read_job(unit / "qwen.json")
         except FileNotFoundError as error:
             raise RuntimeError(f"Submitted unit {unit.name} has no qwen.json") from error
         except ValueError as error:
             raise RuntimeError(f"Submitted unit {unit.name} has an unreadable qwen.json: {error}") from error
-    return found
+    return in_threads(read, sorted((root / "units").glob("*/submitted")))
 
 
 def documents(job):
@@ -169,15 +289,22 @@ def held_signature(root):
 
 def walk_held(root):
     """The pages `root` holds, read from its jobs, and those it rejected as too large."""
-    docs = set()
-    for _, job in jobs(root):
-        docs.update(documents(job))
-    too_large = set()
-    for marker in root.glob("*/*/too_large"):
-        evidence = marker.parent / "rejected-qwen.json"
-        if evidence.exists():
-            too_large.update(documents(json.loads(evidence.read_text())))
-    return docs, too_large
+    def held(path):
+        return documents(json.loads(path.read_text()))
+
+    def rejected(directory):
+        try:
+            marked = (directory / "too_large").exists()
+        except PermissionError:
+            marked = False
+        evidence = directory / "rejected-qwen.json"
+        return held(evidence) if marked and evidence.exists() else set()
+
+    docs = set().union(*in_threads(held, find_jobs(root)))
+    # Listed and checked only now: staging may have rejected a page, in a new directory or in one
+    # whose job was read, while the jobs were read.
+    candidates = [path for found in in_threads(entries_of, entries_of(root)) for path in found]
+    return docs, set().union(*in_threads(rejected, candidates))
 
 
 UNREADABLE = object()  # a generation that exists but can't be read, or is empty: never cache
