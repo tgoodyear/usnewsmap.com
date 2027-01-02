@@ -9,10 +9,13 @@
 //!   The report holds no page text and no transcription.
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use usnm_ocr_survey::{bundle, score};
-use usnm_ocr_worker::engine::{self, Engine, Runner, Tesseract, TesseractOptions};
+use usnm_ocr_worker::engine::{
+    self, page_clock::PageClock, Engine, Runner, Tesseract, TesseractOptions,
+};
 
 pub mod cli;
 pub mod collect;
@@ -159,6 +162,14 @@ pub struct BoincInfo {
     pub job_id: String,
 }
 
+/// `work`'s output and how long it ran. The time the worker was suspended is left out, or the
+/// validator would refuse a crop that BOINC suspended for longer than the engine's limit.
+async fn running_time<F: Future>(work: F) -> (F::Output, Duration) {
+    let clock = PageClock::new(Duration::MAX, Some(Duration::MAX));
+    let out = clock.within(work).await.expect("no limit");
+    (out, clock.running())
+}
+
 pub async fn run(opts: &RunOptions) -> anyhow::Result<Report> {
     std::fs::create_dir_all(&opts.work)?;
     let (dir, m) = open(&opts.bundle, &opts.work)?;
@@ -172,7 +183,8 @@ pub async fn run(opts: &RunOptions) -> anyhow::Result<Report> {
                 dpi: opts.dpi,
                 threads: 1,
                 timeout: Duration::from_secs(opts.timeout_secs.into()),
-                wall_limit: None,
+                // Without one, the time a crop was suspended would count.
+                wall_limit: Some(crate::worker::CONTAINER_WALL_LIMIT),
             })
             .await?,
         )
@@ -194,23 +206,25 @@ pub async fn run(opts: &RunOptions) -> anyhow::Result<Report> {
             r.lang.clone()
         };
         let scratch = tempfile::tempdir_in(&opts.work)?;
-        let started = Instant::now();
-        let result = if let Some(command) = &opts.command {
-            command_text(
-                &command.executable,
-                &r.image,
-                &r.lang,
-                Duration::from_secs(opts.timeout_secs.into()),
-            )
-            .await
-        } else {
-            tess.as_ref()
-                .expect("Tesseract detected")
-                .ocr(&r.image, &r.lang, scratch.path())
+        let (result, elapsed) = running_time(async {
+            if let Some(command) = &opts.command {
+                command_text(
+                    &command.executable,
+                    &r.image,
+                    &r.lang,
+                    Duration::from_secs(opts.timeout_secs.into()),
+                )
                 .await
-                .map(|out| out.text)
-                .map_err(anyhow::Error::from)
-        };
+            } else {
+                tess.as_ref()
+                    .expect("Tesseract detected")
+                    .ocr(&r.image, &r.lang, scratch.path())
+                    .await
+                    .map(|out| out.text)
+                    .map_err(anyhow::Error::from)
+            }
+        })
+        .await;
         match result {
             Ok(out) => crops.push(CropRun {
                 result: bundle::CropResult {
@@ -218,7 +232,7 @@ pub async fn run(opts: &RunOptions) -> anyhow::Result<Report> {
                     crop_id: r.crop_id,
                     source: r.source,
                 },
-                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
                 profile,
             }),
             Err(e) => skipped.push(bundle::Skipped {
@@ -270,12 +284,40 @@ pub async fn run(opts: &RunOptions) -> anyhow::Result<Report> {
     })
 }
 
+#[cfg(test)]
+mod running_time_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_crops_time_leaves_suspensions_out() {
+        let second = || tokio::time::sleep(Duration::from_secs(1));
+        let (out, ran) = running_time(async {
+            for _ in 0..20 {
+                second().await;
+            }
+            // The worker is suspended for an hour, as its clock sees it.
+            tokio::time::advance(Duration::from_secs(3600)).await;
+            for _ in 0..20 {
+                second().await;
+            }
+            "text"
+        })
+        .await;
+        assert_eq!(out, "text");
+        assert!(
+            (Duration::from_secs(40)..=Duration::from_secs(46)).contains(&ran),
+            "{ran:?}"
+        );
+    }
+}
+
 #[cfg(all(test, unix))]
 mod command_tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::sync::Arc;
+    use std::time::Instant;
 
     fn executable(dir: &Path, script: &str) -> PathBuf {
         let path = dir.join("engine");

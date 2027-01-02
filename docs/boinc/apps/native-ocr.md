@@ -69,7 +69,7 @@ The models stay in the project directory. They're hard-linked into the slot, or 
 
 The three rows with no equivalent are real differences. A native task runs under the BOINC account with no sandbox. That's the same position as native `usnm_quality`, and the difference is that this one runs a large C++ program over scans. The scans come from the project.
 
-A gold unit starts again after a suspension instead of stopping mid-crop, because it reports crop times by the clock and its validator bounds them. It takes minutes and has no checkpoint to lose. It also keeps the job's deadline by the clock, as in the container, so a crop can't pass its CPU limit and then fail the validator's time check.
+A gold unit stops with a suspension and goes on after it, like a page. Until January 2027 it started again from its first crop, so on a computer where BOINC may use 99% of the CPU time, which suspends every task for a second in every 100, it never ended ([note](../../notes/2027-01-02-native-gold-units-that-start-again.md)). Its crop times and its limit on a crop leave suspensions out. That limit is on the crop's running time in both workers, not on its CPU time, because the validator refuses a crop that ran longer.
 
 ## A build's identity
 
