@@ -259,7 +259,12 @@ pub fn filter_clauses(filters: &Filters, indexes: &IndexSet) -> Vec<String> {
         filters.from_day(),
         filters.to_day()
     )];
-    let set = |field: &str, values: &[String]| format!("{field}:IN [{}]", values.join(" "));
+    // Quoted, as `IN` (Indiana) and `OR` (Oregon) are words of the query
+    // language: bare, Quickwit refuses the whole query.
+    let set = |field: &str, values: &[String]| {
+        let values: Vec<String> = values.iter().map(|v| format!("\"{v}\"")).collect();
+        format!("{field}:IN [{}]", values.join(" "))
+    };
     if !filters.states.is_empty() {
         out.push(set("state", &filters.states));
     }
@@ -359,7 +364,18 @@ mod tests {
         f.series = vec!["globe".into(), "serialset".into()];
         assert_eq!(
             filter_clauses(&f, &set).last().map(String::as_str),
-            Some("series:IN [globe serialset]")
+            Some(r#"series:IN ["globe" "serialset"]"#)
+        );
+    }
+
+    #[test]
+    fn a_state_named_like_an_operator_is_quoted() {
+        let mut f = filters();
+        f.states = vec!["IN".into(), "OR".into(), "GA".into()];
+        let clauses = filter_clauses(&f, &IndexSet::new(vec!["pages".into()]));
+        assert!(
+            clauses.contains(&r#"state:IN ["IN" "OR" "GA"]"#.to_owned()),
+            "{clauses:?}"
         );
     }
 
@@ -499,7 +515,7 @@ mod tests {
                     ] {
                         assert!(!s.contains(&format!("{field}:IN [")), "{s}");
                     }
-                    assert!(s.contains("lccn:IN [sn99000001]"), "{s}");
+                    assert!(s.contains(r#"lccn:IN ["sn99000001"]"#), "{s}");
                 }
             }
         }
