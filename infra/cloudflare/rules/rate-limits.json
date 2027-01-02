@@ -1,0 +1,28 @@
+[
+  {
+    "ref": "56bb5cae58b04601a211c438cd9ea298",
+    "description": "Leaked credential check",
+    "expression": "(cf.waf.credential_check.password_leaked)",
+    "action": "block",
+    "ratelimit": {
+      "characteristics": ["ip.src", "cf.colo.id"],
+      "mitigation_timeout": 10,
+      "period": 10,
+      "requests_per_period": 5
+    },
+    "enabled": true
+  },
+  {
+    "ref": "usnm_api_flood",
+    "description": "API: block an address for a minute after 600 requests in a minute, cached answers included",
+    "expression": "(http.host in {\"usnewsmap.com\" \"api.usnewsmap.com\"} and (starts_with(http.request.uri.path, \"/v1/\") or starts_with(http.request.uri.path, \"/api/v1/\") or http.request.uri.path eq \"/mcp\"))",
+    "action": "block",
+    "ratelimit": {
+      "characteristics": ["ip.src", "cf.colo.id"],
+      "mitigation_timeout": 60,
+      "period": 60,
+      "requests_per_period": 600
+    },
+    "enabled": true
+  }
+]

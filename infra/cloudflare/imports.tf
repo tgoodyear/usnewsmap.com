@@ -14,6 +14,18 @@ import {
 }
 
 import {
+  for_each = { for p, r in local.entrypoints : p => r.id if p == "http_ratelimit" }
+  to       = cloudflare_ruleset.rate_limit
+  id       = "zones/${local.zone_id}/${each.value}"
+}
+
+import {
+  for_each = { for p, r in local.entrypoints : p => r.id if p == "http_request_firewall_managed" }
+  to       = cloudflare_ruleset.managed
+  id       = "zones/${local.zone_id}/${each.value}"
+}
+
+import {
   to = cloudflare_zone_tracing.usnewsmap
   id = local.zone_id
 }

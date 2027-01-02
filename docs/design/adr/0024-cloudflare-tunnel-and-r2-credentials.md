@@ -75,11 +75,10 @@ An exception to ADR-0009 covers exactly these Cloudflare credentials:
    `usnm-prod-cloudflare-tf-token` and `usnm-prod-cloudflare-tf-token-id` in `usnmtlskvprodffapzy`,
    and the production CI identity has Secrets User on those two secrets alone
    (`infra/modules/edge-worker-ci.bicep`). The `cloudflare` workflow reads them only in its `prod`
-   job on main; pull requests run without them. A leaked token could change the site's cache and
-   configuration rules, and the zone settings in Terraform, until the next daily apply puts them back.
-   It could also change what Terraform doesn't manage yet, the zone's other settings and its firewall
-   and rate limiting rules, and no apply would restore those. WAF access is there for bringing the
-   managed firewall and rate limiting rules into Terraform. `scripts/ci/no-shared-keys.sh`
+   job on main; pull requests run without them. A leaked token could change the site's cache,
+   configuration, managed firewall and rate limiting rules, and the zone settings in Terraform, until
+   the next daily apply puts them back. It could also change what Terraform doesn't manage yet, the
+   zone's other settings and its custom firewall rules, and no apply would restore those. `scripts/ci/no-shared-keys.sh`
    allows exactly the two lines that name it. The home network's address, which one Configuration Rule
    names, is kept out of the public repository the same way: it is the secret `usnm-prod-home-egress-ip`
    in the same vault, read by the same identity, and Terraform takes it as a variable.

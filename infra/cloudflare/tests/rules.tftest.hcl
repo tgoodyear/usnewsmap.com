@@ -51,6 +51,19 @@ run "rules_from_files" {
     error_message = "The last Cache Rule is the dynamic bypass, which turns caching off."
   }
 
+  # A skip rule passes over only the rules after it.
+  assert {
+    condition = tolist(cloudflare_ruleset.managed.rules[*].ref) == tolist([
+      "usnm_managed_free", "usnm_boinc_skip_managed", "usnm_managed",
+    ])
+    error_message = "Managed rules: the free ruleset, then the BOINC skip, then the Managed Ruleset."
+  }
+
+  assert {
+    condition     = length(cloudflare_ruleset.rate_limit.rules) <= 2
+    error_message = "The Pro plan allows two rate limiting rules."
+  }
+
   assert {
     condition     = cloudflare_zone_tracing.usnewsmap.enabled == false
     error_message = "Request tracing stays off."

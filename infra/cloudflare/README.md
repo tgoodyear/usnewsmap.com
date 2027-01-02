@@ -8,6 +8,8 @@ Terraform for the `usnewsmap.com` zone's settings that the Worker deploys don't 
   `rules/cache-other.json`.
 - **Configuration Rules** (`http_config_settings`): `scripts/onprem/serving/azure-proxy-config-rule.json`
   ([ADR-0028](../../docs/design/adr/0028-cloudflare-with-azure-origin.md)), after any in `rules/config-other.json`.
+- **Managed firewall rules** (`http_request_firewall_managed`): `rules/managed.json`, and **rate limiting rules**
+  (`http_ratelimit`): `rules/rate-limits.json`. See "Firewall and rate limiting" below.
 - **TLS**: 1.2 or newer from visitors, and strict certificate checks on origins. The minimum doesn't cover R2
   custom domains: `models.usnewsmap.com` has its own, set to 1.2 on the bucket `usnm-boinc-models` and not in
   Terraform.
@@ -45,6 +47,19 @@ curl -fsS -H @<(printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN") \
 The OCR dashboard's cache rule is known to be in the zone, so the first plan will stop on it until it's
 copied in.
 
+## Firewall and rate limiting
+
+These need the zone to be on the Pro plan, which has the Cloudflare Managed Ruleset and two rate limiting rules.
+
+- The Managed Ruleset only logs so far. Searches are free text, and a search for `union select` could match an
+  injection rule. Before taking out the `log` override, look through the Managed Rules events (Security, Events)
+  for real searches and BOINC pages it would have blocked.
+- The BOINC scheduler and upload handler skip it: their requests are XML and result files, not forms.
+- The Managed Free Ruleset, which every zone runs, is named first, so it keeps blocking while the other one logs.
+- The API already limits each client to 120 requests a minute that reach it (`crates/usnm-api/src/ratelimit.rs`).
+  The edge rule is for floods, and counts cached answers too. The busiest address in the week to 2 January 2027
+  made 278 `/v1` requests in a minute, so the limit is 600. Cloudflare counts per address in each data centre.
+
 ## Running it
 
 The `cloudflare` workflow checks pull requests offline: `terraform fmt`, `validate` and `test`, with the
@@ -72,8 +87,7 @@ State is in the R2 bucket `usnm-tfstate`.
    from GitHub-hosted runners.
    Give it:
    - Zone `usnewsmap.com`: Zone Read, Cache Rules Edit, Config Rules Edit, Zone Settings Edit, Zone WAF
-     Edit (for the managed firewall and rate limiting rules, not in Terraform yet), and the observability
-     permission request tracing needs (Zone Observability Edit)
+     Edit, and the observability permission request tracing needs (Zone Observability Edit)
    - R2: Object Read & Write on `usnm-tfstate` only
 
    Nothing else: in particular no Cloudflare Tunnel permission.
@@ -112,7 +126,6 @@ means reading them from the zone first:
 
 - DNS records (the tunnel CNAMEs, `boinc`, `ocr`, `models`, CAA, SPF, DMARC, DKIM, verification TXT)
 - the other zone settings ([ADR-0027](../../docs/design/adr/0027-onprem-serving-behind-cloudflare.md) decision 3)
-- the redirects (`www` to the apex, `usnm_boinc_models_r2`), the leaked-credential rate-limit rule and the
-  managed WAF settings
+- the redirects (`www` to the apex, `usnm_boinc_models_r2`) and the custom firewall rules
 - R2 buckets, the `usnm-check` D1 database and Turnstile widget
 - Worker routes and custom domains, which are still `wrangler`'s

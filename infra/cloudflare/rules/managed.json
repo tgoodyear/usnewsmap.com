@@ -1,0 +1,29 @@
+[
+  {
+    "ref": "usnm_managed_free",
+    "description": "Cloudflare Managed Free Ruleset, with its own actions, on every request",
+    "expression": "true",
+    "action": "execute",
+    "action_parameters": { "id": "77454fe2d30c4220b5701f6fdfb893ba" },
+    "enabled": true
+  },
+  {
+    "ref": "usnm_boinc_skip_managed",
+    "description": "BOINC scheduler and uploads: skip the rest of the managed rules",
+    "expression": "(http.host eq \"boinc.usnewsmap.com\" and http.request.uri.path in {\"/usnmocr_cgi/cgi\" \"/usnmocr_cgi/file_upload_handler\"})",
+    "action": "skip",
+    "action_parameters": { "ruleset": "current" },
+    "enabled": true
+  },
+  {
+    "ref": "usnm_managed",
+    "description": "Cloudflare Managed Ruleset, log only",
+    "expression": "true",
+    "action": "execute",
+    "action_parameters": {
+      "id": "efb7b8c949ac4650a09736fc376e9aee",
+      "overrides": { "action": "log" }
+    },
+    "enabled": true
+  }
+]
