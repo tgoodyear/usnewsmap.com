@@ -2,6 +2,7 @@
 
 Needs g++ and the pinned BOINC source in BOINC_SOURCE_ROOT. CI fetches it.
 """
+import fcntl
 import importlib.util
 import os
 from pathlib import Path
@@ -81,7 +82,16 @@ MAIN = r"""
 #define main handler_main
 #include "file_upload_handler.cpp"
 #undef main
+#include <sys/syscall.h>
 #include <sys/wait.h>
+// The disk is full after 4 bytes, on request
+extern "C" ssize_t write(int fd, const void* data, size_t size) {
+    static bool full = false;
+    if (!getenv("WRITE_FAILS")) return syscall(SYS_write, fd, data, size);
+    if (full) { errno = ENOSPC; return -1; }
+    full = true;
+    return syscall(SYS_write, fd, data, 4);
+}
 extern "C" int fsync(int fd) {
     struct stat s;
     fstat(fd, &s);
@@ -150,12 +160,13 @@ class UploadSync(unittest.TestCase):
         subprocess.run(["g++", "-std=c++17", "-w", "-o", "handler", "main.cpp"], cwd=self.root, check=True)
         self.file = self.root / "upload/a/result"
 
-    def ask(self, *request, data=b"", fails=None, completed=False):
+    def ask(self, *request, data=b"", fails=None, completed=False, full=False):
         """What the handler did, in order: each sync, then the status it answered."""
-        env = {**os.environ, **({"SYNC_FAILS": fails} if fails else {}), **({"COMPLETED": "1"} if completed else {})}
+        env = {**os.environ, **({"SYNC_FAILS": fails} if fails else {}), **({"COMPLETED": "1"} if completed else {}),
+               **({"WRITE_FAILS": "1"} if full else {})}
         out = subprocess.run(["./handler", *request], cwd=self.root, env=env, input=data,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode()
-        keep = ("sync", "<status>", "<file_size>")
+        keep = ("sync", "<status>", "<file_size>", *(["<message>"] if full else []))
         return [line.strip() for line in out.splitlines() if line.strip().startswith(keep)]
 
     def test_a_file_is_on_disk_before_it_is_confirmed(self):
@@ -167,9 +178,14 @@ class UploadSync(unittest.TestCase):
 
     def test_an_empty_file_is_on_disk_before_it_is_confirmed(self):
         self.build(patched=True)
-        # It has nothing that another upload could change
-        self.assertEqual(self.ask("empty"),
-                         ["sync file 0 unlocked", "sync folder", "sync root", "<status>0</status>"])
+        self.assertEqual(self.ask("empty"), ["sync file 0", "sync folder", "sync root", "<status>0</status>"])
+
+    def test_an_empty_file_is_not_taken_during_an_upload(self):
+        self.build(patched=True)
+        self.ask("empty")
+        with self.file.open("wb") as uploading:
+            fcntl.lockf(uploading, fcntl.LOCK_EX)
+            self.assertEqual(self.ask("empty"), ["<status>1</status>"])
 
     def test_an_upload_that_was_cut_goes_on(self):
         self.build(patched=True)
@@ -188,9 +204,20 @@ class UploadSync(unittest.TestCase):
                                   (("size",), b"")):
                 with self.subTest(fails=fails, request=request[0], sent=len(data)):
                     self.file.write_bytes(b"0123456789")
-                    self.assertEqual(self.ask(*request, data=data, fails=fails)[-2:],
-                                     ["sync file 0", "<status>1</status>"], "the emptying is synced too")
-                    self.assertEqual(self.ask("size")[-1], "<file_size>0</file_size>")
+                    # Only a file that may have lost data is emptied, and the emptying is synced too
+                    last, left = ("sync file 0", b"") if fails == "file" else (f"sync {fails}", b"0123456789")
+                    self.assertEqual(self.ask(*request, data=data, fails=fails)[-2:], [last, "<status>1</status>"])
+                    self.assertEqual(self.file.read_bytes(), left)
+
+    def test_a_full_disk_is_reported_after_a_sync(self):
+        self.build(patched=True)
+        answer = ["<status>1</status>", "<message>can't write file result: No space left on server"]
+        for fails, syncs, left in ((None, ["sync file 4", "sync folder", "sync root"], b"0123"),
+                                   ("file", ["sync file 4", "sync file 0"], b"")):
+            with self.subTest(fails=fails):
+                self.assertEqual(self.ask("upload", "0", "10", data=b"0123456789", fails=fails, full=True),
+                                 [*syncs, *answer])
+                self.assertEqual(self.file.read_bytes(), left)
 
     def test_a_file_that_is_made_read_only_is_synced_first(self):
         self.build(patched=True)
@@ -199,7 +226,9 @@ class UploadSync(unittest.TestCase):
         self.assertTrue(self.file.stat().st_mode & 0o200, "the client can send it again")
         self.assertEqual(self.ask("upload", "0", "10", data=b"0123456789", completed=True)[-1], "<status>0</status>")
         self.assertFalse(self.file.stat().st_mode & 0o200)
-        self.assertEqual(self.ask("size")[-1], "<file_size>10</file_size>")
+        size = self.ask("size")
+        self.assertIn("sync folder", size, "stock BOINC may have made it read-only without a sync")
+        self.assertEqual(size[-1], "<file_size>10</file_size>")
 
     def test_stock_boinc_confirms_without_a_sync(self):
         self.build(patched=False)

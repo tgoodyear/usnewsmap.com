@@ -8,13 +8,14 @@ result is refused, and nobody has the file any more.
 
 So the handler syncs a file and its folders before it confirms the file, and before it tells a client
 the file's size, because a client that hears the full size takes the file as sent. If the sync fails,
-the client gets an error that makes it try again. The file is emptied first: Linux reports a failed
-write once only, so the next sync could succeed without the data. An upload that is cut short is synced
-too, while its writer can still hear of a failed write.
+the client gets an error that makes it try again. If it was the file's own sync that failed, the file is
+emptied first: Linux reports a failed write once only, so the next sync could succeed without the data.
+An upload that is cut short is synced too, while its writer can still hear of a failed write.
 
-To report a size, the handler now locks the file as an upload does, so no upload can change it between
-the sync and the answer. A file that it may not write to was made read-only after its sync
-(fuh_set_completed_permission), so it needs neither.
+To report a size or take an empty file, the handler now locks the file as an upload does, so no upload
+can change it meanwhile. A file that was made read-only (fuh_set_completed_permission) can't be locked
+that way and no upload can change it. It is synced all the same: stock BOINC may have made it read-only
+without a sync.
 """
 from __future__ import annotations
 
@@ -24,14 +25,14 @@ from pathlib import Path
 HELPER_BEFORE = "#define BLOCK_SIZE  (256*1024)\n"
 HELPER = """\
 // A client deletes its copy when we confirm a file, so the file and its name in the
-// folder must be on disk first, and so must the folder, which can be new. If they can't
-// be synced, empty the file: a later sync could succeed without the lost data.
-// fd must be open for writing, and locked.
+// folder must be on disk first, and so must the folder, which can be new. If the file can't
+// be synced, empty it: a later sync could succeed without the lost data.
+// fd must be locked, if it is open for writing.
 //
 static bool on_disk(int fd, const char* path) {
     string dir(path);
     dir.erase(dir.rfind('/') + 1);
-    bool ok = !fsync(fd);
+    bool written = !fsync(fd), ok = written;
     for (const string& d: {dir, dir + ".."}) {
         int dfd = ok ? open(d.c_str(), O_RDONLY|O_DIRECTORY) : -1;
         ok = dfd >= 0 && !fsync(dfd);
@@ -43,7 +44,7 @@ static bool on_disk(int fd, const char* path) {
     log_messages.printf(MSG_CRITICAL,
         "can't sync %s: %s\\n", path, strerror(errno)
     );
-    if (ftruncate(fd, 0) || fsync(fd)) {
+    if (!written && (ftruncate(fd, 0) || fsync(fd))) {
         log_messages.printf(MSG_CRITICAL,
             "can't empty %s: %s\\n", path, strerror(errno)
         );
@@ -64,7 +65,13 @@ EMPTY_DONE = """\
     }
     close(fd);
 """
-# Before the file is made read-only, so that a read-only file is always on disk
+EMPTY_LOCK = """\
+    if (mylockf(fd)) {
+        close(fd);
+        return return_error(ERR_TRANSIENT, "can't lock file %s\\n", name);
+    }
+"""
+# Before the file is made read-only, so that the client can send it again if the sync fails
 UPLOAD_DONE = "    // upload complete; set new file permissions if configured\n"
 WRITE_FAILED = """\
             if (ret < 0) {
@@ -80,7 +87,7 @@ SIZE = "    retval = stat(path, &sbuf);\n    close(fd);\n"
 
 REPLACEMENTS = (
     (HELPER_BEFORE, HELPER + HELPER_BEFORE),
-    (EMPTY_DONE, EMPTY_DONE.replace("    close(fd);\n", SYNC + "    close(fd);\n")),
+    (EMPTY_DONE, EMPTY_DONE.replace("    close(fd);\n", EMPTY_LOCK + SYNC + "    close(fd);\n")),
     (UPLOAD_DONE, SYNC + UPLOAD_DONE),
     (WRITE_FAILED, """\
             if (ret < 0) {
@@ -96,7 +103,7 @@ REPLACEMENTS = (
     if (!writable && errno == EACCES) fd = open(path, O_RDONLY);
 """),
     (SIZE_LOCK, "    if ((pid = writable ? mylockf(fd) : checklockf(fd))) {\n"),
-    (SIZE, SYNC.replace("!on_disk", "writable && !on_disk").replace("name)", "file_name)") + SIZE),
+    (SIZE, SYNC.replace("name)", "file_name)") + SIZE),
 )
 
 
