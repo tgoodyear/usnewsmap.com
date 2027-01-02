@@ -399,6 +399,12 @@ boinc/scripts/native_ocr_parity.py run --manifest pages.json --pages pages --bui
 boinc/scripts/native_ocr_parity.py report --work parity --references loctext --out parity.json
 boinc/scripts/native_ocr_client_test.py --boinc boinc --boinccmd boinccmd --build build \
   --fixture native_fixture --scan page.jpg --language eng --scenario plain --work client
+# a gold unit under a CPU time limit, which suspends the task for a second at a time
+boinc/scripts/run-native-challenge.sh --build build --fixture native_fixture --out unit --unit-only \
+  --prepared boinc/project/challenges/eng-d8cd7279.prepared.json \
+  --mirror boinc/project/challenges/eng-d8cd7279.mirror.json
+boinc/scripts/native_ocr_client_test.py --boinc boinc --boinccmd boinccmd --build build \
+  --unit unit --scenario plain --cpu-limit 99 --work client
 ```
 
 `.github/workflows/boinc-ocr-native.yml` runs the build and the smoke test, checks and stages the build for both apps as a release would (everything but the signatures), and keeps the build as an artifact. It runs on a pull request (called from `ci.yml`), on a manual dispatch and every Monday at about 06:00 US Eastern on `main`. The macOS and Windows jobs keep two caches of Tesseract builds, one of the pinned-source build and one of the stock build, each keyed on the build script, the source and patch locks, the patch files and the tools the runner image supplies (compiler, SDK, Visual Studio, CMake, git; not the image's version). A pull request restores them and saves them when its key is new, and the comparison and every later check still run on what it restored. The Monday run and a manual run never restore a cache: they build Tesseract from the pinned sources on the current image, which is how a changed toolchain shows. After the comparison and the checks pass, they save both builds under those keys if no cache has them, so the first run of a pull request finds a build to restore. `native-challenge-macos.yml` takes a run on `main` of any of these three events, so a Monday run can be challenged like a manual one.
