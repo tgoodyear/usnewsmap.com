@@ -416,6 +416,8 @@ impl Drop for Digests {
 }
 
 /// The identity of a staged input for the scheduling inventory, which never reads its contents.
+/// It leaves out the device number: a network file system gets another one each time it is mounted,
+/// and every collected bundle would then look changed and be collected again.
 #[cfg(unix)]
 fn inventory_identity(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     let input = match File::open(path) {
@@ -427,7 +429,15 @@ fn inventory_identity(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     if !identity.fine() {
         return Ok(None);
     }
-    Ok(Some(serde_json::to_vec(&identity)?))
+    Ok(Some(scheduling_identity(identity)?))
+}
+
+#[cfg(unix)]
+fn scheduling_identity(identity: FileIdentity) -> anyhow::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&FileIdentity {
+        device: 0,
+        ..identity
+    })?)
 }
 
 #[cfg(not(unix))]
@@ -550,7 +560,7 @@ fn fingerprint_input(
     if identity_only {
         if let Some(identity) = inventory_identity(path)? {
             field(hash, b"present");
-            field(hash, b"inventory-identity-v1");
+            field(hash, b"inventory-identity-v2");
             field(hash, &identity);
             return Ok(());
         }
@@ -1085,6 +1095,26 @@ mod tests {
         assert!(inventory_identity(&dir.path().join("missing"))
             .unwrap()
             .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheduling_identity_survives_a_remount() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("page.jpg");
+        std::fs::write(&path, b"staged scientific input").unwrap();
+        let identity = || FileIdentity::of_path(&path).unwrap();
+        let kept = inventory_identity(&path).unwrap().unwrap();
+        let remounted = FileIdentity {
+            device: identity().device + 1,
+            ..identity()
+        };
+        assert_eq!(scheduling_identity(remounted).unwrap(), kept);
+        let other_file = FileIdentity {
+            inode: identity().inode + 1,
+            ..identity()
+        };
+        assert_ne!(scheduling_identity(other_file).unwrap(), kept);
     }
 
     #[cfg(unix)]
