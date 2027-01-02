@@ -33,6 +33,10 @@ updates:
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
     groups:
+      # The deck.gl packages require each other at the same version, so an
+      # update of only one can't be installed.
+      deck-gl:
+        patterns: ["@deck.gl/*"]
       npm-minor:
         update-types: [minor, patch]
   - package-ecosystem: pip

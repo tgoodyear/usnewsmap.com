@@ -9,7 +9,7 @@ import "maplibre-gl/dist/maplibre-gl.css";
 // MapLibre finds its worker relative to its own module at runtime, which a
 // bundler can't follow; bundle the worker explicitly and hand it the URL.
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
-import { MapboxOverlay } from "@deck.gl/mapbox";
+import { MapLibreOverlay } from "@deck.gl/maplibre";
 import { ScatterplotLayer } from "@deck.gl/layers";
 import { HeatmapLayer } from "@deck.gl/aggregation-layers";
 import type { Layer, Norm } from "../state/url";
@@ -119,7 +119,7 @@ export default function MapView(props: Props) {
   const nativeStates = useRef<StatesMapLayer | null>(null);
   const container = useRef<HTMLDivElement>(null);
   const map = useRef<MapLibreMap | null>(null);
-  const overlay = useRef<MapboxOverlay | null>(null);
+  const overlay = useRef<MapLibreOverlay | null>(null);
   // Set while the map moves to match the URL, so that move isn't written back.
   const syncing = useRef(false);
   const tooltip = useRef<HTMLDivElement>(null);
@@ -390,9 +390,9 @@ export default function MapView(props: Props) {
       // Direct States entry needs only MapLibre. Don't initialize a second
       // WebGL device and compile unused deck pipelines until another layer needs it.
       if (layer === "states" && norm === "raw") return;
-      // Overlaid, not interleaved: deck.gl 9.4's interleaved mode reads
-      // MapLibre internals that changed in MapLibre 6.
-      o = new MapboxOverlay({
+      // Overlaid, not interleaved: deck.gl 9.4's interleaved mode read
+      // MapLibre internals that changed in MapLibre 6. Not tried with 10.
+      o = new MapLibreOverlay({
         id: "search-overlay",
         interleaved: false,
         layers: [],
