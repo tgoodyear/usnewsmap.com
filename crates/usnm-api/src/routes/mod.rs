@@ -415,7 +415,8 @@ where
     F: Future<Output = Result<(T, bool), ApiError>> + Send + 'static,
     T: Serialize + Send + 'static,
 {
-    let wait = (!job.warm_up).then(|| Instant::now() + visitor_wait(state));
+    let asked = Instant::now();
+    let wait = (!job.warm_up).then(|| asked + visitor_wait(state));
     let persistent = state
         .responses
         .clone()
@@ -437,7 +438,8 @@ where
             }
             // Keeps the computation from being abandoned while this waits.
             // One being abandoned right now is gone in a moment: ask again.
-            let Some(_watching) = entry.interest.watch() else {
+            let reader = (!job.warm_up && job.asker == Asker::Reader).then_some(asked);
+            let Some(_watching) = entry.interest.watch(reader) else {
                 return Ok((computing(serving, None), None));
             };
             let result = match wait {
@@ -495,7 +497,9 @@ where
         // Do not join a visitor's flight: it might only be reading Blob.
         // Keep the old body available while warming the backend, and leave
         // it intact if the refresh fails or is cancelled.
-        let made = produce(state, job, &Spot::new(job.asker), persistent, compute).await?;
+        let interest = Interest::new(job.asker, state.config.abandon_after);
+        let spot = Spot::new(job.asker);
+        let made = produce(state, job, &spot, &interest, persistent, compute).await?;
         if made.keep {
             state.cache.insert(key.to_owned(), made.body.clone()).await;
         }
@@ -504,6 +508,7 @@ where
     let flights = &state.flights;
     let join = |entry: &Entry| {
         if job.search && !job.warm_up && job.asker == Asker::Reader {
+            entry.interest.reader_asked();
             flights.asked_by_reader(&entry.spot);
         }
     };
@@ -564,7 +569,7 @@ where
     T: Serialize + Send + 'static,
 {
     let state = state.clone();
-    let interest = Interest::new();
+    let interest = Interest::new(job.asker, state.config.abandon_after);
     let watched = interest.clone();
     let spot = Arc::new(Spot::new(job.asker));
     let place = spot.clone();
@@ -574,7 +579,7 @@ where
             key,
         };
         let started = Instant::now();
-        let work = produce(&state, job, &place, persistent, compute);
+        let work = produce(&state, job, &place, &watched, persistent, compute);
         let after = state.config.abandon_after;
         let abandoned = async {
             if job.warm_up {
@@ -583,7 +588,7 @@ where
             let tick = (after / 4).clamp(Duration::from_millis(10), Duration::from_secs(1));
             loop {
                 tokio::time::sleep(tick).await;
-                if watched.abandon_if_idle(after) {
+                if watched.abandon_if_idle() {
                     return;
                 }
             }
@@ -612,7 +617,7 @@ where
             drop(landing);
         }
         if !job.warm_up && job.search {
-            let slow = place.slow_for(started, visitor_wait(&state), outcome == "busy");
+            let slow = watched.slow_for(started, visitor_wait(&state), outcome == "busy");
             if let Some(asker) = slow {
                 state.metrics.slow_search(job.endpoint, asker, outcome);
             }
@@ -653,6 +658,7 @@ async fn produce<F, T>(
     state: &AppState,
     job: Job,
     spot: &Spot,
+    interest: &Interest,
     persistent: Option<(Arc<dyn ObjectStore>, String)>,
     compute: F,
 ) -> Result<Made, ApiError>
@@ -693,9 +699,14 @@ where
     let slot = slot.await;
     if job.search && !job.warm_up {
         let got = !matches!(slot, Err(ApiError::Busy));
-        state
-            .metrics
-            .queue_wait(job.endpoint, spot.asker(), spot.since().elapsed(), got);
+        // A reader's wait counts from that reader's request, whichever
+        // queue the search waited in.
+        let queued = spot.queued_for();
+        let (asker, waited) = match interest.readers_wait() {
+            Some(wait) => (Asker::Reader, wait.min(queued)),
+            None => (Asker::Agent, queued),
+        };
+        state.metrics.queue_wait(job.endpoint, asker, waited, got);
     }
     let _slot = slot?;
     let started = Instant::now();

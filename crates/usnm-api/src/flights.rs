@@ -82,26 +82,25 @@ pub(crate) struct Spot(Mutex<Turn>);
 
 struct Turn {
     asker: Asker,
-    /// It has asked for a slot, so from here on only its ticket says
-    /// whether it is still waiting.
-    asked: bool,
+    /// When it asked for a slot. From then on only its ticket says whether
+    /// it is still waiting.
+    asked: Option<Instant>,
+    /// A reader wanted it before it asked for one.
+    reader_wants: bool,
     /// Its place in the queue while it waits there.
     ticket: Option<u64>,
     /// Since when it has waited as what it is now.
     since: Instant,
-    /// When a reader first asked for it, whoever's slot it runs in.
-    reader_since: Option<Instant>,
 }
 
 impl Spot {
     pub(crate) fn new(asker: Asker) -> Self {
-        let now = Instant::now();
         Self(Mutex::new(Turn {
             asker,
-            asked: false,
+            asked: None,
+            reader_wants: false,
             ticket: None,
-            since: now,
-            reader_since: (asker == Asker::Reader).then_some(now),
+            since: Instant::now(),
         }))
     }
 
@@ -121,14 +120,128 @@ impl Spot {
         self.turn().since
     }
 
+    /// How long ago it asked for a slot, whoever it was for then.
+    pub(crate) fn queued_for(&self) -> Duration {
+        self.turn().asked.map_or(Duration::ZERO, |at| at.elapsed())
+    }
+}
+
+/// How many requests wait on a computation, and since when none has; and how
+/// long readers among them have waited, whoever's slot it runs in.
+pub(crate) struct Interest {
+    waiting: Mutex<Waiting>,
+    /// How long after its last request someone may still ask again.
+    grace: Duration,
+}
+
+struct Waiting {
+    waiters: usize,
+    last_left: Instant,
+    /// Abandoned: no request may wait on it any more.
+    closed: bool,
+    /// When each reader's request waiting now was made.
+    readers: Vec<Instant>,
+    /// The longest a reader's request that has left had waited.
+    longest: Duration,
+    /// Readers asking again and again count as one wait.
+    visit: Option<Visit>,
+}
+
+/// Readers waiting or asking again within the grace time, without a break.
+struct Visit {
+    since: Instant,
+    last_seen: Instant,
+}
+
+impl Waiting {
+    /// How long readers have been waiting or asking again until now.
+    fn visit(&self, grace: Duration) -> Option<Duration> {
+        self.visit
+            .as_ref()
+            .filter(|v| !self.readers.is_empty() || v.last_seen.elapsed() < grace)
+            .map(|v| v.since.elapsed())
+    }
+
+    fn reader_asked(&mut self, at: Instant, grace: Duration) {
+        let going_on = self.visit(grace).is_some();
+        let since = match &self.visit {
+            Some(v) if going_on => v.since.min(at),
+            _ => at,
+        };
+        self.visit = Some(Visit {
+            since,
+            last_seen: Instant::now(),
+        });
+    }
+}
+
+impl Interest {
+    /// For a computation `asker` starts now.
+    pub(crate) fn new(asker: Asker, grace: Duration) -> Arc<Self> {
+        let now = Instant::now();
+        Arc::new(Self {
+            waiting: Mutex::new(Waiting {
+                waiters: 0,
+                last_left: now,
+                closed: false,
+                readers: Vec::new(),
+                longest: Duration::ZERO,
+                visit: (asker == Asker::Reader).then_some(Visit {
+                    since: now,
+                    last_seen: now,
+                }),
+            }),
+            grace,
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Count a request as waiting until the guard drops, a reader's from
+    /// `reader`, when it was made; `None` if the computation has been
+    /// abandoned (the request should ask again).
+    pub(crate) fn watch(self: &Arc<Self>, reader: Option<Instant>) -> Option<Watching> {
+        let mut w = self.lock();
+        if w.closed {
+            return None;
+        }
+        w.waiters += 1;
+        if let Some(at) = reader {
+            w.reader_asked(at, self.grace);
+            w.readers.push(at);
+        }
+        Some(Watching {
+            interest: self.clone(),
+            reader,
+        })
+    }
+
+    /// A reader asks for the computation now and is about to wait on it.
+    pub(crate) fn reader_asked(&self) {
+        self.lock().reader_asked(Instant::now(), self.grace);
+    }
+
+    /// How long readers have waited for the computation, asking again
+    /// included; `None` when no reader wants it now.
+    pub(crate) fn readers_wait(&self) -> Option<Duration> {
+        self.lock().visit(self.grace)
+    }
+
     /// Who a search that began at `started` and has now ended was slow for,
-    /// if anyone: a reader once one has waited for it for `wait`, counted
-    /// from that reader's own request, else an agent if the whole search
-    /// took that long. A search that got no slot (`busy`) is slow for
-    /// whoever asked.
+    /// if anyone: a reader when one's request waited for `wait`, else an
+    /// agent if the whole search took that long. A search that got no slot
+    /// (`busy`) is slow for a reader if one still wants it, else for an
+    /// agent.
     pub(crate) fn slow_for(&self, started: Instant, wait: Duration, busy: bool) -> Option<Asker> {
-        let reader = self.turn().reader_since;
-        if reader.is_some_and(|since| busy || since.elapsed() >= wait) {
+        let w = self.lock();
+        let waited = w
+            .readers
+            .iter()
+            .map(|at| at.elapsed())
+            .fold(w.longest, Duration::max);
+        if waited >= wait || (busy && w.visit(self.grace).is_some()) {
             Some(Asker::Reader)
         } else if busy || started.elapsed() >= wait {
             Some(Asker::Agent)
@@ -136,48 +249,14 @@ impl Spot {
             None
         }
     }
-}
 
-/// How many requests wait on a computation, and since when none has.
-pub(crate) struct Interest(Mutex<Waiting>);
-
-struct Waiting {
-    waiters: usize,
-    last_left: Instant,
-    /// Abandoned: no request may wait on it any more.
-    closed: bool,
-}
-
-impl Interest {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self(Mutex::new(Waiting {
-            waiters: 0,
-            last_left: Instant::now(),
-            closed: false,
-        })))
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Waiting> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Count a request as waiting until the guard drops; `None` if the
-    /// computation has been abandoned (the request should ask again).
-    pub(crate) fn watch(self: &Arc<Self>) -> Option<Watching> {
+    /// If nobody has waited on the computation for the grace time, close it
+    /// to new waiters and say so. One lock covers the check and the close,
+    /// so a request can't start waiting on a computation that is being
+    /// cancelled.
+    pub(crate) fn abandon_if_idle(&self) -> bool {
         let mut w = self.lock();
-        if w.closed {
-            return None;
-        }
-        w.waiters += 1;
-        Some(Watching(self.clone()))
-    }
-
-    /// If nobody has waited on the computation for `after`, close it to new
-    /// waiters and say so. One lock covers the check and the close, so a
-    /// request can't start waiting on a computation that is being cancelled.
-    pub(crate) fn abandon_if_idle(&self, after: Duration) -> bool {
-        let mut w = self.lock();
-        if w.waiters == 0 && w.last_left.elapsed() >= after {
+        if w.waiters == 0 && w.last_left.elapsed() >= self.grace {
             w.closed = true;
         }
         w.closed
@@ -185,13 +264,27 @@ impl Interest {
 }
 
 /// One request waiting on a computation (see [`Interest::watch`]).
-pub(crate) struct Watching(Arc<Interest>);
+pub(crate) struct Watching {
+    interest: Arc<Interest>,
+    reader: Option<Instant>,
+}
 
 impl Drop for Watching {
     fn drop(&mut self) {
-        let mut w = self.0.lock();
+        let mut w = self.interest.lock();
+        let now = Instant::now();
         w.waiters -= 1;
-        w.last_left = Instant::now();
+        w.last_left = now;
+        let Some(at) = self.reader else {
+            return;
+        };
+        if let Some(i) = w.readers.iter().position(|r| *r == at) {
+            w.readers.swap_remove(i);
+        }
+        w.longest = w.longest.max(now - at);
+        if let Some(visit) = &mut w.visit {
+            visit.last_seen = now;
+        }
     }
 }
 
@@ -324,8 +417,14 @@ impl Flights {
         let handed = {
             let mut slots = self.slots();
             let mut turn = spot.turn();
-            turn.asked = true;
-            turn.since = Instant::now();
+            let now = Instant::now();
+            turn.asked = Some(now);
+            turn.since = now;
+            // A full readers' queue leaves it an agent's, with a place in
+            // the agents' queue if there is one.
+            if turn.reader_wants && (slots.free > 0 || slots.readers.len() < self.max_queue) {
+                turn.asker = Asker::Reader;
+            }
             let asker = turn.asker;
             // A slot is free only while no reader waits (`hand_on`).
             let now = slots.free > 0
@@ -380,12 +479,11 @@ impl Flights {
     pub(crate) fn asked_by_reader(&self, spot: &Spot) {
         let mut slots = self.slots();
         let mut turn = spot.turn();
-        turn.reader_since.get_or_insert_with(Instant::now);
         if turn.asker == Asker::Reader {
             return;
         }
-        if !turn.asked {
-            turn.asker = Asker::Reader;
+        if turn.asked.is_none() {
+            turn.reader_wants = true;
             return;
         }
         if slots.free == 0 && slots.readers.len() >= self.max_queue {
@@ -798,33 +896,101 @@ mod tests {
         assert_eq!(flights.queued(), 0);
     }
 
+    #[tokio::test]
+    async fn a_search_a_reader_asks_for_early_stays_an_agents_when_readers_queue_is_full() {
+        let flights = Flights::new(1, 1, 1);
+        let held = flights.slot(&reader()).await.unwrap();
+        let (person, spot) = (reader(), agent());
+        let first = wait_for_slot!(flights, &person);
+        flights.asked_by_reader(&spot);
+        let wait = wait_for_slot!(flights, &spot);
+        assert_eq!(spot.asker(), Asker::Agent);
+        drop(held);
+        drop(first.await.unwrap());
+        drop(wait.await.unwrap());
+        assert_eq!(flights.free_slots(), 1);
+    }
+
+    const WAIT: Duration = Duration::from_secs(60);
+    const GRACE: Duration = Duration::from_secs(15);
+
+    async fn pass(secs: u64) {
+        tokio::time::advance(Duration::from_secs(secs)).await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_search_is_slow_for_a_reader_from_when_the_reader_asked() {
-        let flights = Flights::new(2, 8, 2);
-        let wait = Duration::from_secs(10);
         let started = Instant::now();
-        let (running, alone) = (agent(), agent());
-        let _first = flights.slot(&running).await.unwrap();
-        let queued = agent();
-        let _queued = wait_for_slot!(flights, &queued);
-        tokio::time::advance(Duration::from_secs(8)).await;
-        assert_eq!(running.slow_for(started, wait, false), None);
-        flights.asked_by_reader(&running);
-        flights.asked_by_reader(&queued);
-        tokio::time::advance(Duration::from_secs(3)).await;
-        // 11 s in all, but the reader has waited for 3 s only.
-        for spot in [&running, &queued, &alone] {
-            assert_eq!(spot.slow_for(started, wait, false), Some(Asker::Agent));
-        }
-        assert_eq!(running.slow_for(started, wait, true), Some(Asker::Reader));
-        assert_eq!(alone.slow_for(started, wait, true), Some(Asker::Agent));
-        // Asking again doesn't start the reader's wait anew.
-        flights.asked_by_reader(&running);
-        tokio::time::advance(Duration::from_secs(7)).await;
-        assert_eq!(running.asker(), Asker::Agent, "it kept the agent's slot");
-        for spot in [&running, &queued] {
-            assert_eq!(spot.slow_for(started, wait, false), Some(Asker::Reader));
-        }
-        assert_eq!(alone.slow_for(started, wait, false), Some(Asker::Agent));
+        let interest = Interest::new(Asker::Agent, GRACE);
+        let _program = interest.watch(None).unwrap();
+        pass(50).await;
+        assert_eq!(interest.slow_for(started, WAIT, false), None);
+        assert_eq!(interest.slow_for(started, WAIT, true), Some(Asker::Agent));
+        assert_eq!(interest.readers_wait(), None);
+        let person = interest.watch(Some(Instant::now())).unwrap();
+        pass(20).await;
+        // 70 s in all, but the reader has waited for 20 s only.
+        assert_eq!(interest.slow_for(started, WAIT, false), Some(Asker::Agent));
+        assert_eq!(interest.slow_for(started, WAIT, true), Some(Asker::Reader));
+        assert_eq!(interest.readers_wait(), Some(Duration::from_secs(20)));
+        pass(40).await;
+        assert_eq!(interest.slow_for(started, WAIT, false), Some(Asker::Reader));
+        // It stays so after that reader has gone.
+        drop(person);
+        pass(100).await;
+        assert_eq!(interest.slow_for(started, WAIT, false), Some(Asker::Reader));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_who_left_early_doesnt_count() {
+        let started = Instant::now();
+        let interest = Interest::new(Asker::Agent, GRACE);
+        let _program = interest.watch(None).unwrap();
+        let person = interest.watch(Some(Instant::now())).unwrap();
+        pass(50).await;
+        drop(person);
+        pass(14).await;
+        assert_eq!(interest.slow_for(started, WAIT, false), Some(Asker::Agent));
+        // The reader may still ask again.
+        assert_eq!(interest.slow_for(started, WAIT, true), Some(Asker::Reader));
+        pass(1).await;
+        assert_eq!(interest.slow_for(started, WAIT, true), Some(Asker::Agent));
+        assert_eq!(interest.readers_wait(), None);
+        // The next reader's wait is its own.
+        let _next = interest.watch(Some(Instant::now())).unwrap();
+        pass(5).await;
+        assert_eq!(interest.readers_wait(), Some(Duration::from_secs(5)));
+        assert_eq!(interest.slow_for(started, WAIT, false), Some(Asker::Agent));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_asking_again_goes_on_with_the_same_wait() {
+        let interest = Interest::new(Asker::Reader, GRACE);
+        let first = interest.watch(Some(Instant::now())).unwrap();
+        pass(60).await;
+        drop(first);
+        pass(2).await;
+        assert_eq!(interest.readers_wait(), Some(Duration::from_secs(62)));
+        interest.reader_asked();
+        pass(14).await;
+        assert_eq!(interest.readers_wait(), Some(Duration::from_secs(76)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_wait_is_counted_from_the_first_request_for_a_slot() {
+        let flights = Flights::new(1, 1, 2);
+        let _held = flights.slot(&reader()).await.unwrap();
+        let (wanted, person) = (agent(), reader());
+        assert_eq!(wanted.queued_for(), Duration::ZERO);
+        let _wait = wait_for_slot!(flights, &wanted);
+        let first = wait_for_slot!(flights, &person);
+        pass(8).await;
+        // No room among the readers yet, then there is.
+        flights.asked_by_reader(&wanted);
+        drop(first);
+        pass(4).await;
+        flights.asked_by_reader(&wanted);
+        assert_eq!(wanted.asker(), Asker::Reader);
+        assert_eq!(wanted.queued_for(), Duration::from_secs(12));
     }
 }
