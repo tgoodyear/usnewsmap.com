@@ -69,8 +69,9 @@ State is in the R2 bucket `usnm-tfstate`.
 2. Create the account API token `usnm-terraform` with an expiry and no client IP condition, since it's used
    from GitHub-hosted runners.
    Give it:
-   - Zone `usnewsmap.com`: Zone Read, Cache Rules Edit, Config Rules Edit, Zone Settings Edit, and the
-     observability permission request tracing needs (Zone Observability Edit)
+   - Zone `usnewsmap.com`: Zone Read, Cache Rules Edit, Config Rules Edit, Zone Settings Edit, Zone WAF
+     Edit (for the managed firewall and rate limiting rules, not in Terraform yet), and the observability
+     permission request tracing needs (Zone Observability Edit)
    - R2: Object Read & Write on `usnm-tfstate` only
 
    Nothing else: in particular no Cloudflare Tunnel permission.
