@@ -21,10 +21,18 @@ locals {
     [jsondecode(file("${local.serving}/azure-proxy-config-rule.json"))],
   )
 
+  # Managed firewall rules, in order: a skip rule passes over only the rules after it. Rate limiting rules: the
+  # Pro plan allows two. README.md, "Firewall and rate limiting".
+  managed_rules    = jsondecode(file("${path.module}/rules/managed.json"))
+  rate_limit_rules = jsondecode(file("${path.module}/rules/rate-limits.json"))
+
+  # The phases managed here.
+  phases = ["http_config_settings", "http_ratelimit", "http_request_cache_settings", "http_request_firewall_managed"]
+
   # The zone's phase entrypoint rulesets as they are now, by phase.
   entrypoints = {
     for r in data.cloudflare_rulesets.zone.rulesets : r.phase => r
-    if r.kind == "zone" && contains(["http_request_cache_settings", "http_config_settings"], r.phase)
+    if r.kind == "zone" && contains(local.phases, r.phase)
   }
 }
 
@@ -56,6 +64,24 @@ module "config_entrypoint" {
   file       = "infra/cloudflare/rules/config-other.json"
 }
 
+module "managed_entrypoint" {
+  source     = "./modules/entrypoint"
+  phase      = "http_request_firewall_managed"
+  entrypoint = try(local.entrypoints.http_request_firewall_managed, null)
+  refs       = local.managed_rules[*].ref
+  live_refs  = try(data.cloudflare_ruleset.live["http_request_firewall_managed"].rules[*].ref, [])
+  file       = "infra/cloudflare/rules/managed.json"
+}
+
+module "rate_limit_entrypoint" {
+  source     = "./modules/entrypoint"
+  phase      = "http_ratelimit"
+  entrypoint = try(local.entrypoints.http_ratelimit, null)
+  refs       = local.rate_limit_rules[*].ref
+  live_refs  = try(data.cloudflare_ruleset.live["http_ratelimit"].rules[*].ref, [])
+  file       = "infra/cloudflare/rules/rate-limits.json"
+}
+
 resource "cloudflare_ruleset" "cache" {
   zone_id = local.zone_id
   name    = module.cache_entrypoint.name
@@ -76,6 +102,28 @@ resource "cloudflare_ruleset" "config" {
 
   # Not before the guard has checked the live rules.
   depends_on = [module.config_entrypoint]
+}
+
+resource "cloudflare_ruleset" "managed" {
+  zone_id = local.zone_id
+  name    = module.managed_entrypoint.name
+  kind    = "zone"
+  phase   = "http_request_firewall_managed"
+  rules   = local.managed_rules
+
+  # Not before the guard has checked the live rules.
+  depends_on = [module.managed_entrypoint]
+}
+
+resource "cloudflare_ruleset" "rate_limit" {
+  zone_id = local.zone_id
+  name    = module.rate_limit_entrypoint.name
+  kind    = "zone"
+  phase   = "http_ratelimit"
+  rules   = local.rate_limit_rules
+
+  # Not before the guard has checked the live rules.
+  depends_on = [module.rate_limit_entrypoint]
 }
 
 # Request tracing stays off: traces would carry the search words in the query string
