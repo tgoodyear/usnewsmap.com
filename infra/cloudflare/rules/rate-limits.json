@@ -15,7 +15,7 @@
   {
     "ref": "usnm_api_flood",
     "description": "API: block an address for a minute after 600 requests in a minute, cached answers included",
-    "expression": "(http.host in {\"usnewsmap.com\" \"api.usnewsmap.com\"} and (starts_with(http.request.uri.path, \"/v1/\") or starts_with(http.request.uri.path, \"/api/v1/\") or http.request.uri.path eq \"/mcp\"))",
+    "expression": "(http.host in {\"usnewsmap.com\" \"api.usnewsmap.com\"} and (starts_with(http.request.uri.path, \"/v1/\") or starts_with(http.request.uri.path, \"/api/v1/\") or http.request.uri.path in {\"/mcp\" \"/mcp/\"}))",
     "action": "block",
     "ratelimit": {
       "characteristics": ["ip.src", "cf.colo.id"],
