@@ -220,6 +220,11 @@ const SERVER_PORTS: std::ops::Range<u16> = 20_000..32_000;
 /// own range could go to another program first, and that program's answer to `/health` would pass
 /// for the server's.
 fn free_port() -> anyhow::Result<u16> {
+    free_port_if(|port| TcpListener::bind(("127.0.0.1", port)).is_ok())
+}
+
+/// One of [`SERVER_PORTS`] that `is_free` accepts, or any port from the system after 100 refusals.
+fn free_port_if(mut is_free: impl FnMut(u16) -> bool) -> anyhow::Result<u16> {
     use std::hash::{BuildHasher as _, Hasher as _};
     for _ in 0..100 {
         // Every `RandomState` has its own keys: random enough for two tasks to differ.
@@ -227,7 +232,7 @@ fn free_port() -> anyhow::Result<u16> {
             .build_hasher()
             .finish();
         let port = SERVER_PORTS.start + (random % SERVER_PORTS.len() as u64) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        if is_free(port) {
             return Ok(port);
         }
     }
@@ -1038,7 +1043,16 @@ impl Server {
                 bail!("boinc control requested exit ({reason})");
             }
             let step_start = Instant::now();
+            let healthy = matches!(
+                http_request(port, "GET", "/health", None, &until(Duration::from_secs(2))),
+                Ok((200, _))
+            );
+            // Looked at after the answer: with the server gone, another program on its port gave it.
             if let Some(status) = shutdown::try_reap(&mut srv.child)? {
+                control.set_child_pgid(None);
+                if !control.is_suspended() {
+                    *active_elapsed += step_start.elapsed();
+                }
                 let log_tail = std::fs::read_to_string(&srv.log_path).unwrap_or_default();
                 if port_was_taken(&log_tail) {
                     return Err(PortTaken {
@@ -1049,14 +1063,8 @@ impl Server {
                 }
                 bail!(exited_before_ready(status.code(), status, &log_tail));
             }
-            if let Ok((200, _)) =
-                http_request(port, "GET", "/health", None, &until(Duration::from_secs(2)))
-            {
-                // Not the answer of another program on the port of a server that has ended.
-                if shutdown::try_reap(&mut srv.child)?.is_none() {
-                    return Ok((srv, ms(started)));
-                }
-                continue;
+            if healthy {
+                return Ok((srv, ms(started)));
             }
             if *active_elapsed > load_deadline {
                 let log_tail = std::fs::read_to_string(&srv.log_path).unwrap_or_default();
@@ -1640,10 +1648,112 @@ mod completion_tests {
     }
 
     #[test]
-    fn a_server_port_is_never_one_the_system_hands_out() {
-        let ports: std::collections::HashSet<u16> = (0..20).map(|_| free_port().unwrap()).collect();
+    fn a_server_port_is_below_the_ones_the_system_hands_out() {
+        let ports: std::collections::HashSet<u16> =
+            (0..20).map(|_| free_port_if(|_| true).unwrap()).collect();
         assert!(ports.iter().all(|p| SERVER_PORTS.contains(p)), "{ports:?}");
         assert!(ports.len() > 10, "{ports:?}");
+
+        let mut asked = Vec::new();
+        let port = free_port_if(|p| {
+            asked.push(p);
+            asked.len() == 3
+        });
+        assert_eq!((asked.len(), port.unwrap()), (3, asked[2]));
+    }
+
+    #[test]
+    fn with_no_preferred_port_free_the_system_picks_one() {
+        let mut asked = 0;
+        let port = free_port_if(|_| {
+            asked += 1;
+            false
+        });
+        assert_eq!(asked, 100);
+        assert_ne!(port.unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    fn no_gpu() -> GpuState {
+        GpuState {
+            cuda_device: None,
+            vulkan_device: None,
+            free_mb: None,
+            used_before_mb: None,
+            use_gpu: false,
+            partial_offload: false,
+            cpu_projector: false,
+            nvidia_2b: false,
+            device_label: "cpu".into(),
+            probe_error: None,
+            probe_timed_out: false,
+            driver_missing: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_programs_health_answer_does_not_pass_for_a_server_that_ended() {
+        use std::io::{Read as _, Write as _};
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path();
+        let bin = work.join("llama-server");
+        // Runs until the other program has its request, then ends.
+        usnm_test_support::write_executable(
+            &bin,
+            "#!/bin/sh\necho $$ > \"$0.tmp\"\nmv \"$0.tmp\" \"$0.pid\"\n\
+             while [ ! -e \"$0.end\" ]; do sleep 0.02; done\nexit 23\n",
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (pid_file, end_file) = (work.join("llama-server.pid"), work.join("llama-server.end"));
+        let other = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+            let pid = loop {
+                match std::fs::read_to_string(&pid_file) {
+                    Ok(pid) => break pid.trim().to_owned(),
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            };
+            std::fs::write(&end_file, "").unwrap();
+            // Ended: a zombie until the app looks, or gone if the app has looked already.
+            loop {
+                let ps = std::process::Command::new("ps")
+                    .args(["-o", "stat=", "-p", &pid])
+                    .output()
+                    .unwrap();
+                let state = String::from_utf8_lossy(&ps.stdout).trim().to_owned();
+                if state.is_empty() || state.starts_with('Z') {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        });
+        let mut active = Duration::ZERO;
+        let started = Server::start_on(
+            port,
+            &mut active,
+            work,
+            &bin,
+            &work.join("model.gguf"),
+            &work.join("mmproj.gguf"),
+            &no_gpu(),
+            1,
+            Duration::from_secs(30),
+            None,
+            4096,
+            1,
+            &BoincControl::start(work),
+        );
+        other.join().unwrap();
+        let Err(error) = started else {
+            panic!("the other program's answer must not count");
+        };
+        assert!(error.to_string().contains("before ready"), "{error:#}");
+        assert!(active > Duration::ZERO);
     }
 
     #[cfg(unix)]
@@ -1740,20 +1850,7 @@ mod completion_tests {
         )
         .unwrap();
         let control = BoincControl::start(work);
-        let gpu = GpuState {
-            cuda_device: None,
-            vulkan_device: None,
-            free_mb: None,
-            used_before_mb: None,
-            use_gpu: false,
-            partial_offload: false,
-            cpu_projector: false,
-            nvidia_2b: false,
-            device_label: "cpu".into(),
-            probe_error: None,
-            probe_timed_out: false,
-            driver_missing: false,
-        };
+        let gpu = no_gpu();
         // The time a failed launch used is not given back to the next one, so the attempts stop
         // short of PORT_ATTEMPTS; a budget large enough for all of them allows every attempt.
         for (budget, enough) in [
