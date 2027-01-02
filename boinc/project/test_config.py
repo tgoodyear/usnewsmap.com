@@ -328,6 +328,27 @@ class DaemonConfig(unittest.TestCase):
         # mt takes batch-2 units only, so the scheduler cannot send it a batch-108 or batch-8 unit it would refuse.
         self.assertEqual((plans["mt"].findtext("min_batch"), plans["mt"].findtext("max_batch")), ("2", "2"))
 
+    def test_the_cuda_class_leaves_out_systems_its_program_cannot_start_on(self):
+        # The Linux CUDA program needs glibc 2.38; BOINC matches os_regex against the client's os_version.
+        root = Path(__file__).parent
+        plans = {p.findtext("name"): p for p in ET.parse(root / "plan_class_spec.xml").findall("plan_class")}
+        rule = plans["nvidia_cuda_8b"].findtext("os_regex")
+        for version, admitted in (
+                ("Linux Mint 21.3 [6.8.0-163-generic|libc 2.35]", False),
+                ("Linux Mint 21.3 [6.8.0-163-generic|libc  2.35]", False),
+                ("Debian GNU/Linux 12 (bookworm) [6.1.0-38-amd64|libc 2.36]", False),
+                ("Fedora Linux 38 [6.14.0|libc 2.37]", False),
+                ("Fedora Linux 39 [6.14.0|libc 2.38]", True),
+                ("Ubuntu 24.04.2 LTS [6.8.0-50-generic|libc  2.39]", True),
+                ("Ubuntu 26.04.1 LTS [7.0.0-14-generic|libc 2.43]", True),
+                ("Professional x64 Edition, (10.00.19045.00)", True),
+                ("Core x64 Edition, (10.00.26300.00)", True),
+                ("Core x64 Edition, (06.03.9600.00)", False)):
+            with self.subTest(version=version):
+                self.assertEqual(re.search(rule, version) is not None, admitted)
+        # Vulkan stays open to the systems left out here.
+        self.assertIsNone(plans["nvidia_vulkan_8b"].find("os_regex"))
+
     def test_the_xiaomi_cpu_class_is_closed_and_alone_in_batch_110(self):
         # #1776: a CPU reading and a GPU reading of one unit are never paired, so the CPU has its own batch.
         root = Path(__file__).parent

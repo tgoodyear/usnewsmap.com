@@ -166,6 +166,10 @@
         <max_wu_id>1</max_wu_id>
         <gpu_type>nvidia</gpu_type>
         <cuda/>
+        <!-- The Linux CUDA program needs glibc 2.38 (the Vulkan one needs 2.34). On an older system it ends
+             before it reads anything, so that computer stays on Vulkan. Linux clients report "libc 2.39",
+             Windows 10 and 11 report "(10.00.26300.00)". -->
+        <os_regex>(\(1[0-9]\.[0-9]+\.|libc +2\.(3[89]|[4-9][0-9]))</os_regex>
         <!-- Native apps do not require a container runtime. -->
         <min_core_client_version>80211</min_core_client_version>
         <min_cuda_version>12040</min_cuda_version>
