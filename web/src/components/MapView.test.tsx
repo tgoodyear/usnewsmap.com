@@ -71,8 +71,8 @@ vi.mock("./StatesMapLayer", () => ({
     }
   },
 }));
-vi.mock("@deck.gl/mapbox", () => ({
-  MapboxOverlay: class {
+vi.mock("@deck.gl/maplibre", () => ({
+  MapLibreOverlay: class {
     constructor(props: { onAfterRender: () => void }) {
       afterRender.push(props.onAfterRender);
     }

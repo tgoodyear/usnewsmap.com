@@ -22,10 +22,10 @@
     "e2e": "playwright test"
   },
   "dependencies": {
-    "@deck.gl/aggregation-layers": "9.4.3",
-    "@deck.gl/core": "9.4.3",
-    "@deck.gl/layers": "9.4.3",
-    "@deck.gl/mapbox": "9.4.3",
+    "@deck.gl/aggregation-layers": "10.0.0",
+    "@deck.gl/core": "10.0.0",
+    "@deck.gl/layers": "10.0.0",
+    "@deck.gl/maplibre": "10.0.0",
     "@tanstack/react-query": "5.109.0",
     "maplibre-gl": "6.23.1",
     "openseadragon": "6.1.1",
