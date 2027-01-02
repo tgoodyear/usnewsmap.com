@@ -6,9 +6,11 @@
 --   psql -v ON_ERROR_STOP=1 -d usnm_quality -f vlm_page_cost.sql
 --
 -- Append-only: the loader (load.py xiaomi) may insert and never change a row, and a result is
--- recorded once for a page. `gpu_seconds` is the result's (load_ms + engine_ms) times the
--- page's share of the unit's completion tokens, divided by 1000. The BOINC columns are not in
--- a result; they are filled from the BOINC provenance (provenance.sql) when it is joined.
+-- recorded once for a page. `gpu_seconds` is the worker's own GPU time for the page, over
+-- every run of the task and without suspended time; for a result that does not say so
+-- (`gpu_ms_clock`, usnm_qwen before 1.25), (load_ms + engine_ms) times the page's share of the
+-- unit's completion tokens, divided by 1000. The BOINC columns are not in a result; they
+-- are filled from the BOINC provenance (provenance.sql) when it is joined.
 
 CREATE TABLE IF NOT EXISTS quality.vlm_page_cost (
   doc_id            text NOT NULL CHECK (doc_id <> '' AND doc_id = btrim(doc_id)),

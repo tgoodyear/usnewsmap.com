@@ -26,7 +26,9 @@ use usnm_ocr_quality::slot::{resolve_slot_file, BoincControl};
 
 pub const ENV_LLAMA_SERVER: &str = "USNM_LLAMA_SERVER";
 
-pub(crate) const LOAD_DEADLINE: Duration = Duration::from_secs(300);
+/// How long `llama-server` may take to load the model. The graphics cards of computers with 8 GB
+/// of memory have needed more than 300 s. Callers keep it within the task's own time limit.
+pub(crate) const LOAD_DEADLINE: Duration = Duration::from_secs(900);
 
 /// The connection to `llama-server` broke before a whole reply arrived: an empty or garbled status
 /// line, a reset or early end, or a reply cut short. The process most likely died, so the crop
@@ -242,16 +244,78 @@ fn port_was_taken(log: &str) -> bool {
     log.contains("couldn't bind HTTP server socket") || log.contains("Address already in use")
 }
 
+/// How much time a request still has; zero ends it. Asked again while the request waits, so it can
+/// leave out the time the task is suspended.
+pub type Left<'a> = &'a dyn Fn() -> Duration;
+
+/// A [`Left`] of `timeout` from now on.
+pub fn until(timeout: Duration) -> impl Fn() -> Duration {
+    let from = Instant::now();
+    move || timeout.saturating_sub(from.elapsed())
+}
+
+/// The longest a [`Timed`] connection sleeps before it looks for data again.
+const POLL: Duration = Duration::from_millis(16);
+
+/// A connection that ends with the time its request has in all. A socket's own timeout starts
+/// again with every byte that arrives.
+struct Timed<'a> {
+    stream: TcpStream,
+    left: Left<'a>,
+}
+
+impl<'a> Timed<'a> {
+    fn connect(port: u16, left: Left<'a>) -> std::io::Result<Self> {
+        let stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_nonblocking(true)?;
+        Ok(Self { stream, left })
+    }
+
+    fn wait<T>(
+        &mut self,
+        mut io: impl FnMut(&mut TcpStream) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let mut nap = Duration::from_millis(1);
+        loop {
+            let left = (self.left)();
+            if left.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            match io(&mut self.stream) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(nap.min(left));
+                    nap = (nap * 2).min(POLL);
+                }
+                done => return done,
+            }
+        }
+    }
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.wait(|s| s.read(buf))
+    }
+}
+
+impl std::io::Write for Timed<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.wait(|s| s.write(buf))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.wait(|s| s.flush())
+    }
+}
+
 pub fn http_request(
     port: u16,
     method: &str,
     path: &str,
     body: Option<&[u8]>,
-    timeout: Duration,
+    left: Left<'_>,
 ) -> anyhow::Result<(u16, Vec<u8>)> {
-    let mut s = TcpStream::connect(("127.0.0.1", port))?;
-    s.set_read_timeout(Some(timeout))?;
-    s.set_write_timeout(Some(timeout))?;
+    let mut s = Timed::connect(port, left)?;
     let len = body.map_or(0, <[u8]>::len);
     write!(
         s,
@@ -365,11 +429,11 @@ pub fn chat_completion(
         max_tokens,
         image_min_tokens,
         guard,
-        timeout,
+        &until(timeout),
     )
 }
 
-/// A crop's reading with `prompt_version`'s request ([`request_json`]).
+/// A crop's reading with `prompt_version`'s request ([`request_json`]), in the time `left` gives.
 pub fn chat_completion_for(
     port: u16,
     png: &[u8],
@@ -377,16 +441,16 @@ pub fn chat_completion_for(
     max_tokens: u32,
     image_min_tokens: Option<u32>,
     guard: bool,
-    timeout: Duration,
+    left: Left<'_>,
 ) -> anyhow::Result<(String, u32, String)> {
     let mut request = request_json(png, prompt_version, max_tokens);
     if guard {
         request["stream"] = true.into();
         let body = serde_json::to_vec(&request)?;
-        return guarded_completion(port, &body, max_tokens, image_min_tokens, timeout);
+        return guarded_completion(port, &body, max_tokens, image_min_tokens, left);
     }
     let body = serde_json::to_vec(&request)?;
-    let (status, resp) = http_request(port, "POST", "/v1/chat/completions", Some(&body), timeout)?;
+    let (status, resp) = http_request(port, "POST", "/v1/chat/completions", Some(&body), left)?;
     if status != 200 {
         return Err(anyhow::Error::new(HttpStatus(format!(
             "llama-server status {status}: {}",
@@ -463,14 +527,14 @@ const STOP_TEXT: usize = 2 * MAX_CROP_TEXT;
 /// repeat (checked every eight tokens from the twelfth, as Study 5 did), or
 /// it is longer than [`STOP_TEXT`]. The last has no finish reason, and its
 /// record carries [`CUT_AT_SIZE_LIMIT`].
-fn read_stream(mut events: impl BufRead, deadline: Instant) -> anyhow::Result<Streamed> {
+fn read_stream(mut events: impl BufRead, left: Left<'_>) -> anyhow::Result<Streamed> {
     let mut out = Streamed::default();
     let mut line = String::new();
     // Bytes of the text as `clean_reading` would keep it, were there no limit: `seen` counts
     // blanks at the end too, `solid` only up to the last character that is not one.
     let (mut seen, mut solid) = (0usize, 0usize);
     loop {
-        if Instant::now() >= deadline {
+        if left().is_zero() {
             return Err(Deadline.into());
         }
         line.clear();
@@ -553,12 +617,9 @@ fn guarded_completion(
     body: &[u8],
     max_tokens: u32,
     image_min_tokens: Option<u32>,
-    timeout: Duration,
+    left: Left<'_>,
 ) -> anyhow::Result<(String, u32, String)> {
-    let deadline = Instant::now() + timeout;
-    let mut s = TcpStream::connect(("127.0.0.1", port))?;
-    s.set_read_timeout(Some(timeout))?;
-    s.set_write_timeout(Some(timeout))?;
+    let mut s = Timed::connect(port, left)?;
     write!(
         s,
         "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -595,12 +656,12 @@ fn guarded_completion(
         if status != 200 {
             return reply_error(status, plain);
         }
-        read_stream(BufReader::new(plain), deadline)?
+        read_stream(BufReader::new(plain), left)?
     } else {
         if status != 200 {
             return reply_error(status, reader);
         }
-        read_stream(reader, deadline)?
+        read_stream(reader, left)?
     };
     let sha = hex_digest(&got.digest);
     let invalid = got.finish_invalid;
@@ -970,7 +1031,8 @@ impl Server {
                 }
                 bail!(exited_before_ready(status.code(), status, &log_tail));
             }
-            if let Ok((200, _)) = http_request(port, "GET", "/health", None, Duration::from_secs(2))
+            if let Ok((200, _)) =
+                http_request(port, "GET", "/health", None, &until(Duration::from_secs(2)))
             {
                 return Ok((srv, ms(started)));
             }
@@ -1114,8 +1176,8 @@ mod guard_tests {
         format!("data: {v}\n\n")
     }
 
-    fn far() -> Instant {
-        Instant::now() + Duration::from_secs(60)
+    fn far() -> Duration {
+        Duration::from_secs(60)
     }
 
     fn chunked(body: &str) -> Vec<u8> {
@@ -1134,7 +1196,7 @@ mod guard_tests {
         let mut body = ["The ship ", "sailed ", "home."].map(event).concat();
         let end = serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"completion_tokens": 3}});
         body.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
-        let got = read_stream(Cursor::new(body), far()).unwrap();
+        let got = read_stream(Cursor::new(body), &far).unwrap();
         assert!(!got.stopped);
         assert_eq!(got.raw, "The ship sailed home.");
         assert_eq!(got.finish_reason.as_deref(), Some("stop"));
@@ -1146,7 +1208,7 @@ mod guard_tests {
         let body = std::iter::once(event("Head line. "))
             .chain((0..500).map(|_| event("[?] ")))
             .collect::<String>();
-        let got = read_stream(Cursor::new(body), far()).unwrap();
+        let got = read_stream(Cursor::new(body), &far).unwrap();
         assert!(got.stopped);
         assert_eq!(got.deltas, 16);
         assert!(got.finish_reason.is_none());
@@ -1183,7 +1245,7 @@ mod guard_tests {
     fn a_repetition_too_short_for_a_check_is_still_cut() {
         let mut body = (0..11).map(|_| event("0123456789 ")).collect::<String>();
         body.push_str("data: [DONE]\n\n");
-        let got = read_stream(Cursor::new(body), far()).unwrap();
+        let got = read_stream(Cursor::new(body), &far).unwrap();
         assert!(!got.stopped);
         let (text, ..) = generation_record(
             &got.raw,
@@ -1261,7 +1323,7 @@ mod guard_tests {
             .collect::<String>()
             + "data: [DONE]\n\n";
         assert!(body.len() > 2 * 1024 * 1024, "{}", body.len());
-        let got = read_stream(Cursor::new(body), far()).unwrap();
+        let got = read_stream(Cursor::new(body), &far).unwrap();
         assert!(!got.stopped);
         assert_eq!(got.raw, text);
         assert!(!guarded_record(&got)
@@ -1273,7 +1335,7 @@ mod guard_tests {
     #[test]
     fn a_reading_over_the_size_limit_stops_the_stream_and_keeps_what_it_would_have_kept() {
         let text = words(5 * MAX_CROP_TEXT);
-        let got = read_stream(Cursor::new(token_events(&text)), far()).unwrap();
+        let got = read_stream(Cursor::new(token_events(&text)), &far).unwrap();
         assert!(
             (STOP_TEXT..STOP_TEXT + 8).contains(&got.raw.len()),
             "{}",
@@ -1290,7 +1352,7 @@ mod guard_tests {
             .collect();
         let got = read_stream(
             Cursor::new(token_events(&format!("{blank}The end.{blank}"))),
-            far(),
+            &far,
         )
         .unwrap();
         assert!(got.raw.contains("The end."));
@@ -1305,7 +1367,7 @@ mod guard_tests {
         let head = words(MAX_CROP_TEXT - 100) + "\n";
         let got = read_stream(
             Cursor::new(token_events(&(head.clone() + &period.repeat(20)))),
-            far(),
+            &far,
         )
         .unwrap();
         assert!(got.stopped);
@@ -1316,17 +1378,16 @@ mod guard_tests {
 
     #[test]
     fn a_stream_that_just_ends_is_not_a_reading() {
-        let e = read_stream(Cursor::new(event("half a rea")), far()).unwrap_err();
+        let e = read_stream(Cursor::new(event("half a rea")), &far).unwrap_err();
         assert!(format!("{e:#}").contains("ended early"));
-        assert!(read_stream(Cursor::new(""), far()).is_err());
+        assert!(read_stream(Cursor::new(""), &far).is_err());
     }
 
     #[test]
     fn stream_errors_and_the_deadline_end_the_read() {
-        let e = read_stream(Cursor::new("data: {\"error\": {\"code\": 500}}\n\n"), far());
+        let e = read_stream(Cursor::new("data: {\"error\": {\"code\": 500}}\n\n"), &far);
         assert!(format!("{:#}", e.unwrap_err()).contains("stream error"));
-        let past = Instant::now() - Duration::from_secs(1);
-        assert!(read_stream(Cursor::new(event("x")), past).is_err());
+        assert!(read_stream(Cursor::new(event("x")), &|| Duration::ZERO).is_err());
     }
 
     #[test]
@@ -1338,7 +1399,7 @@ mod guard_tests {
             left: 0,
             done: false,
         };
-        let got = read_stream(BufReader::new(plain), far()).unwrap();
+        let got = read_stream(BufReader::new(plain), &far).unwrap();
         assert_eq!(got.raw, "one two");
     }
 
@@ -1500,6 +1561,34 @@ mod completion_tests {
         )
         .unwrap();
         assert_eq!(text, "ok");
+    }
+
+    /// A byte now and then must not buy a request more time than it was given in all.
+    #[test]
+    fn a_reply_that_trickles_in_ends_with_the_time_it_was_given() {
+        for guard in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\ndata: ");
+                for _ in 0..200 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if s.write_all(b"x").is_err() {
+                        return;
+                    }
+                }
+            });
+            let from = Instant::now();
+            let e = chat_completion(port, b"png", 64, None, guard, Duration::from_millis(600))
+                .unwrap_err();
+            assert_eq!(classify(&e), FailureClass::Deadline, "guard {guard}: {e:#}");
+            assert!(
+                from.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                from.elapsed()
+            );
+        }
     }
 
     #[test]

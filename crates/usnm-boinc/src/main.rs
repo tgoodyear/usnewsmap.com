@@ -210,7 +210,11 @@ async fn main() -> anyhow::Result<()> {
     };
     usnm_boinc::scan_share::report();
     if let Err(error) = &result {
-        if error.downcast_ref::<qwen::retain::CaptureError>().is_some() {
+        if error.downcast_ref::<qwen::retain::CaptureError>().is_some()
+            || error
+                .downcast_ref::<qwen::validate::StagedJobError>()
+                .is_some()
+        {
             eprintln!("{error:#}");
             std::process::exit(3);
         }

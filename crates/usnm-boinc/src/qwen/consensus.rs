@@ -267,7 +267,7 @@ fn judge_with(
 fn loop_bit(l: &Loaded, i: usize) -> bool {
     l.readings
         .diag
-        .get("repetition_loop_crop_bits")
+        .get(usnm_ocr_contract::qwen::LOOP_BITS_KEY)
         .and_then(|hex| hex.get(i / 8 * 2..i / 8 * 2 + 2))
         .and_then(|byte| u8::from_str_radix(byte, 16).ok())
         .is_some_and(|byte| byte >> (i % 8) & 1 == 1)
@@ -397,8 +397,8 @@ pub fn judge_page_blocks(
 /// The version of the crop-state records [`record`] writes and the collector
 /// reads (`quality::collect`).
 pub const RECORD_VERSION: u32 = 2;
-/// The largest crop-state record the collector reads.
-pub const MAX_RECORD: usize = 1 << 20;
+/// The largest crop-state record the collector reads: a few hundred bytes a crop.
+pub const MAX_RECORD: usize = 4 << 20;
 
 /// Writes a pair's crop states once under `<dir>/<job_id>/<pair>.json`. The
 /// collector reads them to keep only the crops an agreeing pair vouched for.
