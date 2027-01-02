@@ -1734,6 +1734,7 @@ mod tests {
             target: super::super::submit::Target::Container,
             model_dir: None,
             models: super::super::submit::Models::Verify,
+            before_opening: false,
         };
         std::fs::write(&path, "changed notices").unwrap();
         assert!(super::super::submit::run(&submit).await.is_err());

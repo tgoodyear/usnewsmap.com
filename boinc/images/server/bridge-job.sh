@@ -129,6 +129,8 @@
 #                               [QWEN_MODELS_PRECHECKED=1] (a qwen-models step has just run, so
 #                               model files that have not changed since are not read again;
 #                               onprem-step.sh runs that step before it takes the step lock)
+#                               [QWEN_BEFORE_OPENING=1] (send although every plan class for the
+#                               target is closed; only for a set whose range is opened next)
 #   BRIDGE_STEP=qwen-summary    writes <campaign>/summary.md from <project>/qwen
 #   BRIDGE_STEP=qwen-benchmark-stage QWEN_CROPS=<campaign>/test/crops.jsonl
 #                               QWEN_ENGINE=<campaign>/engine.json [QWEN_MAX=20]
@@ -1389,10 +1391,17 @@ case "$step" in
       1) models_args=(--models-prechecked) ;;
       *) fail "QWEN_MODELS_PRECHECKED must be 0 or 1" ;;
     esac
+    opening_args=()
+    case "${QWEN_BEFORE_OPENING:-0}" in
+      0) ;;
+      1) opening_args=(--before-opening) ;;
+      *) fail "QWEN_BEFORE_OPENING must be 0 or 1" ;;
+    esac
     stamp="$(mktemp)"
     rc=0
     usnm-boinc qwen submit --root "$QWEN" --project "$PROJ" --target "${QWEN_TARGET:-container}" \
-      --max-units "${QWEN_MAX:-20}" ${models_args[@]+"${models_args[@]}"} || rc=$?
+      --max-units "${QWEN_MAX:-20}" ${models_args[@]+"${models_args[@]}"} \
+      ${opening_args[@]+"${opening_args[@]}"} || rc=$?
     # Not the download tree: a unit's files, the models and new directories there are readable by
     # everybody before their names are visible, as for submit below. Walking it held the step
     # lock for longer the more was queued.

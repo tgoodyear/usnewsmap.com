@@ -31,7 +31,8 @@
 # model file that has not changed since. If the check fails, or another one holds its lock for
 # longer than the lock wait, nothing is submitted: the files are not read under the step lock
 # instead. Only with a server image that has no such step does qwen-submit check them itself under
-# the lock, as it did before.
+# the lock, as it did before. A qwen-submit whose plan classes are all closed submits nothing;
+# --var QWEN_BEFORE_OPENING=1 sends a set whose range is opened straight after.
 #
 # The hand-off steps are the other exception: they take a lock of their own, because they touch
 # Azure storage, Cosmos and the queues only, and the controller, their one caller, runs one at a

@@ -312,6 +312,8 @@ pub struct Options {
     pub model_dir: Option<PathBuf>,
     /// Whether the shared model files are read again here (see [`Models`]).
     pub models: Models,
+    /// Submit although no class takes the work yet: its range is opened straight after.
+    pub before_opening: bool,
 }
 
 /// What a submission does about the shared model files in the download hierarchy.
@@ -888,6 +890,47 @@ pub fn benchmark_work_args_with_lock(
     Ok(args)
 }
 
+/// Fails unless a plan class of the target can take its batch: units sent while every such class
+/// is closed wait unseen until somebody opens one. A missing or unreadable spec also fails. Whether
+/// the window holds the new ids isn't asked, because a range is opened after its units exist.
+/// Benchmark roots are exempt: each is opened by hand after it is sent.
+fn check_a_class_is_open(opts: &Options, project: &Path) -> anyhow::Result<()> {
+    if opts.before_opening || opts.root.join("benchmark.json").exists() {
+        return Ok(());
+    }
+    let path = project.join("plan_class_spec.xml");
+    let hint = "pass --before-opening (QWEN_BEFORE_OPENING=1 in the bridge step) if its range \
+                is opened straight after this";
+    let classes = std::fs::read_to_string(&path)
+        .map_err(anyhow::Error::from)
+        .and_then(|xml| crate::host_trust::capability::parse_plan_classes(&xml))
+        .with_context(|| {
+            format!(
+                "nothing submitted: cannot tell from {} whether a plan class is open; {hint}",
+                path.display()
+            )
+        })?;
+    let batch = opts.target.batch();
+    let takers: Vec<_> = classes
+        .iter()
+        .filter(|(name, class)| {
+            opts.target.is_plan_class_compatible(name) && class.takes_batch(batch)
+        })
+        .collect();
+    let names: Vec<_> = takers.iter().map(|(name, _)| name.as_str()).collect();
+    ensure!(
+        takers.iter().any(|(_, class)| !class.is_closed()),
+        "nothing submitted: no open plan class takes batch {batch} (closed: {}); open one first \
+         with native-qwen-cohort.php, or {hint}",
+        if names.is_empty() {
+            "none exists".into()
+        } else {
+            names.join(", ")
+        }
+    );
+    Ok(())
+}
+
 pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
     run_with_lock(opts, EMBEDDED_WEIGHTS_LOCK).await
 }
@@ -966,6 +1009,9 @@ async fn run_selected_with_lock(
         } else {
             create_work_args_with_lock(&job, opts.target, weights_lock_text)?
         };
+        if !models_staged {
+            check_a_class_is_open(opts, &project)?;
+        }
         let mut names = physical_names(&job);
         if benchmark {
             let notice = read(
@@ -1090,6 +1136,86 @@ mod tests {
     #[cfg_attr(not(unix), allow(unused_imports))]
     use usnm_ocr_contract::boinc::sha256;
 
+    const SHIPPED: &str = include_str!("../../../../boinc/project/plan_class_spec.xml");
+
+    fn write_spec(project: &Path, spec: &str) {
+        std::fs::write(project.join("plan_class_spec.xml"), spec).unwrap();
+    }
+
+    fn opening(project: &Path, target: Target) -> Options {
+        Options {
+            root: project.join("campaign"),
+            project: project.to_owned(),
+            max_units: 1,
+            target,
+            model_dir: None,
+            models: Models::Verify,
+            before_opening: false,
+        }
+    }
+
+    #[test]
+    fn work_no_open_class_takes_is_refused_until_one_opens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let check = |target| check_a_class_is_open(&opening(tmp.path(), target), tmp.path());
+        write_spec(tmp.path(), SHIPPED);
+        for target in [
+            Target::Container,
+            Target::Container8b,
+            Target::Native2b,
+            Target::Native8b,
+            Target::Native8bFull,
+        ] {
+            check(target).unwrap_or_else(|e| panic!("{target:?}: {e:#}"));
+        }
+        let error = format!("{:#}", check(Target::NativeXiaomi).unwrap_err());
+        for part in [
+            "batch 108",
+            "apple_gpu_x08",
+            "native-qwen-cohort.php",
+            "--before-opening",
+        ] {
+            assert!(error.contains(part), "{error}");
+        }
+        assert!(check(Target::NativeXiaomiCpu).is_err());
+        // No class has the page target's batch at all.
+        let error = format!("{:#}", check(Target::NativeXiaomiPage).unwrap_err());
+        assert!(error.contains("none exists"), "{error}");
+
+        // A window over an earlier root is open: the new units' range is opened after they exist.
+        let at = SHIPPED.find("<name>nvidia_vulkan_x08</name>").unwrap();
+        let (before, class) = SHIPPED.split_at(at);
+        let opened = class
+            .replacen("<min_wu_id>2<", "<min_wu_id>500<", 1)
+            .replacen("<max_wu_id>1<", "<max_wu_id>600<", 1);
+        assert_ne!(class, opened);
+        write_spec(tmp.path(), &format!("{before}{opened}"));
+        check(Target::NativeXiaomi).unwrap();
+        assert!(check(Target::NativeXiaomiCpu).is_err());
+    }
+
+    #[test]
+    fn a_first_opening_and_a_benchmark_pass_closed_classes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = opening(tmp.path(), Target::NativeXiaomi);
+        // A spec that is missing or broken says nothing about the classes, so it refuses too.
+        let error = format!(
+            "{:#}",
+            check_a_class_is_open(&opts, tmp.path()).unwrap_err()
+        );
+        assert!(error.contains("cannot tell"), "{error}");
+        write_spec(tmp.path(), "<plan_classes><plan_class>");
+        assert!(check_a_class_is_open(&opts, tmp.path()).is_err());
+        write_spec(tmp.path(), SHIPPED);
+        assert!(check_a_class_is_open(&opts, tmp.path()).is_err());
+        opts.before_opening = true;
+        check_a_class_is_open(&opts, tmp.path()).unwrap();
+        opts.before_opening = false;
+        std::fs::create_dir_all(&opts.root).unwrap();
+        std::fs::write(opts.root.join("benchmark.json"), "{}").unwrap();
+        check_a_class_is_open(&opts, tmp.path()).unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn bounded_submission_never_drains_unrelated_pending_units() {
@@ -1127,6 +1253,7 @@ mod tests {
         );
         let members = tmp.path().join("members.json");
         atomic(&members, &serde_json::to_vec(&[b]).unwrap()).unwrap();
+        write_spec(&project, SHIPPED);
         let opts = Options {
             root: root.clone(),
             project: project.clone(),
@@ -1134,7 +1261,19 @@ mod tests {
             target: Target::Container,
             model_dir: None,
             models: Models::Verify,
+            before_opening: false,
         };
+        // While no class takes the work nothing is marked or sent, so the next run sends it.
+        let closed = SHIPPED.replacen(
+            "<name>docker_mt_2b</name>",
+            "<name>docker_mt_2b</name><min_wu_id>2</min_wu_id><max_wu_id>1</max_wu_id>",
+            1,
+        );
+        write_spec(&project, &closed);
+        assert!(run_selected(&opts, Some(&members)).await.is_err());
+        assert!(!units(&root).join(b).join("submitting").exists());
+        assert!(!project.join("args").exists());
+        write_spec(&project, SHIPPED);
         assert_eq!(
             run_selected(&opts, Some(&members)).await.unwrap().submitted,
             1
@@ -1690,6 +1829,7 @@ mod tests {
             target: Target::Native2b,
             model_dir: Some(tmp.join("models")),
             models: Models::Verify,
+            before_opening: false,
         };
         std::fs::create_dir_all(&opts.root).unwrap();
         std::fs::create_dir_all(opts.project.join("bin")).unwrap();
@@ -1988,6 +2128,7 @@ mod tests {
                 target: Target::Native8b,
                 model_dir: Some(tmp.path().join("nonexistent-models")),
                 models: Models::Verify,
+                before_opening: false,
             },
             &lock,
         )
@@ -2209,6 +2350,7 @@ mod tests {
             &project.join("bin/create_work"),
             "#!/bin/sh\nprintf '%s\\n' \"$@\" >> args\n",
         );
+        write_spec(&project, SHIPPED);
         let opts = Options {
             root: root.clone(),
             project: project.clone(),
@@ -2216,6 +2358,7 @@ mod tests {
             target: Target::Native2b,
             model_dir: None,
             models: Models::Prechecked,
+            before_opening: false,
         };
         let good = std::fs::read(&staged[0]).unwrap();
         std::fs::write(&staged[0], vec![b'x'; good.len()]).unwrap();

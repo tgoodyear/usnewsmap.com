@@ -389,7 +389,7 @@ class SubsetShipmentTest(unittest.TestCase):
             upload="upload-" + "a" * 32, prompt_version=3, max_pages=100,
             stage_binary=str(self.binary), engine_plan=self.plan, models=self.base / "models",
             max_ready=self.args.qwen_max_ready, max_unresolved=self.args.max_unresolved, reserve_mib=64,
-            min_free_gb=50)
+            min_free_gb=50, before_opening=False)
 
     def remote(self, host, args, data=None, user="root"):
         if "--recipe-inputs" in args:

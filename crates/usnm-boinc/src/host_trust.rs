@@ -12,7 +12,7 @@ use std::{
 use tokio::process::Command;
 use usnm_ocr_contract::boinc;
 
-mod capability;
+pub(crate) mod capability;
 pub mod cli;
 pub(crate) mod container_spot;
 mod native_spot;

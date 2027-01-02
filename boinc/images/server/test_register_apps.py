@@ -321,6 +321,16 @@ class QwenSubmit(unittest.TestCase):
         self.assertEqual((code, out), (64, []))
         self.assertIn("must be 0 or 1", err)
 
+    def test_submission_before_the_opening_only_when_asked(self):
+        submit = "qwen submit --root /q --project /p --target container --max-units 20"
+        for value, extra in (("0", ""), ("1", " --before-opening")):
+            with self.subTest(value=value):
+                code, out, _ = self.run_step("qwen-submit", QWEN_BEFORE_OPENING=value)
+                self.assertEqual((code, out), (0, [submit + extra, "walked /p/templates"]))
+        code, out, err = self.run_step("qwen-submit", QWEN_BEFORE_OPENING="yes")
+        self.assertEqual((code, out), (64, []))
+        self.assertIn("QWEN_BEFORE_OPENING must be 0 or 1", err)
+
     def test_a_failed_submission_still_shares_the_templates_and_fails(self):
         code, out, _ = self.run_step("qwen-submit", status=3)
         self.assertEqual((code, out[-1]), (3, "walked /p/templates"))
