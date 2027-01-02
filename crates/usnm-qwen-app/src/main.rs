@@ -35,9 +35,9 @@ mod verified;
 use crate::locks::resolve_model;
 use crate::{
     boinc::{
-        boinc_info, postpone_driver_missing, postpone_gpu_busy, postpone_probe_timeout,
-        runtime_info, start_boinc_control, DRIVER_POSTPONE_SECS, PROBE_POSTPONE_SECS,
-        TEMPORARY_EXIT_FILE,
+        boinc_info, count_start, postpone_driver_missing, postpone_gpu_busy,
+        postpone_probe_timeout, runtime_info, start_boinc_control, DRIVER_POSTPONE_SECS,
+        PROBE_POSTPONE_SECS, TEMPORARY_EXIT_FILE,
     },
     checkpoint::{CurrentCrop, QwenCheckpoint, Saver, CHECKPOINT_FILE},
     clock::{millis, wait_while_suspended, ActiveClock},
@@ -129,10 +129,15 @@ pub struct Loaded {
     pub pages: QwenPages,
 }
 
-pub fn prepare(work: &Path) -> anyhow::Result<Loaded> {
+fn read_job(work: &Path) -> anyhow::Result<Job> {
     let job_path = resolve_slot_file(work, JOB_FILE);
     let job: Job = serde_json::from_slice(&read_bounded(&job_path, MAX_JOB_JSON)?)?;
     job.validate()?;
+    Ok(job)
+}
+
+pub fn prepare(work: &Path) -> anyhow::Result<Loaded> {
+    let job = read_job(work)?;
     check_engine(work, &job)?;
     let max_scan = if job.pages.is_empty() {
         MAX_SCAN
@@ -248,13 +253,18 @@ pub fn run_slot_with(
     }
     write_atomic(&fraction_out, b"0.0\n")?;
 
+    count_start(work)?;
     let control = start_boinc_control(work);
     let mut diag = Diag::new();
     let mut host = Host::default();
     boinc_info(work, &mut host, &mut diag);
     runtime_info(&mut host, &mut diag);
-    let gpu = detect_gpu(work, &mut host, &mut diag);
-    if gpu.probe_timed_out {
+    let mut gpu = detect_gpu(work, &mut host, &mut diag);
+    // With every crop read, the card is not needed again: a missing, slow or busy one must not
+    // hold the result back. The readings keep the name of the device that made them.
+    let all_read = (read_job(work).ok()).and_then(|job| QwenCheckpoint::load_all_read(work, &job));
+    let all_read = all_read.map(|cp| gpu.device_label = cp.device).is_some();
+    if gpu.probe_timed_out && !all_read {
         // A slow cold driver load is not a missing GPU: retry it a bounded number of times.
         match postpone_probe_timeout(work)? {
             Some(attempt) => {
@@ -277,7 +287,7 @@ pub fn run_slot_with(
         }
     }
 
-    if gpu.driver_missing {
+    if gpu.driver_missing && !all_read {
         let amd = host.plan_class.as_deref().is_some_and(amd_plan);
         let missing = if amd {
             "assigned AMD GPU not listed by OpenCL"
@@ -385,7 +395,7 @@ pub fn run_slot_with(
                     None,
                     l.job.prompt_version,
                 )
-            } else if want_cuda_only && gpu.cuda_device.is_none() {
+            } else if want_cuda_only && gpu.cuda_device.is_none() && !all_read {
                 let error = gpu.probe_error.as_deref();
                 let error = error.unwrap_or("nvidia-smi sees no GPU");
                 let reason = format!("CUDA plan class assigned, but {error}");
@@ -1786,6 +1796,42 @@ mod tests {
         let readings: Readings =
             serde_json::from_slice(&std::fs::read(slot.join(READINGS_FILE)).unwrap()).unwrap();
         assert_eq!(readings.readings.len(), job.crops.len());
+    }
+
+    /// The same when the card is gone altogether, for each kind of NVIDIA app.
+    #[cfg(unix)]
+    #[test]
+    fn a_task_that_has_read_everything_gives_its_result_though_the_card_is_gone() {
+        for (class, device) in [
+            ("nvidia_vulkan_8b", "vulkan"),
+            ("nvidia_cuda_8b", "NVIDIA GeForce RTX 2060 SUPER"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let slot = tmp.path();
+            let job = busy_slot(slot, "8192 MiB, 536 MiB free");
+            usnm_test_support::write_executable(slot.join("llama-server"), "#!/bin/sh\n").unwrap();
+            let init = std::fs::read_to_string(slot.join("init_data.xml")).unwrap();
+            std::fs::write(
+                slot.join("init_data.xml"),
+                init.replace("nvidia_vulkan_8b", class),
+            )
+            .unwrap();
+            save_read_crops(slot, &job, job.crops.len());
+            let mut saved = QwenCheckpoint::load_all_read(slot, &job).unwrap();
+            saved.device = device.into();
+            saved.save(slot).unwrap();
+            write_model_files(slot, &crate::test_support::qwen_models());
+            run_slot_with(slot, None, None).unwrap();
+            assert!(!slot.join(TEMPORARY_EXIT_FILE).exists(), "{class}");
+            let diag = diag_block(&std::fs::read(slot.join(DIAG_FILE)).unwrap());
+            let result: ResultManifest =
+                serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+            assert_eq!(result.outcome, Outcome::Ok, "{class}: {diag}");
+            let readings: Readings =
+                serde_json::from_slice(&std::fs::read(slot.join(READINGS_FILE)).unwrap()).unwrap();
+            assert_eq!(readings.device, device);
+            assert_eq!(readings.readings.len(), job.crops.len());
+        }
     }
 
     /// The card is large enough, but something else holds its memory.

@@ -104,6 +104,15 @@ impl QwenCheckpoint {
         Self::load_valid(work, job, &cp.model, device)
     }
 
+    /// The checkpoint of a task that has read every crop, on whichever device: nothing is left
+    /// to read, so readings of two devices cannot mix.
+    pub fn load_all_read(work: &Path, job: &Job) -> Option<Self> {
+        let bytes = std::fs::read(work.join(CHECKPOINT_FILE)).ok()?;
+        let cp: Self = serde_json::from_slice(&bytes).ok()?;
+        Self::load_valid(work, job, &cp.model, &cp.device)
+            .filter(|cp| cp.readings.len() + cp.crop_errors.len() == job.crops.len())
+    }
+
     /// Whether a unit of `crops` has nothing left to ask a server. A task ended after its last
     /// crop and before its result was written has every crop. One whose earlier runs used all its
     /// time ends as out of time, and must not hold the card for the minutes a server takes to load.

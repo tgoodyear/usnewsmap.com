@@ -270,12 +270,14 @@ replaced it.
   GPU task finishes, and a computer may be off for a night, so the app gives up only when both
   the time and that many tries (4 or 24) are used. The wait, kept in the slot with the number of
   saved readings, starts again only after new readings. A card that is still busy then ends the
-  task as `no_gpu`. A task that has already read everything needs no memory and gives its result
-  at once. This holds for every Vulkan class, each with its own free-memory limit. The CUDA
+  task as `no_gpu`. A task that has already read everything needs no card and gives its result
+  at once, also when the card is missing or its driver does not answer. This holds for every Vulkan class, each with its own free-memory limit. The CUDA
   classes never wait for memory. During a wait the client asks the project for no new work for
   that GPU type, also on a computer with several such GPUs; tasks it already has go on.
 - **Limit on temporary exits.** The client aborts a task at its 101st temporary exit, counting
-  every reason. The app counts them in the slot (`usnm_temporary_exits`) and asks for at most 90.
+  every reason, and also exits the app did not ask for, such as a lost heartbeat. The app counts
+  its requests (`usnm_temporary_exits`) and its starts (`usnm_starts`) in the slot, and asks for
+  no more once either shows 90 exits.
 - **Server left behind.** On Linux the kernel kills `llama-server` when the app dies without
   stopping it (a crash, SIGKILL or a plain SIGTERM), so it can't keep the card's memory from the
   restarted task. The device listing is covered too. The Windows and macOS apps have no such protection.

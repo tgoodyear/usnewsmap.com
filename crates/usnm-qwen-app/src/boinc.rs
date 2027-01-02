@@ -19,8 +19,11 @@ pub(crate) const DRIVER_POSTPONE_SECS: u32 = 7200;
 
 /// Temporary exits of every kind this task has asked for; kept in the slot across restarts.
 pub(crate) const TEMPORARY_EXITS_FILE: &str = "usnm_temporary_exits";
+/// How often this task was started; kept in the slot across restarts.
+pub(crate) const STARTS_FILE: &str = "usnm_starts";
 /// The client aborts a task at its 101st temporary exit, whatever the reasons were and however
-/// much was read between them. This is under that, so the app ends the task itself.
+/// much was read between them, and it adds exits the app did not ask for (a lost heartbeat) to
+/// the same count. This is under that, so the app ends the task itself.
 pub(crate) const MAX_TASK_EXITS: u32 = 90;
 
 /// Since when this task has waited for other programs to free GPU memory (Unix seconds), how
@@ -149,10 +152,7 @@ fn postpone(
     reason: &str,
 ) -> anyhow::Result<Option<u32>> {
     let counter = work.join(counter);
-    let used = std::fs::read_to_string(&counter)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0);
+    let used = read_count(&counter);
     if used >= max {
         return Ok(None);
     }
@@ -161,16 +161,32 @@ fn postpone(
     Ok(request_restart(work, secs, &format!("{reason} {attempt}/{max})"))?.then_some(attempt))
 }
 
+fn read_count(path: &Path) -> u32 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Counts this start of the task, for [`request_restart`].
+pub(crate) fn count_start(work: &Path) -> anyhow::Result<()> {
+    let starts = work.join(STARTS_FILE);
+    let n = read_count(&starts).saturating_add(1);
+    write_atomic(&starts, format!("{n}\n").as_bytes())
+}
+
 /// Asks the client to restart the task after `secs`; BOINC Manager shows `reason` meanwhile.
 /// Every temporary exit goes through here. Returns `false`, and asks for nothing, once the task
 /// has had [`MAX_TASK_EXITS`]. The count is saved first, or a lost save would let it go on for ever.
+///
+/// The client does not tell the app its own count, so every earlier start stands for one exit,
+/// also those the client does not count, such as a restart of the computer. That only ends the
+/// waiting sooner: a task that reads without trouble never asks.
 pub(crate) fn request_restart(work: &Path, secs: u32, reason: &str) -> anyhow::Result<bool> {
     let counter = work.join(TEMPORARY_EXITS_FILE);
-    let used = std::fs::read_to_string(&counter)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0);
-    if used >= MAX_TASK_EXITS {
+    let used = read_count(&counter);
+    let earlier_starts = read_count(&work.join(STARTS_FILE)).saturating_sub(1);
+    if used.max(earlier_starts) >= MAX_TASK_EXITS {
         return Ok(false);
     }
     write_atomic(&counter, format!("{}\n", used + 1).as_bytes())?;
@@ -367,6 +383,20 @@ mod tests {
         assert!(ask(1_000_000 + 20 * 3600).is_some());
         // A clock that was set back must not panic or end it.
         assert!(ask(5).is_some());
+    }
+
+    /// A lost heartbeat ends the app without a request, and the client counts it all the same.
+    #[test]
+    fn starts_that_were_not_asked_for_count_toward_the_clients_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        for _ in 0..MAX_TASK_EXITS {
+            count_start(tmp.path()).unwrap();
+        }
+        assert!(request_restart(tmp.path(), 60, "busy").unwrap());
+        std::fs::remove_file(tmp.path().join(TEMPORARY_EXIT_FILE)).unwrap();
+        count_start(tmp.path()).unwrap();
+        assert!(!request_restart(tmp.path(), 60, "busy").unwrap());
+        assert!(!tmp.path().join(TEMPORARY_EXIT_FILE).exists());
     }
 
     /// The client counts temporary exits of every kind together, and never starts again.
