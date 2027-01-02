@@ -7,12 +7,17 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).with_name("released-workers.py")
-# Stands in for docker. The job's `do` file says what the worker does with it.
+# Stands in for docker. The job's `do` file says what the worker does with it. An image named
+# drops-<n> fails its first n pulls.
 RUNTIME = '''#!{python}
 import sys
 from pathlib import Path
 if sys.argv[1] == "pull":
-    sys.exit("denied" if "missing" in sys.argv[-1] else 0)
+    pulls = Path(__file__).with_name("pulls")
+    count = int(pulls.read_text()) + 1 if pulls.exists() else 1
+    pulls.write_text(str(count))
+    name, _, drops = sys.argv[-1].partition("-")
+    sys.exit("unexpected EOF" if name == "drops" and count <= int(drops) else 0)
 work = Path(sys.argv[sys.argv.index("-v") + 1].split(":")[0])
 do = (work / "do").read_text()
 if do in ("job identity mismatch", "out of memory"):
@@ -56,7 +61,8 @@ class ReleasedWorkers(unittest.TestCase):
             }]}))
             return subprocess.run(
                 [sys.executable, SCRIPT, "--runtime", tmp / "docker", "--checker", tmp / "checker",
-                 "--workers", workers, "--jobs", tmp / "jobs"], capture_output=True, text=True)
+                 "--workers", workers, "--jobs", tmp / "jobs", "--pull-wait", "0"],
+                capture_output=True, text=True)
 
     def test_finished_jobs_and_a_known_refusal_pass(self):
         done = self.check({"page": READ, "bundle": json.dumps(["HELLO WORLD\n"] * 2),
@@ -82,10 +88,17 @@ class ReleasedWorkers(unittest.TestCase):
                 self.assertIn("::error::worker 106", done.stderr)
                 self.assertIn(why, done.stderr)
 
+    def test_a_pull_that_drops_is_tried_again(self):
+        done = self.check({"page": READ}, image="drops-3")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.count("trying again"), 3)
+        self.assertIn("worker 106, page: finished", done.stdout)
+
     def test_an_image_that_cannot_be_pulled_fails(self):
-        done = self.check({"page": READ}, image="missing")
+        done = self.check({"page": READ}, image="drops-4")
         self.assertNotEqual(done.returncode, 0)
-        self.assertIn("cannot pull", done.stderr)
+        self.assertIn("::error::worker 106: cannot pull drops-4: unexpected EOF", done.stderr)
+        self.assertNotIn("page: finished", done.stdout)
 
 
 if __name__ == "__main__":
