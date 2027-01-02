@@ -81,7 +81,19 @@ errors there. A second copy can arrive after that, from a computer that got the
 page because the first was late. Stock `script_validator` runs the init script on
 the accepted copy again, finds its files gone and refuses the second copy. The
 base image patches that (`boinc/scripts/patch-server-second-copy.py`): in an app
-without a compare script only the second copy's own files are checked. Our central collector validates every result before publishing.
+without a compare script only the second copy's own files are checked.
+
+A project keeps its own copies of BOINC's programs, and a start of a new image
+replaces only the scheduler and the feeder. To bring this patch, or any other
+change to a daemon, to an existing project, stop the server and run this in the
+new image:
+
+```sh
+python3 /usr/local/lib/usnm-boinc/refresh-project-code.py apply \
+  --project /project/usnmocr --backup /project/code-backup-UNIQUE --ack-server-stopped
+```
+
+Our central collector validates every result before publishing.
 Keep the spool until central publication succeeds. A partial or missing spool is
 refused; inspect BOINC logs and recover its files rather than accepting a
 partial result.
