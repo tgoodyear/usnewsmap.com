@@ -141,9 +141,13 @@ struct Waiting {
     closed: bool,
     /// When each reader's request waiting now was made.
     readers: Vec<Instant>,
-    /// The longest a reader's request that has left had waited.
-    longest: Duration,
-    /// Readers asking again and again count as one wait.
+    /// The longest a reader's request that has left had waited, if one has.
+    longest: Option<Duration>,
+    /// An agent has asked for it.
+    agent: bool,
+    /// Readers asking again and again count as one wait. Requests don't say
+    /// who asks, so two readers who want the same search within the grace
+    /// time count as one wait as well.
     visit: Option<Visit>,
 }
 
@@ -185,7 +189,8 @@ impl Interest {
                 last_left: now,
                 closed: false,
                 readers: Vec::new(),
-                longest: Duration::ZERO,
+                longest: None,
+                agent: asker == Asker::Agent,
                 visit: (asker == Asker::Reader).then_some(Visit {
                     since: now,
                     last_seen: now,
@@ -199,22 +204,26 @@ impl Interest {
         self.waiting.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Count a request as waiting until the guard drops, a reader's from
-    /// `reader`, when it was made; `None` if the computation has been
+    /// Count a request made at `at` as waiting until the guard drops. `by` is
+    /// `None` for the warm-up's own. Returns `None` if the computation has been
     /// abandoned (the request should ask again).
-    pub(crate) fn watch(self: &Arc<Self>, reader: Option<Instant>) -> Option<Watching> {
+    pub(crate) fn watch(self: &Arc<Self>, by: Option<Asker>, at: Instant) -> Option<Watching> {
         let mut w = self.lock();
         if w.closed {
             return None;
         }
         w.waiters += 1;
-        if let Some(at) = reader {
-            w.reader_asked(at, self.grace);
-            w.readers.push(at);
+        match by {
+            Some(Asker::Reader) => {
+                w.reader_asked(at, self.grace);
+                w.readers.push(at);
+            }
+            Some(Asker::Agent) => w.agent = true,
+            None => {}
         }
         Some(Watching {
             interest: self.clone(),
-            reader,
+            reader: (by == Some(Asker::Reader)).then_some(at),
         })
     }
 
@@ -223,27 +232,30 @@ impl Interest {
         self.lock().reader_asked(Instant::now(), self.grace);
     }
 
-    /// How long readers have waited for the computation, asking again
-    /// included; `None` when no reader wants it now.
-    pub(crate) fn readers_wait(&self) -> Option<Duration> {
-        self.lock().visit(self.grace)
+    /// Who a search that wanted a slot for `queued` waited for, and how long
+    /// they waited: readers from their own request, if any wants it now,
+    /// else an agent if one asked for it.
+    pub(crate) fn queue_wait(&self, queued: Duration) -> Option<(Asker, Duration)> {
+        let w = self.lock();
+        match w.visit(self.grace) {
+            Some(waited) => Some((Asker::Reader, waited.min(queued))),
+            None => w.agent.then_some((Asker::Agent, queued)),
+        }
     }
 
     /// Who a search that began at `started` and has now ended was slow for,
     /// if anyone: a reader when one's request waited for `wait`, else an
-    /// agent if the whole search took that long. A search that got no slot
-    /// (`busy`) is slow for a reader if one still wants it, else for an
-    /// agent.
+    /// agent that asked for it, if the whole search took that long. A search
+    /// that got no slot (`busy`) is slow for a reader if one still wants it,
+    /// else for an agent that asked for it.
     pub(crate) fn slow_for(&self, started: Instant, wait: Duration, busy: bool) -> Option<Asker> {
         let w = self.lock();
-        let waited = w
-            .readers
-            .iter()
-            .map(|at| at.elapsed())
-            .fold(w.longest, Duration::max);
-        if waited >= wait || (busy && w.visit(self.grace).is_some()) {
+        let waited = w.readers.iter().map(|at| at.elapsed()).chain(w.longest);
+        if waited.max().is_some_and(|waited| waited >= wait)
+            || (busy && w.visit(self.grace).is_some())
+        {
             Some(Asker::Reader)
-        } else if busy || started.elapsed() >= wait {
+        } else if w.agent && (busy || started.elapsed() >= wait) {
             Some(Asker::Agent)
         } else {
             None
@@ -281,7 +293,7 @@ impl Drop for Watching {
         if let Some(i) = w.readers.iter().position(|r| *r == at) {
             w.readers.swap_remove(i);
         }
-        w.longest = w.longest.max(now - at);
+        w.longest = w.longest.max(Some(now - at));
         if let Some(visit) = &mut w.visit {
             visit.last_seen = now;
         }
@@ -913,6 +925,7 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(60);
     const GRACE: Duration = Duration::from_secs(15);
+    const LONG: Duration = Duration::from_secs(600);
 
     async fn pass(secs: u64) {
         tokio::time::advance(Duration::from_secs(secs)).await;
@@ -922,17 +935,20 @@ mod tests {
     async fn a_search_is_slow_for_a_reader_from_when_the_reader_asked() {
         let started = Instant::now();
         let interest = Interest::new(Asker::Agent, GRACE);
-        let _program = interest.watch(None).unwrap();
+        let _program = interest.watch(Some(Asker::Agent), Instant::now()).unwrap();
         pass(50).await;
         assert_eq!(interest.slow_for(started, WAIT, false), None);
         assert_eq!(interest.slow_for(started, WAIT, true), Some(Asker::Agent));
-        assert_eq!(interest.readers_wait(), None);
-        let person = interest.watch(Some(Instant::now())).unwrap();
+        assert_eq!(interest.queue_wait(LONG), Some((Asker::Agent, LONG)));
+        let person = interest.watch(Some(Asker::Reader), Instant::now()).unwrap();
         pass(20).await;
         // 70 s in all, but the reader has waited for 20 s only.
         assert_eq!(interest.slow_for(started, WAIT, false), Some(Asker::Agent));
         assert_eq!(interest.slow_for(started, WAIT, true), Some(Asker::Reader));
-        assert_eq!(interest.readers_wait(), Some(Duration::from_secs(20)));
+        assert_eq!(
+            interest.queue_wait(LONG),
+            Some((Asker::Reader, Duration::from_secs(20)))
+        );
         pass(40).await;
         assert_eq!(interest.slow_for(started, WAIT, false), Some(Asker::Reader));
         // It stays so after that reader has gone.
@@ -945,8 +961,8 @@ mod tests {
     async fn a_reader_who_left_early_doesnt_count() {
         let started = Instant::now();
         let interest = Interest::new(Asker::Agent, GRACE);
-        let _program = interest.watch(None).unwrap();
-        let person = interest.watch(Some(Instant::now())).unwrap();
+        let _program = interest.watch(Some(Asker::Agent), Instant::now()).unwrap();
+        let person = interest.watch(Some(Asker::Reader), Instant::now()).unwrap();
         pass(50).await;
         drop(person);
         pass(14).await;
@@ -955,25 +971,34 @@ mod tests {
         assert_eq!(interest.slow_for(started, WAIT, true), Some(Asker::Reader));
         pass(1).await;
         assert_eq!(interest.slow_for(started, WAIT, true), Some(Asker::Agent));
-        assert_eq!(interest.readers_wait(), None);
+        assert_eq!(interest.queue_wait(LONG), Some((Asker::Agent, LONG)));
         // The next reader's wait is its own.
-        let _next = interest.watch(Some(Instant::now())).unwrap();
+        let _next = interest.watch(Some(Asker::Reader), Instant::now()).unwrap();
         pass(5).await;
-        assert_eq!(interest.readers_wait(), Some(Duration::from_secs(5)));
+        assert_eq!(
+            interest.queue_wait(LONG),
+            Some((Asker::Reader, Duration::from_secs(5)))
+        );
         assert_eq!(interest.slow_for(started, WAIT, false), Some(Asker::Agent));
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_reader_asking_again_goes_on_with_the_same_wait() {
         let interest = Interest::new(Asker::Reader, GRACE);
-        let first = interest.watch(Some(Instant::now())).unwrap();
+        let first = interest.watch(Some(Asker::Reader), Instant::now()).unwrap();
         pass(60).await;
         drop(first);
         pass(2).await;
-        assert_eq!(interest.readers_wait(), Some(Duration::from_secs(62)));
+        assert_eq!(
+            interest.queue_wait(LONG),
+            Some((Asker::Reader, Duration::from_secs(62)))
+        );
         interest.reader_asked();
         pass(14).await;
-        assert_eq!(interest.readers_wait(), Some(Duration::from_secs(76)));
+        assert_eq!(
+            interest.queue_wait(LONG),
+            Some((Asker::Reader, Duration::from_secs(76)))
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -992,5 +1017,28 @@ mod tests {
         flights.asked_by_reader(&wanted);
         assert_eq!(wanted.asker(), Asker::Reader);
         assert_eq!(wanted.queued_for(), Duration::from_secs(12));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_search_only_a_reader_who_left_wanted_is_slow_for_nobody() {
+        let started = Instant::now();
+        let interest = Interest::new(Asker::Reader, GRACE);
+        drop(interest.watch(Some(Asker::Reader), started).unwrap());
+        pass(70).await;
+        assert_eq!(interest.slow_for(started, WAIT, false), None);
+        assert_eq!(interest.slow_for(started, WAIT, true), None);
+        assert_eq!(interest.queue_wait(LONG), None);
+        // A program that joins it is counted.
+        drop(interest.watch(Some(Asker::Agent), Instant::now()).unwrap());
+        assert_eq!(interest.slow_for(started, WAIT, false), Some(Asker::Agent));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_no_time_limit_an_agents_search_is_still_an_agents() {
+        let started = Instant::now();
+        let interest = Interest::new(Asker::Agent, GRACE);
+        let none = Duration::ZERO;
+        assert_eq!(interest.slow_for(started, none, true), Some(Asker::Agent));
+        assert_eq!(interest.slow_for(started, none, false), Some(Asker::Agent));
     }
 }

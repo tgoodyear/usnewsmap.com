@@ -438,8 +438,8 @@ where
             }
             // Keeps the computation from being abandoned while this waits.
             // One being abandoned right now is gone in a moment: ask again.
-            let reader = (!job.warm_up && job.asker == Asker::Reader).then_some(asked);
-            let Some(_watching) = entry.interest.watch(reader) else {
+            let by = (!job.warm_up).then_some(job.asker);
+            let Some(_watching) = entry.interest.watch(by, asked) else {
                 return Ok((computing(serving, None), None));
             };
             let result = match wait {
@@ -699,14 +699,11 @@ where
     let slot = slot.await;
     if job.search && !job.warm_up {
         let got = !matches!(slot, Err(ApiError::Busy));
-        // A reader's wait counts from that reader's request, whichever
-        // queue the search waited in.
-        let queued = spot.queued_for();
-        let (asker, waited) = match interest.readers_wait() {
-            Some(wait) => (Asker::Reader, wait.min(queued)),
-            None => (Asker::Agent, queued),
-        };
-        state.metrics.queue_wait(job.endpoint, asker, waited, got);
+        // Nobody, if the only reader has left and the search is about to be
+        // abandoned.
+        if let Some((asker, waited)) = interest.queue_wait(spot.queued_for()) {
+            state.metrics.queue_wait(job.endpoint, asker, waited, got);
+        }
     }
     let _slot = slot?;
     let started = Instant::now();
