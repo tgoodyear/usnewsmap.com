@@ -566,14 +566,19 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
     // count as crops that do not agree.
     let counted = *unit.as_ref().unwrap_or(&0);
     let long = counted > CROPS_PER_LEFT_OUT;
-    let (agreeing, voting) = match &consensus {
+    let (agreeing, voting, voting_pages) = match &consensus {
         Some(j) if j.basis == super::consensus::Basis::CropConsensusV2 => {
-            consensus_vote(j, [&la.readings, &lb.readings], counted)
+            let (agreeing, voting) = consensus_vote(j, [&la.readings, &lb.readings], counted);
+            (agreeing, voting, consensus_pages(j, &page_verdicts))
         }
-        _ => (agreeing_crops(&crops, worded.as_ref(), min_dice), counted),
+        _ => (
+            agreeing_crops(&crops, worded.as_ref(), min_dice),
+            counted,
+            agreed_pages,
+        ),
     };
     // A unit the released versions take settles by its pages as well, as it always has.
-    let by_pages = !long && same_crops(&la, &lb) && pages_settle(agreed_pages, page_verdicts.len());
+    let by_pages = !long && same_crops(&la, &lb) && pages_settle(voting_pages, page_verdicts.len());
     let same_set = same_crops(&la, &lb) || same_crops_but_few_left_out(&la, &lb);
     // Whether this pair settled the bundle by its pages (`page-v1`).
     let mut settled_by_pages = false;
@@ -722,6 +727,24 @@ fn consensus_vote(
         of(CropState::Agree).count(),
         counted.saturating_sub(textless),
     )
+}
+
+/// Under a rule that judges crop by crop, how many pages agree: those the page verdict passes, with
+/// a crop in the rule's own `agree` state and none that it found looped or read differently.
+fn consensus_pages(judged: &super::consensus::Judged, pages: &[qwen::PageAgreement]) -> usize {
+    use super::consensus::CropState;
+    let states: std::collections::HashMap<&str, CropState> = (judged.crops.iter())
+        .map(|c| (c.id.as_str(), c.state))
+        .collect();
+    pages
+        .iter()
+        .filter(|p| {
+            let has = |state| {
+                (p.crops.iter()).any(|c| states.get(c.id.as_str()).is_some_and(|s| *s == state))
+            };
+            p.agree && has(CropState::Agree) && !has(CropState::Looped) && !has(CropState::Disagree)
+        })
+        .count()
 }
 
 /// Under `strict-v2`, a page that agreed only on crops with no word on
@@ -1625,14 +1648,14 @@ pub(crate) mod tests {
                 .map(|r| r.id.clone())
                 .collect();
             let job = job_of(tmp.path(), "small", a, &ids);
-            [Rule::StrictV1, Rule::StrictV2].map(|rule| {
+            [Rule::StrictV1, Rule::StrictV2, Rule::CropConsensusV2].map(|rule| {
                 let opts = Compare {
                     min_dice: 0.7,
                     rule,
                     bundle_verdict: BundleVerdict::PageV1,
                     log: None,
                     pages: Some(tmp.path()),
-                    crop_states: None,
+                    crop_states: Some(tmp.path()),
                     guard_job: Some(&job),
                 };
                 compare_with(a, b, opts).is_ok()
@@ -1640,32 +1663,36 @@ pub(crate) mod tests {
         };
         let small = host("small", [64, 4], &|_, _| false);
         let page = host("page", [64, 4], &|p, c| p == 0 && c < 40);
-        assert_eq!(settles(&small, &page), [true; 2]);
+        assert_eq!(settles(&small, &page), [true; 3]);
         let crops = host("crops", [64, 4], &|_, c| c == 0);
-        assert_eq!(settles(&small, &crops), [true; 2]);
+        assert_eq!(settles(&small, &crops), [true; 3]);
         let neither = host("neither", [64, 4], &|_, c| c < 40);
-        assert_eq!(settles(&small, &neither), [false; 2]);
+        assert_eq!(settles(&small, &neither), [false; 3]);
         // Above 256 crops only the crops count.
         let long = host("long", [256, 4], &|_, _| false);
         let page = host("long-page", [256, 4], &|p, c| p == 0 && c < 200);
-        assert_eq!(settles(&long, &page), [false; 2]);
+        assert_eq!(settles(&long, &page), [false; 3]);
     }
 
     /// Under `crop-consensus-v2` a benchmark unit is counted by that rule's own states.
     #[test]
     fn a_benchmark_unit_under_consensus_counts_only_the_crops_that_rule_passes() {
         let tmp = tempfile::tempdir().unwrap();
-        let ids: Vec<String> = (0..300)
-            .map(|i| format!("sample-synthetic-public_public-000:c{i:03}"))
-            .collect();
         let looped = "the same words again ".repeat(60);
-        let settles = |tag: &str, a: &dyn Fn(usize) -> String, b: &dyn Fn(usize) -> String| {
+        // `n` crops on pages of `page` crops each.
+        let unit = |tag: &str,
+                    (n, page): (usize, usize),
+                    a: &dyn Fn(usize) -> String,
+                    b: &dyn Fn(usize) -> String| {
+            let ids: Vec<String> = (0..n)
+                .map(|i| format!("sample-synthetic-public_public-{:03}:c{i:03}", i / page))
+                .collect();
             let host = |side: &str, text: &dyn Fn(usize) -> String| {
-                let texts: Vec<String> = (0..300).map(text).collect();
+                let texts: Vec<String> = (0..n).map(text).collect();
                 let refs: Vec<(&str, &str)> = (ids.iter().zip(&texts))
                     .map(|(i, t)| (i.as_str(), t.as_str()))
                     .collect();
-                write_crops(tmp.path(), &format!("{tag}-{side}"), &refs, Some(300))
+                write_crops(tmp.path(), &format!("{tag}-{side}"), &refs, Some(n as u32))
             };
             let (a, b) = (host("a", a), host("b", b));
             let job = job_of(tmp.path(), &format!("{tag}-a"), &a, &ids);
@@ -1679,6 +1706,9 @@ pub(crate) mod tests {
                 guard_job: Some(&job),
             };
             compare_with(&a, &b, opts).map_err(|e| e.to_string())
+        };
+        let settles = |tag: &str, a: &dyn Fn(usize) -> String, b: &dyn Fn(usize) -> String| {
+            unit(tag, (300, 300), a, b)
         };
         let first = |n: usize, then: &str| {
             let then = then.to_owned();
@@ -1700,6 +1730,22 @@ pub(crate) mod tests {
         // Read differently.
         settles("differ", &first(200, LONG_A), &first(200, LONG_B)).unwrap_err();
         settles("few", &first(100, LONG_A), &first(100, LONG_B)).unwrap();
+        // A unit that also settles by its pages: 3 pages of 2 crops. A page with a looped crop does
+        // not count, nor one with no text, however alike the two readings are.
+        let pages =
+            |tag: &str, n: usize, text: &str| unit(tag, (6, 2), &first(n, text), &first(n, text));
+        pages("pages-looped", 6, &looped).unwrap_err();
+        pages("pages-mostly-looped", 4, &looped).unwrap_err();
+        pages("pages-some-looped", 2, &looped).unwrap();
+        // One page looped and one without a word: neither counts.
+        let no_words = |i: usize| {
+            if i < 2 {
+                looped.clone()
+            } else {
+                "* * *".to_owned()
+            }
+        };
+        unit("pages-no-words", (4, 2), &no_words, &no_words).unwrap_err();
     }
 
     /// `files` as a result that ran out of time.
