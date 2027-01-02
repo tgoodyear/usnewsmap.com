@@ -142,26 +142,63 @@ pub fn count_empty(l: &Loaded, loc_blank: Option<&BTreeMap<String, bool>>) -> Em
     c
 }
 
-/// Which crops of the unit LoC's text is blank for, read from its `qwen.json`.
-/// None when the file is missing or is not this result's job, so the guard
-/// falls back to counting every empty reading. A bundle's crop ids carry the
-/// `<doc_id>:` prefix in the job's flattened list, as in the readings.
-pub fn loc_blank_crops(job: &Path, job_id: &str) -> Option<BTreeMap<String, bool>> {
-    let job: qwen::Job = serde_json::from_slice(&read(job, qwen::MAX_JOB_JSON).ok()?).ok()?;
-    (job.id == job_id).then(|| {
-        job.crops
-            .iter()
-            .map(|c| (c.id.clone(), c.loc_text.trim().is_empty()))
-            .collect()
-    })
+/// The unit's staged job was asked for and could not be used: missing, unreadable, or another
+/// unit's. That says nothing about the results, so it is transient: script_validator tries the
+/// unit again on exit 3, from its init script and its compare script alike.
+#[derive(Debug)]
+pub struct StagedJobError(pub anyhow::Error);
+
+impl std::fmt::Display for StagedJobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the unit's staged job can't be used, must retry: {:#}",
+            self.0
+        )
+    }
 }
 
-/// Whether the staged `job` is `job_id`'s and a benchmark's, by where its image came from. The
-/// crop ids a result reports can't hide it, as they can from [`is_benchmark`].
-fn staged_benchmark(job: Option<&Path>, job_id: &str) -> bool {
-    job.and_then(|j| read(j, qwen::MAX_JOB_JSON).ok())
-        .and_then(|b| serde_json::from_slice::<qwen::Job>(&b).ok())
-        .is_some_and(|j| j.id == job_id && j.input.source.starts_with("benchmark:"))
+impl std::error::Error for StagedJobError {}
+
+/// Reads `job_id`'s staged job from its `qwen.json`.
+fn staged_job(path: &Path, job_id: &str) -> Result<qwen::Job, StagedJobError> {
+    let parse = || -> anyhow::Result<qwen::Job> {
+        let job: qwen::Job = serde_json::from_slice(&read(path, qwen::MAX_JOB_JSON)?)?;
+        anyhow::ensure!(job.id == job_id, "it is another unit's job");
+        Ok(job)
+    };
+    parse().map_err(|e| StagedJobError(e.context(path.display().to_string())))
+}
+
+/// Where `job_id`'s `qwen.json` is: `job`, or in `project`'s download tree. None only when neither
+/// was given; a project that doesn't have it is an error, never a unit without a job.
+fn staged_job_path(
+    job: Option<&Path>,
+    project: Option<&Path>,
+    job_id: &str,
+) -> Result<Option<PathBuf>, StagedJobError> {
+    match (job, project) {
+        (Some(job), _) => Ok(Some(job.to_path_buf())),
+        (None, Some(project)) => project_job_file(project, job_id).map(Some).ok_or_else(|| {
+            StagedJobError(anyhow::anyhow!("{job_id}: no qwen.json in the project"))
+        }),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Which crops of the unit LoC's text is blank for. A bundle's crop ids carry the `<doc_id>:`
+/// prefix in the job's flattened list, as in the readings.
+fn loc_blank_crops(job: &qwen::Job) -> BTreeMap<String, bool> {
+    job.crops
+        .iter()
+        .map(|c| (c.id.clone(), c.loc_text.trim().is_empty()))
+        .collect()
+}
+
+/// Whether the staged `job` is a benchmark's, by where its image came from. The crop ids a result
+/// reports can't hide it, as they can from [`is_benchmark`].
+fn staged_benchmark(job: Option<&qwen::Job>) -> bool {
+    job.is_some_and(|j| j.input.source.starts_with("benchmark:"))
 }
 
 /// Finds the unit's `qwen.json` in a BOINC project's download tree with the
@@ -202,22 +239,22 @@ pub struct Guard<'a> {
 /// result: more than 10% empty readings (see [`EmptyCounts`]) is invalid.
 /// The result is kept first, so an invalid one stays on record. One log line
 /// says what was counted. A benchmark result and one that did not finish
-/// (its outcome already says so) are not guarded.
+/// (its outcome already says so) are not guarded. A job that was asked for and can't be used is a
+/// [`StagedJobError`], before anything is kept: the result may be a benchmark's.
 pub fn check_with(files: &[PathBuf], keep: Option<&Path>, guard: Guard<'_>) -> anyhow::Result<()> {
     let l = load(files)?;
-    let job = guard.job.map(Path::to_path_buf).or_else(|| {
-        guard
-            .project
-            .and_then(|p| project_job_file(p, &l.result.job_id))
-    });
-    let benchmark = is_benchmark(&l) || staged_benchmark(job.as_deref(), &l.result.job_id);
+    let id = &l.result.job_id;
+    let job = staged_job_path(guard.job, guard.project, id)?
+        .map(|path| staged_job(&path, id))
+        .transpose()?;
+    let benchmark = is_benchmark(&l) || staged_benchmark(job.as_ref());
     if let Some(dir) = keep.filter(|_| !benchmark) {
         super::retain::capture(files, &l, dir).map_err(super::retain::CaptureError)?;
     }
     if benchmark || l.result.outcome != qwen::Outcome::Ok {
         return Ok(());
     }
-    let loc = job.and_then(|j| loc_blank_crops(&j, &l.result.job_id));
+    let loc = job.as_ref().map(loc_blank_crops);
     let c = count_empty(&l, loc.as_ref());
     let invalid = c.too_empty();
     eprintln!(
@@ -304,7 +341,7 @@ pub struct Compare<'a> {
 /// holds it): the rule for a page-mode unit, found by `--job` or by `--project` and the
 /// result's job id, so a unit staged any other way keeps `rule`. Returns the rule to judge with
 /// and the unit's `qwen.json`, found with or without a page rule, for the guard and for a
-/// benchmark pair.
+/// benchmark pair. A job that was asked for and can't be used is a [`StagedJobError`].
 pub fn resolve_page_rule(
     files: &[PathBuf],
     rule: Rule,
@@ -312,20 +349,15 @@ pub fn resolve_page_rule(
     job: Option<&Path>,
     project: Option<&Path>,
 ) -> anyhow::Result<(Rule, Option<PathBuf>)> {
-    if !page_rule && project.is_none() {
-        return Ok((rule, job.map(Path::to_path_buf)));
+    if job.is_none() && project.is_none() {
+        return Ok((rule, None));
     }
     let job_id = load(files)?.result.job_id;
-    let found = job
-        .map(Path::to_path_buf)
-        .or_else(|| project.and_then(|p| project_job_file(p, &job_id)));
-    let is_page_mode = page_rule
-        && found.as_ref().is_some_and(|j| {
-            read(j, qwen::MAX_JOB_JSON)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<qwen::Job>(&b).ok())
-                .is_some_and(|j| j.id == job_id && j.page_mode.is_some())
-        });
+    let found = staged_job_path(job, project, &job_id)?;
+    let is_page_mode = match &found {
+        Some(path) => staged_job(path, &job_id)?.page_mode.is_some() && page_rule,
+        None => false,
+    };
     Ok((
         if is_page_mode {
             Rule::PageBlocksV1
@@ -387,9 +419,11 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
         bundle_verdict
     };
     let (la, lb) = (load(a)?, load(b)?);
+    let staged = guard_job
+        .map(|path| staged_job(path, &la.result.job_id))
+        .transpose()?;
     // A benchmark pair is judged in memory only (see [`is_benchmark`]).
-    let benchmark =
-        is_benchmark(&la) || is_benchmark(&lb) || staged_benchmark(guard_job, &la.result.job_id);
+    let benchmark = is_benchmark(&la) || is_benchmark(&lb) || staged_benchmark(staged.as_ref());
     let (log, pages, crop_states) = if benchmark {
         (None, None, None)
     } else {
@@ -415,7 +449,7 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
             strict.clone(),
         )),
         Rule::PageBlocksV1 => {
-            let loc = guard_job.and_then(|j| loc_blank_crops(j, &la.result.job_id));
+            let loc = staged.as_ref().map(loc_blank_crops);
             Some(super::consensus::judge_page_blocks(
                 &la,
                 &lb,
@@ -458,14 +492,11 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
     // The unit's crops are those of its staged job, never the count the two hosts give: two
     // results that both leave most of a job out would agree on a smaller unit.
     let unit = if benchmark {
-        let job = guard_job.and_then(|j| loc_blank_crops(j, &la.result.job_id));
-        match &job {
-            None => {
-                Err("the unit's staged job was not found, and a benchmark pair needs it".into())
-            }
+        match &staged {
+            None => Err("a benchmark pair needs the unit's staged job".into()),
             Some(job) => accounts_for(&la, job)
                 .and_then(|()| accounts_for(&lb, job))
-                .map(|()| job.len()),
+                .map(|()| job.crops.len()),
         }
     } else {
         Ok(la.result.crops.max(lb.result.crops) as usize)
@@ -685,18 +716,42 @@ fn wordless(crops: &[qwen::CropAgreement], a: &Loaded, b: &Loaded) -> Vec<serde_
         .collect()
 }
 
-/// Whether a benchmark result fits its staged job, whose crop ids are `job`'s keys: it gives the
-/// job's number of crops and names only crops of the job. `load` takes no result that names a crop
-/// twice, nor a finished one that names fewer crops than it says it has, so a finished result that
-/// fits has every crop of the job, as read or as refused.
-fn accounts_for(l: &Loaded, job: &BTreeMap<String, bool>) -> Result<(), String> {
-    if l.result.crops as usize != job.len() {
-        let (says, has) = (l.result.crops, job.len());
+/// Whether a benchmark result fits its staged job: it was made with the job's engine, request
+/// version and model, as benchmark collection asks, gives the job's number of crops, and names
+/// only crops of the job. `load` takes no result that names a crop twice, nor a finished one that
+/// names fewer crops than it says it has, so a finished result that fits has every crop of the
+/// job, as read or as refused.
+fn accounts_for(l: &Loaded, job: &qwen::Job) -> Result<(), String> {
+    if l.result.engine != job.engine {
+        return Err("a result has another engine than its job".into());
+    }
+    if l.readings.prompt_version != job.prompt_version {
+        let (has, wants) = (l.readings.prompt_version, job.prompt_version);
+        return Err(format!(
+            "a result has prompt version {has}, its job has {wants}"
+        ));
+    }
+    let expected = |name: &str| match &job.model {
+        Some(pin) => pin == name,
+        None => job.engine.models.iter().any(|m| m.name == name),
+    };
+    // A result that did not finish may have loaded no model.
+    let fits = match &l.result.model {
+        Some(name) => expected(name),
+        None => l.result.outcome != qwen::Outcome::Ok,
+    };
+    if !fits {
+        let has = l.result.model.as_deref().unwrap_or("none");
+        return Err(format!("a result has model {has}, not its job's model"));
+    }
+    if l.result.crops as usize != job.crops.len() {
+        let (says, has) = (l.result.crops, job.crops.len());
         return Err(format!("a result says {says} crops, its job has {has}"));
     }
+    let crops: std::collections::HashSet<&str> = job.crops.iter().map(|c| c.id.as_str()).collect();
     let read = l.readings.readings.iter().map(|r| r.id.as_str());
     for id in read.chain(l.readings.refused.iter().map(String::as_str)) {
-        if !job.contains_key(id) {
+        if !crops.contains(id) {
             return Err(format!("{id}: not a crop of the job"));
         }
     }
@@ -1293,7 +1348,7 @@ pub(crate) mod tests {
             .collect();
         let path = tmp.path().join("job.json");
         std::fs::write(&path, serde_json::to_vec(&job).unwrap()).unwrap();
-        let map = loc_blank_crops(&path, &job_id).unwrap();
+        let map = loc_blank_crops(&staged_job(&path, &job_id).unwrap());
         assert_eq!(map.values().filter(|b| **b).count(), 3);
         let guard = Guard {
             job: Some(&path),
@@ -1301,9 +1356,7 @@ pub(crate) mod tests {
         };
         check_with(&files, None, guard).unwrap();
         assert!(check_with(&files, None, Guard::default()).is_err());
-        // Another job's file is not used: the guard counts every empty reading.
-        assert!(loc_blank_crops(&path, &"0".repeat(64)).is_none());
-        assert!(loc_blank_crops(&tmp.path().join("missing"), &job_id).is_none());
+        assert!(staged_job(&path, &"0".repeat(64)).is_err());
     }
 
     #[cfg(unix)]
@@ -1582,12 +1635,16 @@ pub(crate) mod tests {
                 crop_states: None,
                 guard_job: job,
             };
-            compare_with(a, b, opts).map_err(|e| e.to_string())
+            compare_with(a, b, opts).map_err(|e| {
+                let retry = e.downcast_ref::<StagedJobError>().is_some();
+                format!("{}{e}", if retry { "retry: " } else { "" })
+            })
         };
         let both = [BundleVerdict::Unit, BundleVerdict::PageV1];
         for v in both {
             judge(&whole, &whole, Some(&job), v).unwrap();
-            // Without its job, or with another unit's, a pair stays open.
+            // Without its job, or with another unit's, a pair stays open: one that was asked for
+            // is looked for again.
             let missing = tmp.path().join("no-such-job.json");
             let mut other: qwen::Job =
                 serde_json::from_slice(&std::fs::read(&job).unwrap()).unwrap();
@@ -1596,8 +1653,24 @@ pub(crate) mod tests {
             std::fs::write(&other_path, serde_json::to_vec(&other).unwrap()).unwrap();
             for job in [None, Some(missing.as_path()), Some(other_path.as_path())] {
                 let err = judge(&whole, &whole, job, v).unwrap_err();
-                assert!(err.contains("staged job was not found"), "{err}");
+                assert!(err.contains("staged job"), "{err}");
+                assert_eq!(err.starts_with("retry: "), job.is_some(), "{err}");
             }
+            // Two matching results made with something else than the job asks for.
+            let staged: qwen::Job = serde_json::from_slice(&std::fs::read(&job).unwrap()).unwrap();
+            let changed = |change: &dyn Fn(&mut qwen::Job)| {
+                let mut other = staged.clone();
+                change(&mut other);
+                let path = tmp.path().join("changed.json");
+                std::fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+                judge(&whole, &whole, Some(&path), v).unwrap_err()
+            };
+            let err = changed(&|j| j.engine.image = format!("sha256:{}", "1".repeat(64)));
+            assert!(err.contains("another engine"), "{err}");
+            let err = changed(&|j| j.prompt_version += 1);
+            assert!(err.contains("prompt version"), "{err}");
+            let err = changed(&|j| j.model = Some("another-model".into()));
+            assert!(err.contains("not its job's model"), "{err}");
             // Two results that both say the unit has 200 crops.
             let few = host("few", &texts(200), Outcome::Ok, 200);
             let err = judge(&few, &few, Some(&job), v).unwrap_err();
@@ -1652,6 +1725,20 @@ pub(crate) mod tests {
             project: None,
         };
         check_with(&files, Some(&kept), guard).unwrap();
+        assert!(!kept.exists() && !log.exists());
+        // A lookup that fails is tried again, before anything is kept: the ids alone would pass
+        // these results as production.
+        let (gone, project) = (tmp.path().join("gone.json"), tmp.path().join("no-project"));
+        for (job, project) in [
+            (Some(gone.as_path()), None),
+            (None, Some(project.as_path())),
+        ] {
+            let guard = Guard { job, project };
+            let err = check_with(&files, Some(&kept), guard).unwrap_err();
+            assert!(err.downcast_ref::<StagedJobError>().is_some(), "{err}");
+            let err = resolve_page_rule(&files, Rule::StrictV1, false, job, project).unwrap_err();
+            assert!(err.downcast_ref::<StagedJobError>().is_some(), "{err}");
+        }
         assert!(!kept.exists() && !log.exists());
     }
 
