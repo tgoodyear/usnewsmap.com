@@ -77,7 +77,11 @@ for each `usnm_ocr` result. It only checks that every output file arrived, so a
 client that reports success with a missing upload gets an invalid result and the
 page goes to another host (#2518). It is not an accuracy or security check. `batch_collect_assimilator` moves canonical
 outputs to `results/0/<workunit>__file_<logical_name>` and records terminal
-errors there. Our central collector validates every result before publishing.
+errors there. A second copy can arrive after that, from a computer that got the
+page because the first was late. Stock `script_validator` runs the init script on
+the accepted copy again, finds its files gone and refuses the second copy. The
+base image patches that (`boinc/scripts/patch-server-second-copy.py`): in an app
+without a compare script only the second copy's own files are checked. Our central collector validates every result before publishing.
 Keep the spool until central publication succeeds. A partial or missing spool is
 refused; inspect BOINC logs and recover its files rather than accepting a
 partial result.
